@@ -315,4 +315,81 @@ describe("Feature: zoc-agent-chat-rebuild, task 18.2: the plan card", () => {
       screen.getByText("No checkpoint was created, so this cannot be rolled back here."),
     ).toBeInTheDocument();
   });
+
+  it("renders durable provenance and exposes only bridge-backed report/trailer actions (UR7)", async () => {
+    const diffs = [diffOf("src/a.ts", "modify", [hunk("h1", MODIFY_PATCH)])];
+    const plan = planOf(diffs);
+    const receipt = applyReceiptOf(
+      plan,
+      { checkpointId: "ckpt_lineage", appliedPaths: ["src/a.ts"], error: null },
+      {
+        checkpoint_id: "ckpt_lineage",
+        run_id: "run_42",
+        model_id: "qwen-coder",
+        conversation_mode: "plan",
+        prompt_hash: "sha256:1234567890abcdefghijklmnop",
+        timestamp: "2026-08-13T08:15:00.000Z",
+        transcript_uri: "zoc://sessions/s1/runs/run_42",
+        files: [
+          {
+            path: "src/a.ts",
+            start_line: 10,
+            end_line: 18,
+            post_digest: "sha256:disk",
+          },
+        ],
+        superseded: true,
+      },
+    );
+    const onExportProvenance = vi.fn(async (path?: string) => ({
+      path: path === undefined ? "/w/.zoc/workspace.md" : "/w/.zoc/a.md",
+      records: path === undefined ? 2 : 1,
+    }));
+    const onCopyCommitTrailer = vi.fn(async () => undefined);
+
+    render(
+      <PlanRow
+        plan={plan}
+        diffs={diffs}
+        receipt={receipt}
+        onExportProvenance={onExportProvenance}
+        onCopyCommitTrailer={onCopyCommitTrailer}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: /Run run_42/i })).toHaveAttribute(
+      "href",
+      "zoc://sessions/s1/runs/run_42",
+    );
+    expect(screen.getByText("qwen-coder")).toBeInTheDocument();
+    expect(screen.getByText("L10–L18")).toBeInTheDocument();
+    expect(screen.getByText("superseded")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Prompt hash sha256:1234567890abcdefghijklmnop/)).toHaveAttribute(
+      "title",
+      "sha256:1234567890abcdefghijklmnop",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Export src/a.ts" }));
+    await screen.findByText(/Exported 1 record to \/w\/\.zoc\/a\.md/);
+    expect(onExportProvenance).toHaveBeenCalledWith("src/a.ts");
+
+    fireEvent.click(screen.getByRole("button", { name: /Copy commit trailer/i }));
+    await screen.findByText(/Commit trailer copied/);
+    expect(onCopyCommitTrailer).toHaveBeenCalledWith("run_42");
+  });
+
+  it("states that lineage is unavailable instead of fabricating it", () => {
+    const diffs = [diffOf("src/a.ts", "modify", [hunk("h1", MODIFY_PATCH)])];
+    const plan = planOf(diffs);
+    const receipt = applyReceiptOf(plan, {
+      checkpointId: "ckpt_old",
+      appliedPaths: ["src/a.ts"],
+      error: null,
+    });
+
+    render(<PlanRow plan={plan} diffs={diffs} receipt={receipt} />);
+    expect(screen.getByText(/Local provenance is unavailable/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Export/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /commit trailer/i })).toBeNull();
+  });
 });

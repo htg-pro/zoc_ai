@@ -47,11 +47,14 @@
 
 import { tool, type Tool } from "ai";
 import { z } from "zod";
-import type { Capability, ConversationMode, ToolKind } from "@zoc-studio/shared-types";
+import type { Capability, ConversationMode, DiffPart, ToolKind } from "@zoc-studio/shared-types";
 
+import { diffPartsOf, narrowToSelection } from "./diff-parts.ts";
 import { PLAN_TOOL } from "./plan.ts";
 import type { WorkspaceClient, WorkspaceOutcome } from "./workspace-client.ts";
 import type { McpToolView } from "../mcp/control.ts";
+import type { ApprovalSelection } from "../permissions/gate.ts";
+import type { PartPayload } from "../agent/writer.ts";
 
 export { PLAN_TOOL };
 
@@ -95,6 +98,10 @@ export interface ToolContext {
    * fabricated id in the one place that has none.
    */
   readonly runId?: string;
+  /** Immutable apply attribution for UR7's local provenance record. */
+  readonly modelId?: string;
+  readonly promptHash?: string;
+  readonly submittedAt?: string;
   /** Which registry to build. Ask mode gets the read-only one (R32.5). */
   readonly mode: ConversationMode;
   /**
@@ -107,6 +114,14 @@ export interface ToolContext {
    */
   readonly proposePlan?: Tool | null;
   /**
+   * Emit one Diff_Part. `RunWriter.diff` bound to the Run (UR2.5).
+   *
+   * Typed structurally and optional for the same two reasons `writePlan` is injected into
+   * `tools/plan.ts`: this module stays free of the writer's class and its `seq` machinery, and the
+   * catalogue route builds a registry with no Run — and therefore no writer — behind it.
+   */
+  readonly writeDiff?: (part: PartPayload<DiffPart>) => void;
+  /**
    * Wrap a tool's `execute` in the permission gate. Supplied by task 8.3; the
    * registry takes it as a function so the registry itself stays free of policy.
    */
@@ -114,7 +129,14 @@ export interface ToolContext {
     name: string,
     kind: ToolKind,
     execute: (args: A) => Promise<R>,
-    declared?: { readonly userDeclaredCapability?: Capability },
+    declared?: {
+      readonly userDeclaredCapability?: Capability;
+      /**
+       * Narrow the call to what the user accepted, applied by the gate between the decision and the
+       * write (ui-rebuild UR2.5.8). Returning `null` refuses. Used by the mutation tool alone.
+       */
+      readonly narrow?: (args: A, selection: ApprovalSelection) => A | null;
+    },
   ) => (args: A) => Promise<R>;
   /** Connected MCP tools, fetched from Workspace_Services for this Run. */
   readonly mcpTools?: readonly McpToolView[];
@@ -178,6 +200,12 @@ const hunkFileSchema = hunkFileShape;
 
 type HunkFileInput = z.infer<typeof hunkFileShape>;
 
+/** The mutation tool's whole input, named so the emission and the gated call share one type. */
+interface MutationInput {
+  readonly planId: string;
+  readonly files: readonly HunkFileInput[];
+}
+
 /**
  * Build the tool registry for one Run.
  *
@@ -199,7 +227,7 @@ export function buildToolDescriptors(ctx: ToolContext): readonly ToolDescriptor[
           path: z.string().min(1).describe("Workspace-relative path."),
         }),
         // `read` is never gated (R11.3), so it is not wrapped.
-        execute: async ({ path }) => asToolResult(await ctx.workspace.read(path)),
+        execute: async ({ path }) => asToolResult(await ctx.workspace.read(path, ctx.runId)),
       }),
     },
     {
@@ -273,6 +301,41 @@ export function mcpDescriptors(ctx: ToolContext): ToolDescriptor[] {
  * a tool the model will not see.
  */
 function effectfulDescriptors(ctx: ToolContext): ToolDescriptor[] {
+  /**
+   * The write, gated. Built once so the emission below can run *outside* the gate: `ctx.gated` awaits
+   * the decision before it calls what it wraps, and a Diff_Part written after that decision would
+   * arrive too late to inform it (UR2.5, `diff-parts.ts`).
+   */
+  const applyGated = ctx.gated(
+    MUTATION_TOOL,
+    "write",
+    async ({ planId, files }: MutationInput) =>
+      asToolResult(
+        await ctx.workspace.applyHunks({
+          planId,
+          ...(ctx.runId === undefined ? {} : { runId: ctx.runId }),
+          ...(ctx.modelId === undefined ? {} : { modelId: ctx.modelId }),
+          conversationMode: ctx.mode,
+          ...(ctx.promptHash === undefined ? {} : { promptHash: ctx.promptHash }),
+          ...(ctx.submittedAt === undefined ? {} : { timestamp: ctx.submittedAt }),
+          ...(ctx.runId === undefined ? {} : { transcriptUri: `zoc://runs/${ctx.runId}` }),
+          files: files.map((file: HunkFileInput) => ({
+            path: file.path,
+            action: file.action,
+            sourcePath: file.sourcePath ?? null,
+            unifiedDiff: file.unifiedDiff,
+            baseDigest: file.baseDigest ?? null,
+          })),
+        }),
+      ),
+    {
+      // UR2.5.8: the review card's Apply approves this call narrowed to the ticked hunks. The gate
+      // applies this after the decision and before the write, so `applyHunks` never sees a hunk the
+      // user unticked. `null` refuses — see `narrowToSelection` for why that arm matters.
+      narrow: (args, selection) => narrowToSelection(args, selection) as MutationInput | null,
+    },
+  );
+
   return [
     {
       // The one and only mutation path.
@@ -288,21 +351,17 @@ function effectfulDescriptors(ctx: ToolContext): ToolDescriptor[] {
           planId: z.string().min(1).describe("The plan these changes belong to."),
           files: z.array(hunkFileSchema).min(1).max(64),
         }),
-        execute: ctx.gated(MUTATION_TOOL, "write", async ({ planId, files }) =>
-          asToolResult(
-            await ctx.workspace.applyHunks({
-              planId,
-              ...(ctx.runId === undefined ? {} : { runId: ctx.runId }),
-              files: files.map((file: HunkFileInput) => ({
-                path: file.path,
-                action: file.action,
-                sourcePath: file.sourcePath ?? null,
-                unifiedDiff: file.unifiedDiff,
-                baseDigest: file.baseDigest ?? null,
-              })),
-            }),
-          ),
-        ),
+        execute: async (input: MutationInput) => {
+          // One part per file, before the gate. `writeDiff` is optional for the same reason
+          // `proposePlan` is: the catalogue route builds a registry with no Run and therefore no
+          // writer behind it, and a required field there would be a fabricated one.
+          if (ctx.writeDiff !== undefined) {
+            for (const part of diffPartsOf({ planId: input.planId, files: input.files })) {
+              ctx.writeDiff(part);
+            }
+          }
+          return applyGated(input);
+        },
       }),
     },
     {
@@ -326,6 +385,7 @@ function effectfulDescriptors(ctx: ToolContext): ToolDescriptor[] {
               args: args.args,
               cwd: args.cwd ?? null,
               timeoutMs: args.timeoutMs,
+              ...(ctx.runId === undefined ? {} : { runId: ctx.runId }),
             }),
           ),
         ),
@@ -350,6 +410,7 @@ function effectfulDescriptors(ctx: ToolContext): ToolDescriptor[] {
               command: args.command,
               args: args.args,
               timeoutMs: args.timeoutMs,
+              ...(ctx.runId === undefined ? {} : { runId: ctx.runId }),
             }),
           ),
         ),

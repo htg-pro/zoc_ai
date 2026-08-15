@@ -13,6 +13,7 @@
 #   2. Build + stage the Rust hot-path crate as an externalBin.
 #      (conditional on task 9.5: this step is removed if crates/hotpath is retired.)
 #   3. Bundle the Gateway FastAPI sidecar (PyInstaller, clean) as an externalBin.
+#   4. Bundle the Node Agent_Runtime as an externalBin.
 #
 # `make release` / scripts/release.sh already does all of this itself, so it
 # sets ZOC_STUDIO_SKIP_PREPARE=1 to make this a no-op and avoid doing the
@@ -59,11 +60,19 @@ chmod +x "$HP_DST" 2>/dev/null || true
 # bundle_sidecar.py is re-pointed to services/gateway (task 7.1), so this
 # bundles the Gateway as the zoc-studio-agent sidecar. The PyInstaller build is
 # clean by default, so a stale sidecar binary is never shipped.
-echo "==> [3/3] Bundling Gateway sidecar (clean — guarantees fresh backend code)"
+echo "==> [3/4] Bundling Gateway sidecar (clean — guarantees fresh backend code)"
 if command -v uv >/dev/null 2>&1; then
   uv run --package zocai-gateway --with pyinstaller python3 scripts/bundle_sidecar.py
 else
   python3 scripts/bundle_sidecar.py
 fi
+
+# 4. Node Agent_Runtime -----------------------------------------------------
+# This is a separate externalBin from the Python Gateway. Keeping it in the
+# build preparation step is essential: Tauri resolves every declared
+# `externalBin` before launching the app, so a missing runtime binary makes
+# Ask, Plan, and Agent all appear broken even when the runtime source is fine.
+echo "==> [4/4] Bundling Agent_Runtime"
+python3 scripts/bundle_sidecar.py --target runtime
 
 echo "==> prepare_tauri_build: externalBins are current."

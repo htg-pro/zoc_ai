@@ -24,6 +24,7 @@ from typing import Any, Protocol
 from urllib.parse import urlencode
 
 import httpx
+from zocai_gateway.net_guard import OFFLINE_ERROR, offline_mode_enabled
 
 from ._mcp import Server, error_result
 
@@ -189,6 +190,8 @@ _INPUT_SCHEMA: dict[str, object] = {
 
 
 def _web_search_handler(arguments: dict[str, object]) -> dict[str, object]:
+    if offline_mode_enabled():
+        return error_result(OFFLINE_ERROR)
     query = arguments.get("query", "")
     raw_max = arguments.get("max_results", DEFAULT_MAX_RESULTS)
     max_results = (

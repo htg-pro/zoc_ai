@@ -42,6 +42,7 @@ from pathlib import Path
 
 import uvicorn
 
+from zocai_gateway.net_guard import OFFLINE_ERROR, offline_mode_enabled
 from zocai_gateway.settings import GatewaySettings
 
 __all__ = [
@@ -68,6 +69,7 @@ MCP_SERVER_FLAG = "--mcp-server"
 LAZY_INDEX_FLAG = "--lazy-index"
 LAZY_INDEX_ENV_VAR = "ZOC_STUDIO_LAZY_INDEX"
 _BUNDLED_MCP_SERVERS = frozenset({"web_search", "docs", "git_history"})
+_NETWORK_MCP_SERVERS = frozenset({"web_search", "docs"})
 
 HELP_TEXT = """zoc-studio-agent (Zoc AI Gateway sidecar)
 
@@ -152,6 +154,9 @@ def run_bundled_mcp_server(name: str) -> int:
     if name not in _BUNDLED_MCP_SERVERS:
         print(f"unknown bundled MCP server: {name}", file=sys.stderr)
         return 2
+    if name in _NETWORK_MCP_SERVERS and offline_mode_enabled():
+        print(OFFLINE_ERROR, file=sys.stderr)
+        return 3
     module = importlib.import_module(f"mcp_servers.{name}")
     entrypoint = getattr(module, "main", None)
     if not callable(entrypoint):

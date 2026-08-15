@@ -199,6 +199,30 @@ describe("the run request (R7.8)", () => {
     expect(body.mentions).toEqual([{ kind: "file", ref: "src/a.ts", label: "a.ts" }]);
   });
 
+  it("asks for a worktree only when the surface requested one (ui-rebuild UR9.1)", async () => {
+    // The key-set assertion above is the other half: with isolation off the field is absent, so a
+    // `false` never travels. The runtime's schema defaults it, and an explicit `false` would be the
+    // surface claiming it considered isolation for every Run ever submitted.
+    const harnessed = harness({
+      streamResponses: [() => sse([frame(1, lifecycle(1, "completed"))])],
+      submissionContext: submission({ isolation: true }),
+    });
+    await send(harnessed);
+
+    const submit = harnessed.calls.find((call) => call.url.endsWith("/v1/runs"));
+    const body = JSON.parse(String(submit?.init?.body)) as Record<string, unknown>;
+    expect(body.isolation).toBe(true);
+    expect(Object.keys(body).sort()).toEqual([
+      "isolation",
+      "mentions",
+      "mode",
+      "modelRef",
+      "permissionMode",
+      "prompt",
+      "sessionId",
+    ]);
+  });
+
   it("never carries a credential, and never carries the transcript", async () => {
     const harnessed = harness({
       streamResponses: [() => sse([frame(1, lifecycle(1, "completed"))])],

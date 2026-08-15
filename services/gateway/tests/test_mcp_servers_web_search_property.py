@@ -10,6 +10,7 @@ from typing import Any
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from mcp_servers import web_search as web_search_module
 from mcp_servers.web_search import web_search
 
 
@@ -141,3 +142,17 @@ def test_web_search_rejects_empty_query() -> None:
     client = _FakeClient(instant=_FakeResponse(json_data={}), html=_FakeResponse(text=""))
     result = web_search("   ", 5, client)
     assert result["isError"] is True
+
+
+def test_native_handler_refuses_offline_before_opening_http_client(monkeypatch) -> None:
+    monkeypatch.setattr(web_search_module, "offline_mode_enabled", lambda: True)
+    monkeypatch.setattr(
+        web_search_module.httpx,
+        "Client",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("client must not be created")),
+    )
+
+    result = web_search_module._web_search_handler({"query": "zoc"})
+
+    assert result["isError"] is True
+    assert "offline" in result["content"][0]["text"].lower()

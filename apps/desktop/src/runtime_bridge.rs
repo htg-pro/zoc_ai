@@ -11,7 +11,7 @@
 //!
 //! The design's wording implies these calls land on the retained Python surface.
 //! They land here instead, and the reason is that **the enforcement already lives
-//! here**: `workspace::ensure_within_workspace` is the single path-confinement
+//! here**: `workspace::ensure_within_root` is the single path-confinement
 //! check, `patch::apply_unified_fuzzy` plus `transaction::Transaction` is the
 //! single atomic-write path, and `checkpoint::git_checkpoint` is the single
 //! rollback point. Reimplementing any of the three in Python would create two
@@ -22,9 +22,11 @@
 //!
 //! - **Loopback only, checked before the credential is read** — the same ordering
 //!   the runtime's own admission uses, for the same timing reason.
-//! - **Every path passes `ensure_within_workspace`.** The runtime is trusted with
+//! - **Every path passes `worktree::confine_for_run`.** The runtime is trusted with
 //!   a token, not with the filesystem: a confused model that asks for
-//!   `../../.ssh/id_rsa` is refused here, not upstream.
+//!   `../../.ssh/id_rsa` is refused here, not upstream. Which root it is confined
+//!   *to* is the Run's own worktree when it is isolated (ui-rebuild UR9.1) and the
+//!   main checkout otherwise, but the check itself is the same one either way.
 //! - **No error body carries a secret**, and no error body carries a value the
 //!   caller did not already send.
 
@@ -42,9 +44,13 @@ use zoc_studio_hotpath::checkpoint::{
 use zoc_studio_hotpath::patch::apply_unified_fuzzy;
 use zoc_studio_hotpath::transaction::Transaction;
 
+use crate::git::GitError;
+use crate::net_guard::NetGuard;
+use crate::provenance::{self, ProvenanceFile, ProvenanceRecord};
 use crate::secrets::SecretVault;
 use crate::sidecar::AgentRuntimeSupervisor;
-use crate::workspace::{ensure_within_workspace, WorkspaceState};
+use crate::workspace::WorkspaceState;
+use crate::worktree::{confine_for_run, isolate_run, root_for_run, RunRoots};
 
 /// Where apply checkpoints live: `~/.zoc-studio/checkpoints`.
 ///
@@ -127,7 +133,9 @@ pub fn start(
     vault: Arc<SecretVault>,
     runtime: Arc<AgentRuntimeSupervisor>,
     workspace: Arc<WorkspaceState>,
+    roots: Arc<RunRoots>,
     checkpoints: Arc<CheckpointStore>,
+    net_guard: Arc<NetGuard>,
 ) -> Option<u16> {
     let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) {
         Ok(listener) => listener,
@@ -150,12 +158,22 @@ pub fn start(
             let vault = vault.clone();
             let runtime = runtime.clone();
             let workspace = workspace.clone();
+            let roots = roots.clone();
             let checkpoints = checkpoints.clone();
+            let net_guard = net_guard.clone();
             // One short-lived thread per connection. Traffic is a handful of
             // requests per Run from one local peer, so a pool would be
             // machinery for a load that does not exist.
             std::thread::spawn(move || {
-                if let Err(err) = serve(stream, &vault, &runtime, &workspace, &checkpoints) {
+                if let Err(err) = serve(
+                    stream,
+                    &vault,
+                    &runtime,
+                    &workspace,
+                    &roots,
+                    &checkpoints,
+                    &net_guard,
+                ) {
                     tracing::debug!(error = %err, "runtime bridge connection ended");
                 }
             });
@@ -174,8 +192,25 @@ struct SecretRequest {
 }
 
 #[derive(Deserialize)]
+struct NetworkCheckRequest {
+    url: String,
+}
+
+#[derive(Deserialize)]
 struct ReadRequest {
     path: String,
+    /// The Run this read belongs to (UR9.1). An isolated Run must read the file it
+    /// last *wrote*, which lives in its worktree — a read that resolved against the
+    /// main checkout would hand the model a stale body and every diff after it would
+    /// be computed against the wrong base. Defaulted, so a caller with no Run reads
+    /// the main checkout exactly as before.
+    #[serde(default)]
+    run_id: String,
+}
+
+#[derive(Deserialize)]
+struct IsolateRequest {
+    run_id: String,
 }
 
 #[derive(Serialize)]
@@ -210,6 +245,19 @@ struct ApplyHunksRequest {
     /// the request rather than being inferred — the bridge has no notion of a Run otherwise.
     #[serde(default)]
     run_id: String,
+    /// Provenance is supplied by the Run rather than inferred in Desktop_Core:
+    /// this bridge owns files and checkpoints, but not model selection or the
+    /// immutable Conversation_Mode of the submitted turn (UR7.1).
+    #[serde(default)]
+    model_id: String,
+    #[serde(default)]
+    conversation_mode: String,
+    #[serde(default)]
+    prompt_hash: String,
+    #[serde(default)]
+    timestamp: String,
+    #[serde(default)]
+    transcript_uri: String,
     files: Vec<HunkFile>,
     /// When true, take a git checkpoint before touching anything.
     #[serde(default = "default_true")]
@@ -235,6 +283,8 @@ struct ApplyHunksResponse {
     applied: Vec<AppliedFile>,
     /// The commit the workspace can be rolled back to, when one was taken.
     checkpoint_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<ProvenanceRecord>,
 }
 
 #[derive(Deserialize)]
@@ -260,6 +310,10 @@ struct RunCommandRequest {
     cwd: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// The Run this command belongs to (UR9.1): an isolated Run's `pnpm test` runs
+    /// against its own worktree, not against the checkout another Run is editing.
+    #[serde(default)]
+    run_id: String,
 }
 
 #[derive(Serialize)]
@@ -329,7 +383,9 @@ fn serve(
     vault: &SecretVault,
     runtime: &AgentRuntimeSupervisor,
     workspace: &WorkspaceState,
+    roots: &RunRoots,
     checkpoints: &CheckpointStore,
+    net_guard: &NetGuard,
 ) -> std::io::Result<()> {
     // Loopback first, before the credential is read. The listener is already
     // bound to 127.0.0.1 so this cannot currently fail; the check stays because
@@ -418,11 +474,30 @@ fn serve(
 
     match path.as_str() {
         "/secret" => handle_secret(&mut stream, &body, vault),
-        "/workspace/read" => handle_read(&mut stream, &body, workspace),
-        "/workspace/apply-hunks" => handle_apply_hunks(&mut stream, &body, workspace, checkpoints),
+        "/network/status" => ok_json(&mut stream, &net_guard.status()),
+        "/network/check" => handle_network_check(&mut stream, &body, net_guard),
+        "/workspace/read" => handle_read(&mut stream, &body, workspace, roots),
+        "/workspace/isolate" => handle_isolate(&mut stream, &body, workspace, roots),
+        "/workspace/apply-hunks" => {
+            handle_apply_hunks(&mut stream, &body, workspace, roots, checkpoints)
+        }
         "/workspace/rollback" => handle_rollback(&mut stream, &body, checkpoints),
-        "/workspace/run-command" => handle_run_command(&mut stream, &body, workspace),
+        "/workspace/run-command" => handle_run_command(&mut stream, &body, workspace, roots),
         _ => fail(&mut stream, 404, "Not Found", "not_found", "no such route"),
+    }
+}
+
+fn handle_network_check(
+    stream: &mut TcpStream,
+    body: &[u8],
+    guard: &NetGuard,
+) -> std::io::Result<()> {
+    let Ok(request) = serde_json::from_slice::<NetworkCheckRequest>(body) else {
+        return fail(stream, 422, "Unprocessable Entity", "bad_body", "bad body");
+    };
+    match guard.check_url(&request.url) {
+        Ok(()) => ok_json(stream, &serde_json::json!({ "allowed": true })),
+        Err(message) => fail(stream, 409, "Conflict", "offline", message),
     }
 }
 
@@ -447,15 +522,66 @@ fn digest_of(content: &[u8]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
+/// Give a Run its own worktree — UR9.1, UR9.5, UR9.6.
+///
+/// **Agent_Runtime calls this, and the reason it is not the renderer is a race.** The
+/// runtime mints the run id inside `POST /v1/runs`, so a renderer that isolated after
+/// submitting would be creating the worktree while the Run was already streaming — and
+/// the Run's first tool call would land in the main checkout. Called from the runtime's
+/// admission point instead, the binding exists before the Run's stream is opened, which
+/// is what makes UR9.1's "SHALL execute that Run against it" true rather than likely.
+///
+/// A workspace that is not a repository is **not** an error here: `create_with` answers
+/// with a degraded `Isolation` carrying the sentence UR9.6 requires, and the Run streams
+/// against the single checkout. Only a git command that actually failed refuses.
+fn handle_isolate(
+    stream: &mut TcpStream,
+    body: &[u8],
+    workspace: &WorkspaceState,
+    roots: &RunRoots,
+) -> std::io::Result<()> {
+    let Ok(request) = serde_json::from_slice::<IsolateRequest>(body) else {
+        return fail(stream, 422, "Unprocessable Entity", "bad_body", "bad body");
+    };
+    match isolate_run(workspace, roots, &request.run_id) {
+        Ok(isolation) => ok_json(stream, &isolation),
+        Err(GitError::NoWorkspace) => fail(
+            stream,
+            409,
+            "Conflict",
+            "no_workspace",
+            "no workspace root configured",
+        ),
+        Err(GitError::CommandFailed { subcommand, output }) => fail(
+            stream,
+            422,
+            "Unprocessable Entity",
+            "isolation_refused",
+            format!("git {subcommand}: {output}"),
+        ),
+        // `create_with` degrades rather than returning these two, so reaching here at
+        // all means the contract above changed.
+        Err(other) => fail(
+            stream,
+            500,
+            "Internal Server Error",
+            "isolation_failed",
+            format!("{other:?}"),
+        ),
+    }
+}
+
 fn handle_read(
     stream: &mut TcpStream,
     body: &[u8],
     workspace: &WorkspaceState,
+    roots: &RunRoots,
 ) -> std::io::Result<()> {
     let Ok(request) = serde_json::from_slice::<ReadRequest>(body) else {
         return fail(stream, 422, "Unprocessable Entity", "bad_body", "bad body");
     };
-    let target = match ensure_within_workspace(workspace, Path::new(&request.path)) {
+    let target = match confine_for_run(workspace, roots, &request.run_id, Path::new(&request.path))
+    {
         Ok(target) => target,
         Err(reason) => {
             return fail(stream, 403, "Forbidden", "path_refused", reason);
@@ -510,6 +636,7 @@ fn handle_apply_hunks(
     stream: &mut TcpStream,
     body: &[u8],
     workspace: &WorkspaceState,
+    roots: &RunRoots,
     checkpoints: &CheckpointStore,
 ) -> std::io::Result<()> {
     let Ok(request) = serde_json::from_slice::<ApplyHunksRequest>(body) else {
@@ -519,7 +646,10 @@ fn handle_apply_hunks(
         return fail(stream, 422, "Unprocessable Entity", "bad_body", "no files");
     }
 
-    let Some(root) = workspace.get() else {
+    // The Run's own root when it is isolated (UR9.1), the main checkout otherwise. Every
+    // path below is confined against this one, and the checkpoint is taken here too — a
+    // checkpoint of the main checkout would not contain what an isolated Run wrote.
+    let Some(root) = root_for_run(workspace, roots, &request.run_id) else {
         return fail(
             stream,
             409,
@@ -571,7 +701,9 @@ fn handle_apply_hunks(
         .files
         .iter()
         .filter(|file| file.action != "delete")
-        .filter_map(|file| ensure_within_workspace(workspace, Path::new(&file.path)).ok())
+        .filter_map(|file| {
+            confine_for_run(workspace, roots, &request.run_id, Path::new(&file.path)).ok()
+        })
         .collect();
 
     // What the batch has made of each path so far: `Some(bytes)` for a staged write, `None` for a
@@ -586,7 +718,8 @@ fn handle_apply_hunks(
         std::collections::HashMap::new();
 
     for file in &request.files {
-        let target = match ensure_within_workspace(workspace, Path::new(&file.path)) {
+        let target = match confine_for_run(workspace, roots, &request.run_id, Path::new(&file.path))
+        {
             Ok(target) => target,
             Err(reason) => return fail(stream, 403, "Forbidden", "path_refused", reason),
         };
@@ -640,10 +773,13 @@ fn handle_apply_hunks(
                         "a rename requires sourcePath",
                     );
                 };
-                let from = match ensure_within_workspace(workspace, Path::new(source)) {
-                    Ok(from) => from,
-                    Err(reason) => return fail(stream, 403, "Forbidden", "path_refused", reason),
-                };
+                let from =
+                    match confine_for_run(workspace, roots, &request.run_id, Path::new(source)) {
+                        Ok(from) => from,
+                        Err(reason) => {
+                            return fail(stream, 403, "Forbidden", "path_refused", reason)
+                        }
+                    };
                 // The source's staged state, for the same reason the target reads one: a rename of a
                 // file an earlier change in this batch modified must move the modified content.
                 let content = match staged.get(&from) {
@@ -776,6 +912,102 @@ fn handle_apply_hunks(
         None
     };
 
+    // UR7 is recorded at the same boundary as the checkpoint and file batch.
+    // A provenance line appended after `commit()` could fail after the code had
+    // already changed; a line appended before it could survive an apply that
+    // failed. Staging the complete JSONL file in this transaction makes the
+    // record and the edit one event, joined by the checkpoint id.
+    let provenance = if let Some(checkpoint_id) = checkpoint_id.as_deref() {
+        let complete_metadata = !request.run_id.is_empty()
+            && !request.model_id.is_empty()
+            && matches!(request.conversation_mode.as_str(), "ask" | "plan" | "agent")
+            && request.prompt_hash.starts_with("sha256:")
+            && !request.timestamp.is_empty();
+        if !complete_metadata {
+            return fail(
+                stream,
+                422,
+                "Unprocessable Entity",
+                "provenance_required",
+                "a checkpointed apply requires Run, model, mode, prompt hash and timestamp",
+            );
+        }
+
+        let mut files = Vec::new();
+        for file in &request.files {
+            // The same resolution as the write loop, and not an incidental detail: this
+            // looks `staged` up by the resolved path, so a main-checkout resolution here
+            // would miss every entry an isolated Run staged and record the digest of an
+            // empty file.
+            let target =
+                match confine_for_run(workspace, roots, &request.run_id, Path::new(&file.path)) {
+                    Ok(target) => target,
+                    Err(reason) => return fail(stream, 403, "Forbidden", "path_refused", reason),
+                };
+            let post_content = staged
+                .get(&target)
+                .and_then(|state| state.as_ref())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let post_digest = if staged.get(&target).is_some_and(Option::is_none) {
+                ABSENT_DIGEST.to_string()
+            } else {
+                digest_of(post_content)
+            };
+            for (start_line, end_line) in
+                provenance::changed_ranges(&file.action, &file.unified_diff, post_content)
+            {
+                files.push(ProvenanceFile {
+                    path: file.path.clone(),
+                    start_line,
+                    end_line,
+                    post_digest: post_digest.clone(),
+                });
+            }
+            if file.action == "rename" {
+                if let Some(source) = file.source_path.as_ref() {
+                    files.push(ProvenanceFile {
+                        path: source.clone(),
+                        start_line: 0,
+                        end_line: 0,
+                        post_digest: ABSENT_DIGEST.to_string(),
+                    });
+                }
+            }
+        }
+        let record = ProvenanceRecord {
+            checkpoint_id: checkpoint_id.to_string(),
+            run_id: request.run_id.clone(),
+            model_id: request.model_id.clone(),
+            conversation_mode: request.conversation_mode.clone(),
+            prompt_hash: request.prompt_hash.clone(),
+            timestamp: request.timestamp.clone(),
+            transcript_uri: if request.transcript_uri.is_empty() {
+                format!("zoc://runs/{}", request.run_id)
+            } else {
+                request.transcript_uri.clone()
+            },
+            files,
+            superseded: false,
+        };
+        let ledger_bytes = match provenance::bytes_with_appended(&root, &record) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                return fail(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    "provenance_failed",
+                    format!("could not record local provenance, so nothing was applied: {reason}"),
+                )
+            }
+        };
+        tx.add_write(root.join(provenance::LEDGER_RELATIVE_PATH), ledger_bytes);
+        Some(record)
+    } else {
+        None
+    };
+
     // One commit for the whole batch. A partial apply is the failure mode the
     // transaction exists to rule out: half a plan is a workspace state no plan
     // described.
@@ -795,6 +1027,7 @@ fn handle_apply_hunks(
             plan_id: request.plan_id,
             applied,
             checkpoint_id,
+            provenance,
         },
     )
 }
@@ -854,6 +1087,7 @@ fn handle_run_command(
     stream: &mut TcpStream,
     body: &[u8],
     workspace: &WorkspaceState,
+    roots: &RunRoots,
 ) -> std::io::Result<()> {
     let Ok(request) = serde_json::from_slice::<RunCommandRequest>(body) else {
         return fail(stream, 422, "Unprocessable Entity", "bad_body", "bad body");
@@ -863,11 +1097,11 @@ fn handle_run_command(
     // allowed to be arbitrary — that is what the permission gate upstream is
     // for — but it does not get to choose a directory outside the workspace.
     let cwd = match request.cwd.as_deref() {
-        Some(raw) => match ensure_within_workspace(workspace, Path::new(raw)) {
+        Some(raw) => match confine_for_run(workspace, roots, &request.run_id, Path::new(raw)) {
             Ok(dir) => dir,
             Err(reason) => return fail(stream, 403, "Forbidden", "path_refused", reason),
         },
-        None => match workspace.get() {
+        None => match root_for_run(workspace, roots, &request.run_id) {
             Some(root) => root,
             None => {
                 return fail(
@@ -1036,7 +1270,16 @@ mod tests {
         let store = Arc::new(CheckpointStore::new(
             std::env::temp_dir().join("zoc-bridge-test-checkpoints"),
         ));
-        let port = start(bridge.clone(), vault, runtime.clone(), workspace, store).expect("bind");
+        let port = start(
+            bridge.clone(),
+            vault,
+            runtime.clone(),
+            workspace,
+            Arc::new(RunRoots::default()),
+            store,
+            Arc::new(NetGuard::from_sources(false, None)),
+        )
+        .expect("bind");
         (bridge, port, runtime)
     }
 
@@ -1067,6 +1310,7 @@ mod tests {
         for route in [
             "/secret",
             "/workspace/read",
+            "/workspace/isolate",
             "/workspace/apply-hunks",
             "/workspace/run-command",
         ] {
@@ -1101,6 +1345,9 @@ mod tests {
         port: u16,
         _guard: tempfile::TempDir,
         root: PathBuf,
+        /// The Run bindings this bridge resolves against, so an isolation test can bind
+        /// one after the listener is already up (UR9.1).
+        roots: Arc<RunRoots>,
     }
 
     impl Drop for Fixture {
@@ -1125,19 +1372,140 @@ mod tests {
         let workspace = Arc::new(WorkspaceState::default());
         workspace.set(Some(root.clone()));
         let store = Arc::new(CheckpointStore::new(guard.path().join("checkpoints")));
+        let roots = Arc::new(RunRoots::default());
 
-        let port = start(bridge.clone(), vault, runtime, workspace, store).expect("bind");
+        let port = start(
+            bridge.clone(),
+            vault,
+            runtime,
+            workspace,
+            roots.clone(),
+            store,
+            Arc::new(NetGuard::from_sources(false, None)),
+        )
+        .expect("bind");
 
         Fixture {
             bridge,
             port,
             _guard: guard,
             root,
+            roots,
         }
     }
 
     fn body_of(response: &str) -> &str {
         response.split("\r\n\r\n").nth(1).unwrap_or("")
+    }
+
+    /// Make the fixture's workspace a real repository with one commit.
+    ///
+    /// A worktree cannot be branched from a repository with no commits, so the commit is
+    /// part of the setup rather than an incidental extra.
+    fn git_init(root: &Path) {
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "-A"],
+            vec!["commit", "-m", "base", "--no-verify"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(root)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    #[test]
+    fn the_isolate_route_binds_the_run_so_its_writes_land_in_its_worktree() {
+        let fixture = fixture();
+        std::fs::write(fixture.root.join("src/a.ts"), "shared\n").expect("write");
+        git_init(&fixture.root);
+
+        let isolated = post(
+            fixture.port,
+            "/workspace/isolate",
+            Some(TEST_TOKEN),
+            &serde_json::json!({ "run_id": "run_route" }).to_string(),
+        );
+        assert!(isolated.contains(" 200 "), "{isolated}");
+        let body = json_of(&isolated);
+        assert_eq!(body["isolated"].as_bool(), Some(true), "{body}");
+        assert_eq!(body["branch"].as_str(), Some("zoc/run/run_route"));
+
+        // The binding is the point: the route did not merely create a directory, it
+        // redirected this Run's writes. Without the `bind` inside `isolate_run` the apply
+        // below lands in the shared checkout and both assertions invert.
+        let applied = post(
+            fixture.port,
+            "/workspace/apply-hunks",
+            Some(TEST_TOKEN),
+            &serde_json::json!({
+                "plan_id": "plan_route",
+                "run_id": "run_route",
+                "checkpoint": false,
+                "files": [{
+                    "path": "src/a.ts",
+                    "action": "modify",
+                    "unified_diff": replace_line_diff("shared", "isolated", 1),
+                }],
+            })
+            .to_string(),
+        );
+        assert!(applied.contains(" 200 "), "{applied}");
+        let worktree = fixture.root.join(".zoc/worktrees/run_route");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("src/a.ts")).expect("worktree"),
+            "isolated\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("src/a.ts")).expect("main"),
+            "shared\n"
+        );
+    }
+
+    #[test]
+    fn a_non_repo_workspace_isolates_nothing_through_the_route_and_says_why() {
+        // UR9.6 as the runtime sees it: a 200 carrying `isolated: false` and a sentence,
+        // not a refusal. A 4xx here would make a Run in a plain directory unable to start
+        // at all — the opposite of degrading to single-checkout behaviour.
+        let fixture = fixture();
+        std::fs::write(fixture.root.join("src/a.ts"), "shared\n").expect("write");
+
+        let response = post(
+            fixture.port,
+            "/workspace/isolate",
+            Some(TEST_TOKEN),
+            &serde_json::json!({ "run_id": "run_plain" }).to_string(),
+        );
+        assert!(response.contains(" 200 "), "{response}");
+        let body = json_of(&response);
+        assert_eq!(body["isolated"].as_bool(), Some(false), "{body}");
+        assert!(
+            body["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not a git repository"),
+            "the surface has nothing to show the user: {body}"
+        );
+
+        // And the Run still works, against the one checkout.
+        let read = post(
+            fixture.port,
+            "/workspace/read",
+            Some(TEST_TOKEN),
+            &serde_json::json!({ "path": "src/a.ts", "run_id": "run_plain" }).to_string(),
+        );
+        assert_eq!(
+            json_of(&read)["content"].as_str(),
+            Some("shared\n"),
+            "{read}"
+        );
     }
 
     fn json_of(response: &str) -> serde_json::Value {
@@ -1161,6 +1529,28 @@ mod tests {
         diff
     }
 
+    fn provenance_metadata(request: &mut serde_json::Value) {
+        let Some(map) = request.as_object_mut() else {
+            return;
+        };
+        map.insert("model_id".into(), serde_json::json!("qwen-coder"));
+        map.insert("conversation_mode".into(), serde_json::json!("agent"));
+        map.insert(
+            "prompt_hash".into(),
+            serde_json::json!(
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ),
+        );
+        map.insert(
+            "timestamp".into(),
+            serde_json::json!("2026-08-13T10:00:00Z"),
+        );
+        map.insert(
+            "transcript_uri".into(),
+            serde_json::json!("zoc://runs/run_1"),
+        );
+    }
+
     #[test]
     fn applies_all_four_actions_in_one_batch_and_rolls_them_all_back() {
         let fixture = fixture();
@@ -1171,7 +1561,7 @@ mod tests {
         std::fs::write(root.join("src/deleted.ts"), "doomed content\n").expect("write");
         std::fs::write(root.join("src/original.ts"), "moving content\n").expect("write");
 
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "plan_id": "plan_1",
             "run_id": "run_1",
             "checkpoint": true,
@@ -1195,6 +1585,7 @@ mod tests {
                 },
             ],
         });
+        provenance_metadata(&mut request);
 
         let response = post(
             fixture.port,
@@ -1274,7 +1665,7 @@ mod tests {
         std::fs::write(root.join("src/fresh.ts"), "keep\nbefore\ntail\n").expect("write");
         std::fs::write(root.join("src/moved.ts"), "changed under us\n").expect("write");
 
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "plan_id": "plan_1",
             "run_id": "run_1",
             "files": [
@@ -1291,6 +1682,7 @@ mod tests {
                 },
             ],
         });
+        provenance_metadata(&mut request);
 
         let response = post(
             fixture.port,
@@ -1331,11 +1723,13 @@ mod tests {
             Arc::new(SecretVault::system()),
             runtime,
             workspace,
+            Arc::new(RunRoots::default()),
             store,
+            Arc::new(NetGuard::from_sources(false, None)),
         )
         .expect("bind");
 
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "plan_id": "plan_1",
             "run_id": "run_1",
             "files": [{
@@ -1344,6 +1738,7 @@ mod tests {
                 "unified_diff": replace_line_diff("before", "after", 2),
             }],
         });
+        provenance_metadata(&mut request);
         let response = post(
             port,
             "/workspace/apply-hunks",
@@ -1573,6 +1968,11 @@ mod tests {
             let request = serde_json::json!({
                 "plan_id": "plan_prop",
                 "run_id": "run_prop",
+                "model_id": "qwen-coder",
+                "conversation_mode": "agent",
+                "prompt_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "timestamp": "2026-08-13T10:00:00Z",
+                "transcript_uri": "zoc://runs/run_prop",
                 "checkpoint": true,
                 "files": files,
             });
@@ -1617,8 +2017,152 @@ mod tests {
             );
             proptest::prop_assert!(rolled.contains(" 200 "), "rollback failed: {}", rolled);
 
-            // The property: apply then rollback is the identity on the workspace.
-            proptest::prop_assert_eq!(snapshot(&root), before);
+            // The property: apply then rollback is the identity on the workspace — every path
+            // except the one the apply is an *account* of.
+            //
+            // The ledger is append-only (UR7), and the checkpoint is captured before it is
+            // staged, so a rollback deliberately leaves the record in place. Erasing it would
+            // make the ledger a mutable view of current state rather than a history, and would
+            // lose the one fact a reviewer wants after an undo: that this Run wrote here.
+            let ledger = PathBuf::from(provenance::LEDGER_RELATIVE_PATH);
+            let mut after_rollback = snapshot(&root);
+            let record_line = after_rollback.remove(&ledger);
+            let mut expected_after = before.clone();
+            expected_after.remove(&ledger);
+            proptest::prop_assert_eq!(after_rollback, expected_after);
+
+            // And the record is still there, now reading superseded: the rollback changed the
+            // bytes the record's digest was taken over, which is exactly what `query` reports.
+            proptest::prop_assert!(record_line.is_some(), "the provenance record was rolled back");
+            let records = provenance::load(&root).unwrap_or_default();
+            proptest::prop_assert_eq!(records.len(), 1);
+            for file in &records[0].files {
+                let restored = provenance::query(
+                    &root,
+                    &provenance::ProvenanceQuery {
+                        path: file.path.clone(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                )
+                .unwrap_or_default();
+                // Non-empty first: `all` over nothing is true, and a query that stopped
+                // matching would otherwise turn this assertion into a no-op.
+                proptest::prop_assert!(!restored.is_empty(), "{} has no record", file.path);
+                proptest::prop_assert!(
+                    restored.iter().all(|record| record.superseded),
+                    "{} should read superseded after a rollback",
+                    file.path
+                );
+            }
         }
+    }
+
+    // ── Per-Run worktree isolation through the bridge (ui-rebuild UR9.1, UR9.2) ──
+
+    /// An isolated Run reads, writes and runs commands in **its** root, not the shared one.
+    ///
+    /// The binding is made by hand rather than by `worktree::create_with`, because what is
+    /// under test is the bridge's resolution: every route has to consult the Run's root, and
+    /// a route that forgot to would pass a lifecycle test and still corrupt the checkout.
+    /// The two copies of `src/a.ts` differ on purpose — identical content would make a read
+    /// of the wrong file indistinguishable from a read of the right one.
+    #[test]
+    fn an_isolated_run_reads_and_writes_its_own_worktree() {
+        let fixture = fixture();
+        let root = &fixture.root;
+        let worktree = root.join(".zoc/worktrees/run_iso");
+        std::fs::create_dir_all(worktree.join("src")).expect("mkdir");
+        std::fs::write(root.join("src/a.ts"), "the main checkout\n").expect("write");
+        std::fs::write(worktree.join("src/a.ts"), "keep\nbefore\ntail\n").expect("write");
+
+        fixture.roots.bind(&crate::worktree::Isolation {
+            run_id: "run_iso".to_string(),
+            root: worktree.display().to_string(),
+            branch: Some("zoc/run/run_iso".to_string()),
+            base: Some("main".to_string()),
+            isolated: true,
+            reason: None,
+        });
+
+        // Read: the Run's own copy, not the shared one.
+        let read = post(
+            fixture.port,
+            "/workspace/read",
+            Some(TEST_TOKEN),
+            &serde_json::json!({ "path": "src/a.ts", "run_id": "run_iso" }).to_string(),
+        );
+        assert!(read.contains(" 200 "), "{read}");
+        assert_eq!(
+            json_of(&read)["content"].as_str(),
+            Some("keep\nbefore\ntail\n")
+        );
+
+        // Apply: into the worktree, and the main checkout is left exactly as it was.
+        let applied = post(
+            fixture.port,
+            "/workspace/apply-hunks",
+            Some(TEST_TOKEN),
+            &serde_json::json!({
+                "plan_id": "plan_iso",
+                "run_id": "run_iso",
+                "checkpoint": false,
+                "files": [{
+                    "path": "src/a.ts",
+                    "action": "modify",
+                    "unified_diff": replace_line_diff("before", "after", 2),
+                }],
+            })
+            .to_string(),
+        );
+        assert!(applied.contains(" 200 "), "{applied}");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("src/a.ts")).expect("worktree"),
+            "keep\nafter\ntail\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/a.ts")).expect("main"),
+            "the main checkout\n",
+            "the shared checkout must not have been touched"
+        );
+
+        // A command with no `cwd` runs in the Run's root, so its `pnpm test` tests what the
+        // Run wrote rather than what another Run is editing.
+        #[cfg(unix)]
+        {
+            let ran = post(
+                fixture.port,
+                "/workspace/run-command",
+                Some(TEST_TOKEN),
+                &serde_json::json!({ "command": "pwd", "run_id": "run_iso" }).to_string(),
+            );
+            assert!(ran.contains(" 200 "), "{ran}");
+            let stdout = json_of(&ran)["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let expected = std::fs::canonicalize(&worktree).expect("canonical");
+            assert_eq!(
+                std::fs::canonicalize(stdout.trim()).expect("reported cwd"),
+                expected,
+                "the command ran in {stdout}"
+            );
+        }
+    }
+
+    /// A Run with no binding is the untouched default (UR9.6): same root, same behaviour.
+    #[test]
+    fn an_unbound_run_still_resolves_against_the_main_checkout() {
+        let fixture = fixture();
+        std::fs::write(fixture.root.join("src/a.ts"), "shared\n").expect("write");
+
+        let read = post(
+            fixture.port,
+            "/workspace/read",
+            Some(TEST_TOKEN),
+            &serde_json::json!({ "path": "src/a.ts", "run_id": "run_unbound" }).to_string(),
+        );
+        assert!(read.contains(" 200 "), "{read}");
+        assert_eq!(json_of(&read)["content"].as_str(), Some("shared\n"));
     }
 }

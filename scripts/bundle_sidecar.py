@@ -27,6 +27,42 @@ DIST = ROOT / "dist" / "sidecar"
 BIN_OUT = ROOT / "apps" / "desktop" / "binaries"
 ENTRY = SERVICE / "src" / "zocai_gateway" / "scripts" / "launch.py"
 
+#: Import roots for the bundle, used for **both** PyInstaller's ``--paths`` and the
+#: ``PYTHONPATH`` it runs under. The two must agree, and keeping one list is what makes
+#: that true: ``--paths`` only steers PyInstaller's static analysis, while
+#: ``--collect-submodules`` imports the package for real in PyInstaller's own
+#: interpreter. A root present in one and missing from the other is how
+#: ``mcp_servers`` shipped absent — see :func:`bundled_mcp_servers`.
+BUNDLE_PATHS = (
+    SERVICE / "src",
+    ROOT / "services",
+    ROOT / "python" / "zocai_evolution" / "src",
+    ROOT / "packages" / "shared-types" / "python",
+)
+
+#: Where the bundled stdio MCP servers live. The directory is the source of truth for
+#: the smoke test rather than a second copy of ``launch.py``'s allowlist: a module added
+#: here but not allowlisted there fails the smoke test, which is the drift worth catching.
+MCP_SERVERS_DIR = ROOT / "services" / "mcp_servers"
+
+
+def bundled_mcp_servers() -> tuple[str, ...]:
+    """Names accepted by ``zoc-studio-agent --mcp-server <name>``.
+
+    ``launch.py`` reaches these through ``importlib.import_module`` at runtime, so
+    PyInstaller's static analysis never sees them — ``--collect-submodules`` is the only
+    thing that pulls them in, and it silently collects *nothing* when the package is not
+    importable in the build interpreter. That combination shipped a sidecar whose every
+    MCP server died instantly with ``ModuleNotFoundError: No module named 'mcp_servers'``,
+    surfacing in the app as "crash - server stream closed" on all three servers.
+    """
+    if not MCP_SERVERS_DIR.is_dir():
+        return ()
+    return tuple(
+        sorted(path.stem for path in MCP_SERVERS_DIR.glob("*.py") if not path.stem.startswith("_"))
+    )
+
+
 # ── Agent_Runtime (Node) target — zoc-agent-chat-rebuild R3.9, R4.3 ────────
 RUNTIME_PKG = ROOT / "apps" / "agent-runtime"
 RUNTIME_BUNDLE = RUNTIME_PKG / "dist" / "agent-runtime.cjs"
@@ -313,14 +349,10 @@ def bundle_python_sidecar(args: argparse.Namespace, triple: str) -> int:
     cmd += [
         "--name",
         "zoc-studio-agent",
-        "--paths",
-        str(SERVICE / "src"),
-        "--paths",
-        str(ROOT / "services"),
-        "--paths",
-        str(ROOT / "python" / "zocai_evolution" / "src"),
-        "--paths",
-        str(ROOT / "packages" / "shared-types" / "python"),
+    ]
+    for path in BUNDLE_PATHS:
+        cmd += ["--paths", str(path)]
+    cmd += [
         "--collect-submodules",
         "zocai_gateway",
         "--collect-submodules",
@@ -350,10 +382,17 @@ def bundle_python_sidecar(args: argparse.Namespace, triple: str) -> int:
         str(ENTRY),
     ]
     print("==> " + " ".join(cmd))
+    # `--collect-submodules` imports each package for real, in *this* interpreter, so the
+    # bundle roots have to be importable here and not merely passed as `--paths`. Without
+    # this the call for `mcp_servers` collects nothing and says nothing.
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [*(str(path) for path in BUNDLE_PATHS), *filter(None, [env.get("PYTHONPATH")])]
+    )
     # PyInstaller can hang on a slow disk or a deadlocked dependency probe.
     # 10 minutes is generous for a fresh build but bounded — CI fails loud
     # instead of burning a runner.
-    subprocess.check_call(cmd, timeout=600)
+    subprocess.check_call(cmd, timeout=600, env=env)
 
     suffix = ".exe" if platform.system().lower() == "windows" else ""
     produced = out / f"zoc-studio-agent{suffix}"
@@ -375,6 +414,32 @@ def bundle_python_sidecar(args: argparse.Namespace, triple: str) -> int:
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         print(f"!! Sidecar smoke test failed: {exc}", file=sys.stderr)
         return 1
+
+    # `--help` returns before the dynamic import, so it is the one path that cannot catch a
+    # missing `mcp_servers`. Each server is started for real instead: stdin is already at EOF,
+    # so a healthy stdio server reads nothing, shuts down and exits 0, while a missing module
+    # exits non-zero with a traceback. Sub-second per server, and it is the only check that
+    # fails when the bundle silently omits them.
+    for name in bundled_mcp_servers():
+        try:
+            subprocess.run(
+                [str(target), "--mcp-server", name],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or b"").decode(errors="replace").strip()
+            print(
+                f"!! Bundled MCP server '{name}' failed to start:\n{detail}",
+                file=sys.stderr,
+            )
+            return 1
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            print(f"!! Bundled MCP server '{name}' smoke test failed: {exc}", file=sys.stderr)
+            return 1
+    print(f"==> MCP servers verified: {', '.join(bundled_mcp_servers()) or 'none found'}")
     return 0
 
 

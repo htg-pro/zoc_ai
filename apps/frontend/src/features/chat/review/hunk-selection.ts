@@ -44,8 +44,13 @@ import { FILE_LEVEL_DECISION, type HunkDecisions } from "../store";
  * A fixed sentinel rather than `sha256("")`, so a `create` whose target appeared under the user's feet
  * is detectable: the file now has a real digest, which differs from this, so the diff is stale and
  * apply is blocked for it rather than silently overwriting a file the plan never saw.
+ *
+ * The value is the runtime's, not this module's invention: `agent-runtime`'s `workspace-client.ts`
+ * declares `absent:0` and both the apply request and the Diff_Part carry it (R10.15). It was `absent`
+ * here while nothing compared against it, which is a trap rather than a bug — the first `baseDigest
+ * === ABSENT_DIGEST` written against the old value would have been silently false for every create.
  */
-export const ABSENT_DIGEST = "absent";
+export const ABSENT_DIGEST = "absent:0";
 
 export interface ApplySelection {
   readonly planId: string;

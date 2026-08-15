@@ -214,3 +214,28 @@ fn granted_commands_all_exist() {
         "capabilities/default.json grants commands that do not exist: {unknown:?}"
     );
 }
+
+#[test]
+fn renderer_can_only_reach_the_guarded_updater_commands() {
+    let source = read(&manifest_dir().join("capabilities").join("default.json"));
+    let capability: serde_json::Value =
+        serde_json::from_str(&source).expect("capabilities/default.json is valid JSON");
+    let permissions = capability["permissions"]
+        .as_array()
+        .expect("the capability has a permissions array");
+
+    assert!(
+        permissions
+            .iter()
+            .all(|entry| entry.as_str() != Some("updater:default")),
+        "the updater plugin bypasses NetGuard when granted directly to the renderer"
+    );
+
+    let granted = capability_allowed_commands();
+    for command in ["network_check", "updater_check", "updater_install"] {
+        assert!(
+            granted.contains(command),
+            "{command} is required for the guarded renderer update flow"
+        );
+    }
+}

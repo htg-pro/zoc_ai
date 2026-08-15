@@ -21,8 +21,10 @@ import {
   takePendingReveal,
 } from "@/lib/editor-actions";
 import type { Severity } from "@/lib/problem-matchers";
+import { workspaceRelative } from "@/lib/paths";
 import { captureMonaco, ensureServicesInitialized, toMonacoModelUri } from "./lsp/monaco-services";
 import { createInlineCompletionsProvider } from "./inline-completions";
+import { describeProvenance } from "./provenance-lens";
 import { streamCompletion } from "@/lib/completions-client";
 import { toast } from "@/components/ui/toast";
 import { InlineEditOverlay, type InlineEditOverlayContext } from "./InlineEditOverlay";
@@ -71,6 +73,7 @@ export function MonacoView({
   const breakpoints = useApp((s) => s.breakpoints[file.path]);
   const minimap = useApp((s) => s.editorSettings.minimap);
   const stickyScroll = useApp((s) => s.editorSettings.stickyScroll);
+  const fontSize = useApp((s) => s.editorSettings.fontSize);
   const diagnostics = useApp((s) => s.diagnostics);
   const workspaceRoot = useApp((s) => s.workspaceRoot);
   const reducedMotion = useReducedMotion();
@@ -99,7 +102,9 @@ export function MonacoView({
     () => ({
       automaticLayout: true,
       fontFamily: "JetBrains Mono, ui-monospace, monospace",
-      fontSize: 13,
+      // UR4.8: the registry setting, not a literal. It was a literal 13 while `editor.fontSize`
+      // sat in the registry with a control and no reader.
+      fontSize,
       lineNumbers: "on" as const,
       glyphMargin: true,
       folding: true,
@@ -116,7 +121,7 @@ export function MonacoView({
       padding: { top: 12 },
       scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
     }),
-    [minimap, stickyScroll],
+    [minimap, stickyScroll, fontSize],
   );
 
   const handleMount = useCallback<OnMount>((editor, monaco) => {
@@ -203,6 +208,22 @@ export function MonacoView({
           fullText: full,
           anchorTop,
         });
+      },
+    });
+    // UR7.5: the ledger answers "which Run wrote this line, with which model" for the
+    // selection. A read of a local file, so it is offered wherever a file is open rather
+    // than only on a Run's own receipt card — the question outlives the transcript.
+    editor.addAction?.({
+      id: "zoc.provenance-for-selection",
+      label: "Zoc: Which Run wrote this?",
+      contextMenuGroupId: "navigation",
+      contextMenuOrder: 1.5,
+      run: (ed) => {
+        const sel = ed.getSelection();
+        if (!sel) return;
+        const state = useApp.getState();
+        const path = workspaceRelative(state.activeFile ?? "", state.workspaceRoot);
+        void describeProvenance(path, sel.startLineNumber, sel.endLineNumber);
       },
     });
     const layout = () => {

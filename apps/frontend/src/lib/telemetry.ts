@@ -27,6 +27,7 @@ import {
   telemetryLog,
   telemetryStats,
 } from "./tauri-bridge";
+import { offlineStatus } from "./tauri-bridge";
 
 /**
  * Kinds accepted by the local-only diagnostic channel ({@link track}).
@@ -219,6 +220,7 @@ export function shouldUpload(stats: { opted_in: boolean; events: number }): bool
  */
 export async function flushTelemetry(): Promise<number> {
   try {
+    if ((await offlineStatus()).enabled) return 0;
     const stats = await telemetryStats();
     if (!shouldUpload(stats)) return 0;
 

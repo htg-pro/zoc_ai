@@ -85,12 +85,19 @@ const COMMANDS: &[&str] = &[
     "apply_patch",
     "apply_transaction",
     "workspace_rollback",
+    // Local provenance ledger (ui-rebuild UR7)
+    "provenance_query",
+    "provenance_export",
+    "provenance_commit_trailer",
     // workspace, onboarding, telemetry
     "desktop_config_get",
     "desktop_config_set",
     // Local-model list, Desktop_Core-owned (R13.6, task 22.1)
     "local_models_get",
     "local_models_set",
+    // Settings scopes on disk (ui-rebuild UR4.1, UR4.3, task 6.2)
+    "settings_scope_get",
+    "settings_scope_set",
     "set_workspace_root",
     "legacy_detect",
     "legacy_import",
@@ -99,6 +106,12 @@ const COMMANDS: &[&str] = &[
     "telemetry_stats",
     "telemetry_drain",
     "telemetry_clear",
+    // Central network policy and guarded updater (ui-rebuild UR8)
+    "offline_status",
+    "offline_set",
+    "network_check",
+    "updater_check",
+    "updater_install",
     // local model server
     "llamacpp_load",
     "llamacpp_unload",
@@ -116,6 +129,25 @@ const COMMANDS: &[&str] = &[
     "agent_runtime_status",
     "runtime_restart",
     "local_model_hardware_fit",
+    // Model_Catalog browse (doc/requirements.md R1, R2)
+    "model_catalog_search",
+    "model_catalog_repo_files",
+    // Model_Catalog downloads (doc/requirements.md R3)
+    "model_catalog_download_start",
+    "model_catalog_download_cancel",
+    // Model_Catalog resume & disk management (doc/requirements.md R5, R6)
+    "model_catalog_list_paused",
+    "model_catalog_download_resume",
+    "model_catalog_discard_paused",
+    "model_catalog_disk_usage",
+    "model_catalog_delete_weights",
+    // Model_Catalog registration into the existing model system (R4.3)
+    "model_catalog_context_length",
+    // Per-Run worktree isolation (ui-rebuild UR9)
+    "worktree_create",
+    "worktree_diff",
+    "worktree_merge",
+    "worktree_remove",
 ];
 
 fn main() {

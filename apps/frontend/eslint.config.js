@@ -150,11 +150,35 @@ export default [
       "no-restricted-imports": ["error", { paths: MOTION_RESTRICTED_PATHS }],
     },
   },
-  // The renderer-seam override for `src/features/agent/rows.tsx` (R9.6) was
-  // removed at 26.1 with the tree it guarded. Its successor is the Chat_Surface's
-  // own seam: `features/chat` consumes `MessagePart` off the transport and has no
-  // SSE client to import, so there is no per-file `no-restricted-imports` block to
-  // replace it with.
+  // Keep the legacy renderer seam enforced while `features/agent/rows.tsx`
+  // remains in the build. Feed rows must arrive through the normalizer, never
+  // directly from the stream, ingest layer, or shared wire-event union.
+  {
+    files: ["src/features/agent/rows.tsx"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            ...MOTION_RESTRICTED_PATHS,
+            {
+              name: "./useAgentStream",
+              message: "Render normalized FeedRow values instead of consuming the stream directly.",
+            },
+            {
+              name: "@/lib/event-ingest",
+              message:
+                "Render normalized FeedRow values instead of consuming ingest events directly.",
+            },
+            {
+              name: "@zoc-studio/shared-types",
+              message: "The renderer must not depend on wire-event types.",
+            },
+          ],
+        },
+      ],
+    },
+  },
   // Test files: relax a couple of rules that are noisy in test scaffolding.
   {
     files: ["**/*.test.{ts,tsx}", "**/__tests__/**/*.{ts,tsx}"],

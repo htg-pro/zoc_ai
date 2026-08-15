@@ -121,8 +121,16 @@ afterEach(async () => {
   // Node's fetch pool keeps the POST/SSE sockets alive after their bodies are
   // consumed. They are test-owned connections, and leaving them to the normal
   // keep-alive timeout makes `server.close()` exceed Vitest's hook deadline.
-  server.closeAllConnections();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await new Promise<void>((resolve, reject) => {
+    // Stop accepting new pooled requests before forcing existing sockets down.
+    // Calling closeAllConnections first leaves a race in which Undici can reuse
+    // or reopen a keep-alive connection before server.close() takes effect.
+    server.close((error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+    server.closeAllConnections();
+  });
 });
 
 interface Submitted {

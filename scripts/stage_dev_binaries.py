@@ -7,11 +7,17 @@
 ``<name>-<rust-target-triple>`` naming convention and live in
 ``apps/desktop/binaries/``.
 
-This script provisions both required binaries for the host triple:
+This script provisions all required binaries for the host triple:
 
 * ``zoc-studio-hotpath`` — built from the ``hotpath`` crate via cargo.
 * ``zoc-studio-agent``   — bundled from the FastAPI sidecar via PyInstaller
   (delegated to ``bundle_sidecar.py``).
+* ``zoc-studio-agent-runtime`` — bundled from the Node Agent_Runtime via
+    esbuild and ``@yao-pkg/pkg`` (also delegated to ``bundle_sidecar.py``).
+* ``llama-server`` — built from the vendored ``vendor/llama.cpp`` submodule via
+  CMake (delegated to ``build_llamacpp.py``), so a clean checkout plus
+  ``make dev`` yields a working local inference engine with no manual setup
+  (Model_Catalog R10.2).
 
 It is **freshness-aware**: a staged binary is rebuilt whenever its source tree
 is newer than the staged file (or the file is missing). This means editing the
@@ -39,6 +45,11 @@ HOTPATH_CRATE = "zoc-studio-hotpath"
 HOTPATH_SRC = ROOT / "crates" / "hotpath"
 AGENT_SRC = ROOT / "services" / "gateway" / "src"
 SHARED_SRC = ROOT / "packages" / "shared-types" / "python"
+RUNTIME_SRC = ROOT / "apps" / "agent-runtime" / "src"
+RUNTIME_PKG = ROOT / "apps" / "agent-runtime" / "package.json"
+RUNTIME_BUNDLE_SCRIPT = ROOT / "apps" / "agent-runtime" / "scripts" / "bundle.mjs"
+RUNTIME_SHARED_SRC = ROOT / "packages" / "shared-types"
+RUNTIME_LOCKFILE = ROOT / "pnpm-lock.yaml"
 
 
 def _exe_suffix() -> str:
@@ -139,6 +150,44 @@ def _stage_agent(triple: str) -> int:
     return subprocess.call([sys.executable, script])
 
 
+def _stage_runtime(triple: str) -> int:
+    """Build the Node Agent_Runtime externalBin when its sources are newer."""
+    suffix = _exe_suffix()
+    target = BIN_OUT / f"zoc-studio-agent-runtime-{triple}{suffix}"
+    if not _is_stale(
+        target,
+        RUNTIME_SRC,
+        RUNTIME_PKG,
+        RUNTIME_BUNDLE_SCRIPT,
+        RUNTIME_SHARED_SRC,
+        RUNTIME_LOCKFILE,
+    ):
+        print(f"==> agent runtime up to date: {target.relative_to(ROOT)}")
+        return 0
+
+    print("==> Bundling Agent_Runtime (source changed or missing)")
+    script = str(ROOT / "scripts" / "bundle_sidecar.py")
+    return subprocess.call(
+        [sys.executable, script, "--target", "runtime"],
+        cwd=str(ROOT),
+    )
+
+
+def _stage_llamacpp(triple: str) -> int:
+    """Build `llama-server` from the vendored submodule (R10.2).
+
+    Delegated rather than inlined: `build_llamacpp.py` keys freshness on the
+    pinned submodule commit, not mtime, because a `git submodule update` rewrites
+    every file's mtime while leaving the code identical — `_is_stale` here would
+    rebuild a 200k-line C++ tree on every checkout.
+    """
+    print("==> Checking llama-server (vendored llama.cpp)")
+    return subprocess.call(
+        [sys.executable, str(ROOT / "scripts" / "build_llamacpp.py")],
+        cwd=str(ROOT),
+    )
+
+
 def main() -> int:
     triple = _detect_triple()
     print(f"==> Staging dev binaries for target {triple}")
@@ -147,7 +196,13 @@ def main() -> int:
     rc = _stage_hotpath(triple)
     if rc != 0:
         return rc
-    return _stage_agent(triple)
+    rc = _stage_agent(triple)
+    if rc != 0:
+        return rc
+    rc = _stage_runtime(triple)
+    if rc != 0:
+        return rc
+    return _stage_llamacpp(triple)
 
 
 if __name__ == "__main__":

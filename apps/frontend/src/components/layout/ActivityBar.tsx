@@ -10,6 +10,7 @@ import {
   FlaskConical,
   MessageSquare,
   Settings,
+  Sparkles,
   Palette,
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -17,13 +18,16 @@ import { useApp, type ActivityView } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
 interface Item {
-  key: ActivityView | "showcase" | "extensions" | "testing";
+  key: ActivityView | "chat" | "showcase" | "extensions" | "testing";
   label: string;
   icon: typeof Files;
   shortcut?: string;
 }
 
 const TOP: Item[] = [
+  // The Assistant leads, because it is the view the app boots into (UR13.1). Its own surface holds
+  // the Session list, so it never opens the side panel — clicking it again returns to the editor.
+  { key: "chat", label: "Assistant", icon: Sparkles, shortcut: "⌘0" },
   { key: "files", label: "Explorer", icon: Files, shortcut: "⌘1" },
   { key: "search", label: "Search", icon: Search, shortcut: "⌘⇧F" },
   { key: "scm", label: "Source Control", icon: GitBranch, shortcut: "⌘⇧G" },
@@ -63,6 +67,12 @@ export function ActivityBar() {
   };
 
   const handleClick = (item: Item) => {
+    if (item.key === "chat") {
+      // Toggle, like Settings: the Assistant is a destination rather than a panel, so the second
+      // click has to lead somewhere and the editor is where the file work is.
+      setMainView(mainView === "chat" ? "editor" : "chat");
+      return;
+    }
     if (item.key === "settings") {
       // Toggle: clicking Settings again returns to the editor instead of
       // leaving the user stuck on the settings page.
@@ -84,7 +94,10 @@ export function ActivityBar() {
       if (!useApp.getState().layout.bottomDockOpen) useApp.getState().toggleBottom();
       return;
     }
-    if (item.key === activity && sidePanelOpen) {
+    // Collapse-on-second-click, but only where the panel is on screen to collapse. The Assistant
+    // view suppresses the side panel (UR13.1), so from there this branch would toggle something
+    // invisible and leave the user on the same view — a dead click on the entry they just pressed.
+    if (mainView !== "chat" && item.key === activity && sidePanelOpen) {
       toggleSide();
       return;
     }
@@ -105,10 +118,12 @@ export function ActivityBar() {
             item={item}
             badge={badgeFor(item.key)}
             active={
-              item.key === "sessions"
-                ? mainView === "sessions" ||
-                  (mainView === "editor" && item.key === activity && sidePanelOpen)
-                : mainView === "editor" && item.key === activity && sidePanelOpen
+              item.key === "chat"
+                ? mainView === "chat"
+                : item.key === "sessions"
+                  ? mainView === "sessions" ||
+                    (mainView === "editor" && item.key === activity && sidePanelOpen)
+                  : mainView === "editor" && item.key === activity && sidePanelOpen
             }
             onClick={() => handleClick(item)}
           />

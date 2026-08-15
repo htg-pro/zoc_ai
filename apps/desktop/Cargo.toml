@@ -36,7 +36,23 @@ tokio = { workspace = true }
 once_cell = "1"
 parking_lot = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-keyring = "3"
+# The features are the dependency. keyring 3 declares **no** `default` feature,
+# so `keyring = "3"` compiles no credential store at all and `keyring::default`
+# resolves to the crate's *mock* — a per-handle map that keeps nothing. Since
+# `SystemKeyStore::get` deliberately reads through a fresh handle, tier 1's
+# durability probe then failed as `Vanished` on every machine, and tier 2 failed
+# with it because its master secret lives in the same keychain: every launch,
+# every OS, straight into Degraded_Secret_Mode (UR4.10).
+#
+# `linux-native` (keyutils) is deliberately absent: it reports `UntilReboot`, and
+# a session keyring wiped at logout is the exact failure the probe was written
+# for. The D-Bus Secret Service is the durable one.
+keyring = { version = "3", features = [
+  "apple-native",
+  "windows-native",
+  "sync-secret-service",
+  "crypto-rust",
+] }
 # ── Secret_Vault tier 2 (zoc-agent-chat-rebuild R14.6) ───────────────────
 # XChaCha20-Poly1305 for its 192-bit nonce: the vault is rewritten on every key
 # change with no coordination point for a counter, so random nonces must be safe.

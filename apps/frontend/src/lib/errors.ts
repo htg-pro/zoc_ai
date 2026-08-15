@@ -137,7 +137,7 @@ const MESSAGES: Record<string, string> = {
   [ErrorCodes.runFailed]: "The run stopped because of an error. See logs for details.",
   [ErrorCodes.cancelled]: "Stopped.",
   [ErrorCodes.offline]:
-    "The local agent service is not reachable. Check that the app finished starting up.",
+    "Offline mode blocked this network action. Turn it off or continue with a local model.",
   [ErrorCodes.terminalCwdInvalid]:
     "The terminal working directory is not inside the open workspace.",
   [ErrorCodes.terminalSpawnFailed]: "The terminal could not be started.",

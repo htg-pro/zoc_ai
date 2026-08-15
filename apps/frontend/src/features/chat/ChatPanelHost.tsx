@@ -38,13 +38,13 @@ import {
   type ProviderConfig,
 } from "@/lib/providers";
 import { useApp } from "@/lib/store";
-import { getSetting, subscribeSettings } from "@/lib/settings";
-import { runtimeRestart } from "@/lib/tauri-bridge";
+import { subscribeSettings } from "@/lib/settings";
+import { provenanceCommitTrailer, provenanceExport, runtimeRestart } from "@/lib/tauri-bridge";
 import { currentViewerContext } from "@/lib/viewer-context";
 import { getWorkspaceServicesClient } from "@/lib/workspace-services-client";
 import { ChatPanel } from "./ChatPanel";
 import type { PermissionMode } from "./composer/mode-consequence";
-import { createBrowserTranscriptionBackend } from "./composer/voice-input";
+import { transcriptionBackendFor, transcriptionSetting } from "./composer/voice-input";
 import { modelChoice, type ModelChoice } from "./header/model-catalogue";
 import { loadTranscript } from "./transcript-persistence";
 import type { ZocUIMessage } from "./wire/ui-message";
@@ -242,23 +242,34 @@ export function ChatPanelHost({ className }: { className?: string }) {
     openSettings("providers");
   }, [openSettings]);
 
+  const onExportProvenance = useCallback(
+    (path?: string) => provenanceExport(path === undefined ? {} : { path }),
+    [],
+  );
+
+  const onCopyCommitTrailer = useCallback(async (runId: string) => {
+    const { trailer } = await provenanceCommitTrailer(runId);
+    if (typeof navigator === "undefined" || navigator.clipboard === undefined) {
+      throw new Error("Clipboard access is unavailable. The commit was not changed.");
+    }
+    await navigator.clipboard.writeText(trailer);
+  }, []);
+
   // Permission_Mode has no home outside this window yet. `agent.autonomy` in the settings registry is a
   // Low/Medium/High vocabulary rather than ask/auto/deny, and mapping one onto the other would invent a
   // policy neither surface states.
   // ponytail: per-window state, add a `agent.permissionMode` setting when it needs to survive a reload.
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("ask");
-  const [voiceBackendSetting, setVoiceBackendSetting] = useState(() =>
-    String(getSetting("agent.transcriptionBackend") ?? "none"),
-  );
+  const [voiceBackendSetting, setVoiceBackendSetting] = useState(transcriptionSetting);
   useEffect(
     () =>
       subscribeSettings(() => {
-        setVoiceBackendSetting(String(getSetting("agent.transcriptionBackend") ?? "none"));
+        setVoiceBackendSetting(transcriptionSetting());
       }),
     [],
   );
   const transcriptionBackend = useMemo(
-    () => (voiceBackendSetting === "browser" ? createBrowserTranscriptionBackend() : null),
+    () => transcriptionBackendFor(voiceBackendSetting),
     [voiceBackendSetting],
   );
 
@@ -284,6 +295,7 @@ export function ChatPanelHost({ className }: { className?: string }) {
       viewerHost={viewer.host}
       className={className ?? "h-full"}
       transcriptionBackend={transcriptionBackend}
+      review={{ onExportProvenance, onCopyCommitTrailer }}
       {...(restoredMessages === null ? {} : { initialMessages: restoredMessages })}
       {...(viewer.readOnly
         ? // R1.4: a viewer gets no mutating handler at all, not a disabled control. The panel omits the

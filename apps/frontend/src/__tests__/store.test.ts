@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useApp } from "@/lib/store";
-import { setSetting } from "@/lib/settings";
+import { setSetting, getSetting, resetSetting } from "@/lib/settings";
 import { setTrust, setRunMode } from "@/lib/trust";
 import * as agentClient from "@/lib/agent-client";
 import * as bridge from "@/lib/tauri-bridge";
@@ -963,7 +963,9 @@ describe("app store", () => {
 
   // ── Phase 9: editor workbench ───────────────────────────────────────────
   it("toggleEditorSetting flips minimap/stickyScroll/breadcrumbs", () => {
-    useApp.setState({ editorSettings: { minimap: false, stickyScroll: false, breadcrumbs: true } });
+    useApp.setState({
+      editorSettings: { minimap: false, stickyScroll: false, breadcrumbs: true, fontSize: 13 },
+    });
     useApp.getState().toggleEditorSetting("minimap");
     expect(useApp.getState().editorSettings.minimap).toBe(true);
     useApp.getState().toggleEditorSetting("stickyScroll");
@@ -1060,15 +1062,27 @@ describe("app store", () => {
     } as Storage);
     try {
       setSetting("user", "editor.minimap", true);
+      setSetting("user", "editor.stickyScroll", true);
+      setSetting("user", "editor.breadcrumbs", false);
       setSetting("user", "agent.autonomy", "Low");
       setSetting("workspace", "agent.defaultMode", "ask");
       useApp.getState().applyEffectiveSettings({ includeMode: true });
       expect(useApp.getState().editorSettings.minimap).toBe(true);
+      // Every editor toggle, not just the first: each is a registry entry, and a reader that
+      // resolved one key and dropped the rest is the defect UR4.8 names — invisible from the
+      // Settings page, which would still show the value the user picked.
+      expect(useApp.getState().editorSettings.stickyScroll).toBe(true);
+      expect(useApp.getState().editorSettings.breadcrumbs).toBe(false);
       expect(useApp.getState().autonomy).toBe("Low");
       expect(useApp.getState().agentMode).toBe("ask");
     } finally {
       vi.stubGlobal("localStorage", realLocalStorage);
       useApp.setState({ agentMode: "agent", autonomy: "High" });
+      resetSetting("user", "editor.minimap");
+      resetSetting("user", "editor.stickyScroll");
+      resetSetting("user", "editor.breadcrumbs");
+      resetSetting("user", "agent.autonomy");
+      resetSetting("workspace", "agent.defaultMode");
     }
   });
 
@@ -1138,6 +1152,45 @@ describe("app store", () => {
       expect(useApp.getState().taskRuns["npm:test"]).toBeUndefined();
     } finally {
       vi.restoreAllMocks();
+    }
+  });
+
+  /**
+   * ui-rebuild UR4.4. The workspace settings scope became a file *inside* the project in task 6.2,
+   * and `settings_scope_set` resolves that path from Desktop_Core's current root — so the order of
+   * these three calls is the difference between correct settings and one project's overrides
+   * written into another's `.zoc/settings.json`.
+   */
+  it("flushes settings against the old project before re-pointing the root, then re-reads (UR4.4)", async () => {
+    const order: string[] = [];
+    vi.spyOn(bridge, "isTauri").mockReturnValue(true);
+    vi.spyOn(bridge, "settingsScopeSet").mockImplementation(async (_scope, values) => {
+      order.push("write");
+      return values;
+    });
+    vi.spyOn(bridge, "settingsScopeGet").mockImplementation(async () => {
+      order.push("read");
+      return { "agent.autonomy": "Low" };
+    });
+    vi.spyOn(bridge, "setWorkspaceRoot").mockImplementation(async () => {
+      order.push("repoint");
+      return true;
+    });
+
+    try {
+      // A change made moments before the switch: still debounced, and aimed at the old project.
+      setSetting("workspace", "agent.autonomy", "High");
+
+      await useApp.getState().setWorkspaceRoot("/ws/other");
+
+      expect(order).toEqual(["write", "repoint", "read"]);
+      // And the new project's file beats the previous project's cached override — which is not
+      // what boot's hydration would do, since that migrates a cache-only scope *up* to disk.
+      expect(getSetting("agent.autonomy")).toBe("Low");
+      expect(useApp.getState().autonomy).toBe("Low");
+    } finally {
+      vi.restoreAllMocks();
+      resetSetting("workspace", "agent.autonomy");
     }
   });
 });

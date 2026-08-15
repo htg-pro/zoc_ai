@@ -56,7 +56,8 @@ describe("plugin host", () => {
     expect(getPlugins()).toHaveLength(1);
     expect(getCommand("hello.say")).toBeUndefined();
     expect(registerPluginCommand("hello", "hello.say")).toBe(true);
-    expect(getCommand("hello.say")).toMatchObject({ category: "Plugin", icon: "Puzzle" });
+    // "Extension" is the palette's own word for this concept (UR6.9, task 8.6).
+    expect(getCommand("hello.say")).toMatchObject({ category: "Extension", icon: "Puzzle" });
     expect(getCommands().some((c) => c.id === "hello.say")).toBe(true);
     expect(activeContributedViews()).toEqual([
       expect.objectContaining({ id: "hello.view", name: "Hello", pluginId: "hello" }),

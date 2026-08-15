@@ -5,9 +5,14 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ChatMotionProvider } from "@/lib/reduced-motion-provider";
+import { resetSetting, setSetting } from "@/lib/settings";
 import { Composer } from "../composer/Composer";
 import type { ContextCensus, ModelReference } from "../composer/context-figures";
-import type { TranscriptionBackend } from "../composer/voice-input";
+import {
+  transcriptionBackendFor,
+  transcriptionSetting,
+  type TranscriptionBackend,
+} from "../composer/voice-input";
 import { resetChatSurface } from "./transcript-harness";
 
 const MODEL: ModelReference = {
@@ -97,5 +102,50 @@ describe("voice input", () => {
     expect(input.disabled).toBe(false);
     fireEvent.change(input, { target: { value: "typing still works" } });
     expect(input.value).toBe("typing still works");
+  });
+});
+
+/**
+ * Which backend the `agent.transcriptionBackend` setting selects — ui-rebuild UR4.8 (task 6.6).
+ *
+ * The tests above hand `Composer` a backend directly, which is the right shape for R31 and proves
+ * nothing about where a real one comes from. This is the other half: the registry entry is only
+ * worth having if its value is what decides, and the two ways that fails are independent — reading
+ * the wrong key, and mapping a value to the wrong backend.
+ *
+ * jsdom has no `SpeechRecognition`, so the constructor is stubbed. Without it "browser" and "none"
+ * both produce null and every assertion here would pass while asserting nothing.
+ */
+describe("the transcription backend follows its setting (UR4.8)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("SpeechRecognition", class {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetSetting("user", "agent.transcriptionBackend");
+    resetSetting("workspace", "agent.transcriptionBackend");
+  });
+
+  it("reads the registry key, and defaults to no microphone at all", () => {
+    expect(transcriptionSetting()).toBe("none");
+    expect(transcriptionBackendFor(transcriptionSetting())).toBeNull();
+
+    setSetting("user", "agent.transcriptionBackend", "browser");
+    expect(transcriptionSetting()).toBe("browser");
+    expect(transcriptionBackendFor(transcriptionSetting())).not.toBeNull();
+
+    // Back to "none" turns it off again, and the first test above is what that costs the user: no
+    // voice control in the composer at all.
+    setSetting("user", "agent.transcriptionBackend", "none");
+    expect(transcriptionBackendFor(transcriptionSetting())).toBeNull();
+  });
+
+  it("gives no backend when the renderer has no speech recognition, however the setting reads", () => {
+    // The setting selects a *browser* facility, which a locked-down webview may not have. The
+    // control has to be absent rather than throw on click.
+    vi.unstubAllGlobals();
+    setSetting("user", "agent.transcriptionBackend", "browser");
+    expect(transcriptionBackendFor(transcriptionSetting())).toBeNull();
   });
 });

@@ -39,7 +39,7 @@ TS_DIR = REPO_ROOT / "packages" / "shared-types" / "typescript" / "src"
 #: Every file the generator emits. R7.4 covers the whole directory, not just the
 #: module this milestone adds, so the hand-edit case is parameterised across all
 #: three rather than asserted once against `message-parts.ts`.
-GENERATED = ("index.ts", "agent-events.ts", "message-parts.ts")
+GENERATED = ("index.ts", "agent-events.ts", "message-parts.ts", "model-catalog.ts")
 
 requires_pnpm = pytest.mark.skipif(
     shutil.which("pnpm") is None, reason="pnpm is not on PATH in this environment"

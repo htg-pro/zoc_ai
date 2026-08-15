@@ -62,6 +62,7 @@ class ErrorCode:
     MODEL_UNAVAILABLE: Final = "model_unavailable"
     CONTEXT_WINDOW_EXCEEDED: Final = "context_window_exceeded"
     PROVIDER_AUTH_INVALID: Final = "provider_auth_invalid"
+    OFFLINE: Final = "offline"
     MODE_NOT_PERMITTED: Final = "mode_not_permitted"
     INVALID_REQUEST: Final = "invalid_request"
     TERMINAL_NOT_FOUND: Final = "terminal_not_found"
@@ -112,6 +113,9 @@ ERROR_MESSAGES: Final[dict[str, str]] = {
     ),
     ErrorCode.PROVIDER_AUTH_INVALID: (
         "The provider rejected the API key. Check the key in Settings and try again."
+    ),
+    ErrorCode.OFFLINE: (
+        "Enforced offline mode is on. Turn it off before using network-backed features."
     ),
     ErrorCode.MODE_NOT_PERMITTED: ("That action is not available in the current chat mode."),
     ErrorCode.INVALID_REQUEST: "The request was incomplete or malformed.",

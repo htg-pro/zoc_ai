@@ -193,6 +193,15 @@ export function classifyRunError(error: unknown, subject: FailureSubject = {}): 
     };
   }
 
+  if (errnoOf(error) === ErrorCode.OFFLINE) {
+    return {
+      code: ErrorCode.OFFLINE,
+      message: "Offline mode blocked the provider request before it left this machine.",
+      details: null,
+      retryable: false,
+    };
+  }
+
   if (APICallError.isInstance(error)) return fromApiCall(error, subject);
   if (NoSuchModelError.isInstance(error)) {
     return {

@@ -64,6 +64,9 @@ export interface ChatHeaderProps {
   onCompact?: () => void;
   onRestartRuntime?: () => void;
   onOpenRules?: () => void;
+  /** The next Run's worktree isolation, in the menu rather than on the row (ui-rebuild UR9.1). */
+  isolation?: boolean;
+  onIsolationChange?: (isolation: boolean) => void;
   className?: string;
 }
 
@@ -86,6 +89,8 @@ export function ChatHeader({
   onCompact,
   onRestartRuntime,
   onOpenRules,
+  isolation,
+  onIsolationChange,
   className,
 }: ChatHeaderProps) {
   return (
@@ -135,6 +140,8 @@ export function ChatHeader({
         {...(onCompact === undefined ? {} : { onCompact })}
         {...(onRestartRuntime === undefined ? {} : { onRestartRuntime })}
         {...(onOpenRules === undefined ? {} : { onOpenRules })}
+        {...(isolation === undefined ? {} : { isolation })}
+        {...(onIsolationChange === undefined ? {} : { onIsolationChange })}
       />
     </header>
   );

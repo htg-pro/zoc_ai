@@ -32,35 +32,29 @@ exports[`Composer preservation — chrome structure and tokens > preserves the C
     <div
       class="flex flex-wrap items-center gap-1.5 px-2 pb-2 pt-1"
     >
-      <div
-        class="flex items-center rounded-lg border border-[#1E1E23] bg-[#0F0F14] p-0.5"
+      <button
+        aria-controls="radix-:r1:"
+        aria-expanded="false"
+        aria-haspopup="menu"
+        aria-label="Conversation mode: Agent"
+        class="inline-flex items-center gap-1.5 rounded-lg border border-[#1E1E23] bg-[#0F0F14] px-2.5 py-1 text-[11px] font-medium transition-colors text-[#9B6AF1] hover:border-[#3F3F46] hover:bg-[#15151A]"
+        data-state="closed"
+        data-testid="mode-switch"
+        title="Change conversation mode"
+        type="button"
       >
-        <button
-          class="px-2.5 py-1 text-[11px] rounded-md font-medium transition-all text-[#52525B] hover:text-[#A1A1AA]"
-          title="Ask: read-only Q&A"
-          type="button"
-        >
-          Ask
-        </button>
-        <button
-          class="flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-md font-medium transition-all text-[#52525B] hover:text-[#A1A1AA]"
-          title="Plan: show the full plan and wait for approval before editing"
-          type="button"
-        >
-          <span
-            class="h-3 w-3"
-            data-icon="ClipboardList"
-          />
-          Plan
-        </button>
-        <button
-          class="px-2.5 py-1 text-[11px] rounded-md font-medium transition-all bg-[#2A1F4E] text-[#9B6AF1] shadow-sm"
-          title="Agent: full autonomy"
-          type="button"
-        >
+        <span
+          class="h-3 w-3"
+          data-icon="Bot"
+        />
+        <span>
           Agent
-        </button>
-      </div>
+        </span>
+        <span
+          class="h-3 w-3 opacity-60"
+          data-icon="ChevronDown"
+        />
+      </button>
       <button
         aria-label="Autonomy level: Medium"
         class="flex items-center gap-1.5 rounded-md border border-[#1E1E23] bg-[#0F0F14] px-2 py-0.5 text-[10.5px] text-[#71717A] transition-colors hover:bg-[#141419]"
@@ -175,35 +169,29 @@ exports[`Composer preservation — chrome structure and tokens > preserves the C
     <div
       class="flex flex-wrap items-center gap-1.5 px-2 pb-2 pt-1"
     >
-      <div
-        class="flex items-center rounded-lg border border-[#1E1E23] bg-[#0F0F14] p-0.5"
+      <button
+        aria-controls="radix-:r0:"
+        aria-expanded="false"
+        aria-haspopup="menu"
+        aria-label="Conversation mode: Ask"
+        class="inline-flex items-center gap-1.5 rounded-lg border border-[#1E1E23] bg-[#0F0F14] px-2.5 py-1 text-[11px] font-medium transition-colors text-[#60a5fa] hover:border-[#3F3F46] hover:bg-[#15151A]"
+        data-state="closed"
+        data-testid="mode-switch"
+        title="Change conversation mode"
+        type="button"
       >
-        <button
-          class="px-2.5 py-1 text-[11px] rounded-md font-medium transition-all bg-[#1A3A5C] text-[#60a5fa] shadow-sm"
-          title="Ask: read-only Q&A"
-          type="button"
-        >
+        <span
+          class="h-3 w-3"
+          data-icon="MessageCircle"
+        />
+        <span>
           Ask
-        </button>
-        <button
-          class="flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-md font-medium transition-all text-[#52525B] hover:text-[#A1A1AA]"
-          title="Plan: show the full plan and wait for approval before editing"
-          type="button"
-        >
-          <span
-            class="h-3 w-3"
-            data-icon="ClipboardList"
-          />
-          Plan
-        </button>
-        <button
-          class="px-2.5 py-1 text-[11px] rounded-md font-medium transition-all text-[#52525B] hover:text-[#A1A1AA]"
-          title="Agent: full autonomy"
-          type="button"
-        >
-          Agent
-        </button>
-      </div>
+        </span>
+        <span
+          class="h-3 w-3 opacity-60"
+          data-icon="ChevronDown"
+        />
+      </button>
       <span
         aria-label="Read-only mode"
         class="flex items-center gap-1 rounded-md border border-[#60a5fa]/20 bg-[#60a5fa]/8 px-2 py-0.5 text-[10.5px] text-[#60a5fa]"

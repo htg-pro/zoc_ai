@@ -1,6 +1,8 @@
 /** Transcription backend abstraction and browser implementation — zoc-agent-chat-rebuild R31. */
 /** Feature: zoc-agent-chat-rebuild, task 35.1 (R31.1, R31.2, R31.3, R31.4, R31.5). */
 
+import { getSetting } from "@/lib/settings";
+
 export interface TranscriptionSession {
   stop(): void;
 }
@@ -94,4 +96,24 @@ export function createBrowserTranscriptionBackend(): TranscriptionBackend | null
       return { stop: () => recognition.stop() };
     },
   };
+}
+
+/**
+ * The voice backend `agent.transcriptionBackend` selects — ui-rebuild UR4.8 (task 6.6).
+ *
+ * Here rather than in `ChatPanelHost` — its only caller — because the host is a component module and
+ * an exported function there costs fast refresh. Two functions rather than one because the host
+ * needs the *string* as its render signal (it is what `subscribeSettings` sets) and the backend as
+ * the value it passes down.
+ *
+ * `"none"` is the absence rather than a backend, so the setting's default and a value this build
+ * does not recognise agree: no microphone control at all, since the composer omits it on a null
+ * backend.
+ */
+export function transcriptionSetting(): string {
+  return String(getSetting("agent.transcriptionBackend") ?? "none");
+}
+
+export function transcriptionBackendFor(setting: string): TranscriptionBackend | null {
+  return setting === "browser" ? createBrowserTranscriptionBackend() : null;
 }

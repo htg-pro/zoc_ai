@@ -37,6 +37,7 @@ def _bare_app(settings_obj: GatewaySettings, host: _SpyHost) -> FastAPI:
     setattr(app.state, STATE_SETTINGS_KEY, settings_obj)
 
     async def _resolve() -> _SpyHost:
+        host.calls.append("resolve")
         return host
 
     app.include_router(create_mcp_router(_resolve))  # type: ignore[arg-type]
@@ -45,8 +46,10 @@ def _bare_app(settings_obj: GatewaySettings, host: _SpyHost) -> FastAPI:
 
 _ENDPOINTS = [
     ("GET", "/v1/mcp/servers", None),
+    ("GET", "/v1/mcp/tools", None),
     ("POST", "/v1/mcp/reload", None),
     ("POST", "/v1/mcp/test", {"id": "x", "command": "c"}),
+    ("POST", "/v1/mcp/call", {"name": "mcp::x::y", "arguments": {}}),
 ]
 
 
@@ -65,12 +68,30 @@ def test_rejected_admission_has_no_side_effect(
     assume(token != "secret")  # anything but the configured token must be rejected
     spy = _SpyHost()
     non_loopback = GatewaySettings(host="0.0.0.0", port=0, auth_token="secret")
-    client = TestClient(_bare_app(non_loopback, spy))
     method, url, body = endpoint
     headers = {"X-Zoc-Studio-Token": token} if token else {}
-    resp = client.request(method, url, json=body, headers=headers)
+    with TestClient(_bare_app(non_loopback, spy)) as client:
+        resp = client.request(method, url, json=body, headers=headers)
     assert resp.status_code == 401
     assert spy.calls == []  # handler never ran → no config/session/status/toolset side effect
+
+
+def test_offline_refuses_every_mcp_route_before_resolving_the_host() -> None:
+    spy = _SpyHost()
+    app = FastAPI()
+    setattr(app.state, STATE_SETTINGS_KEY, GatewaySettings())
+
+    async def _resolve() -> _SpyHost:
+        spy.calls.append("resolve")
+        return spy
+
+    app.include_router(create_mcp_router(_resolve, lambda: True))  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        for method, url, body in _ENDPOINTS:
+            response = client.request(method, url, json=body)
+            assert response.status_code == 409
+            assert response.json()["detail"]["code"] == "offline"
+    assert spy.calls == []
 
 
 def test_servers_admitted_on_loopback(tmp_path) -> None:

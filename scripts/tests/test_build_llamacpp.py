@@ -1,0 +1,103 @@
+"""Guard for the llama.cpp staging target — Model_Catalog R9-R10, R13.3.
+
+Covers the three facts the packaged build depends on and nothing else:
+
+- the vendor submodule is present and its gitlink is the same commit the
+  engine was built from (otherwise `stage_dev_binaries.py` would silently
+  stage a stale binary),
+- every ``externalBin`` entry the engine needs is declared in
+  ``tauri.conf.json`` (the file Tauri's bundler reads), and
+- the output triple matches what ``bundle_sidecar`` resolves (one triple
+  string drives both the shell plugin and the bundler).
+
+The build itself is not exercised here: it compiles a 200k-line C++ tree and
+takes minutes, so it is verified by running `scripts/build_llamacpp.py`,
+which is what `pnpm dev` / `make dev` do.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+REPO_ROOT = SCRIPTS.parent
+sys.path.insert(0, str(SCRIPTS))
+
+import build_llamacpp  # noqa: E402
+import bundle_sidecar  # noqa: E402
+
+
+def test_submodule_is_present_and_pinned() -> None:
+    # `git ls-files -s` on a gitlink prints `<mode> <sha> 0\t<path>`; mode 160000
+    # is the submodule entry. If this ever regresses (submodule dropped), the
+    # build would compile against an empty tree and only fail at link time.
+    out = subprocess.check_output(["git", "ls-files", "-s", "vendor/llama.cpp"], text=True)
+    assert out.startswith("160000 "), out
+    sha = out.split()[1]
+    assert len(sha) == 40 and set(sha) <= set("0123456789abcdef")
+    assert (build_llamacpp.VENDOR / "CMakeLists.txt").is_file()
+    assert build_llamacpp._pinned_commit() == sha
+
+
+def test_llama_server_is_a_declared_external_bin() -> None:
+    config = json.loads((REPO_ROOT / "apps" / "desktop" / "tauri.conf.json").read_text())
+    assert "binaries/llama-server" in config["bundle"]["externalBin"]
+
+
+def test_triple_matches_bundle_sidecar() -> None:
+    # The staged filename carries the triple; if the two scripts ever disagree,
+    # Tauri's bundler looks for one name while staging wrote another.
+    assert build_llamacpp._detect_triple() == bundle_sidecar._detect_triple()
+
+
+def test_release_workflow_builds_the_engine_on_every_os() -> None:
+    """R13.1/13.2 — the engine job's shape, which cannot be run locally.
+
+    Worth pinning because the matrix hard-codes triples that must match what
+    ``build_llamacpp.py`` writes: a drift there is a CI job that builds the
+    engine and then asserts a path that never exists, on a platform the
+    maintainer does not have.
+    """
+    yaml = pytest.importorskip("yaml", reason="PyYAML is not a declared dependency")
+    doc = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text())
+
+    engine = doc["jobs"]["engine"]
+    legs = engine["strategy"]["matrix"]["include"]
+    assert {leg["os"] for leg in legs} == {"ubuntu-latest", "macos-latest", "windows-latest"}
+
+    for leg in legs:
+        assert leg["triple"].count("-") >= 2, leg
+        assert leg["exe"] == (".exe" if "windows" in leg["os"] else "")
+        # Windows is the one leg with no toolchain install and no ccache;
+        # if that ever flips, the empty-string `if:` guards must flip too.
+        if "windows" in leg["os"]:
+            assert leg["toolchain"] == "" and leg["cache-dir"] == ""
+        else:
+            assert "cmake" in leg["toolchain"] and leg["cache-dir"]
+
+    body = " ".join(str(step.get("run", "")) for step in engine["steps"])
+    # The path the job asserts must be the path the script writes.
+    assert "apps/desktop/binaries/llama-server-" in body
+    assert "scripts/build_llamacpp.py" in body
+
+    # Repo convention: third-party actions are pinned by commit SHA.
+    for step in engine["steps"]:
+        uses = step.get("uses")
+        if uses:
+            assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), uses
+
+
+def test_output_stamped_with_the_pinned_commit() -> None:
+    # 10.4: a clean checkout + `make dev` must yield a working engine. A binary
+    # whose stamp is missing or stale is treated as absent, so this also guards
+    # the rebuild-on-bump path from shipping a stale build.
+    triple = build_llamacpp._detect_triple()
+    stamp = build_llamacpp.BIN_OUT / f"llama-server-{triple}.commit"
+    assert stamp.is_file(), f"{stamp} is missing; run make dev"
+    assert stamp.read_text().strip() == build_llamacpp._pinned_commit()

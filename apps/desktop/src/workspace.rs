@@ -43,8 +43,19 @@ pub fn ensure_within_workspace(state: &WorkspaceState, target: &Path) -> Result<
     let root = state
         .get()
         .ok_or_else(|| "no workspace root configured".to_string())?;
+    ensure_within_root(&root, target)
+}
+
+/// The same confinement, against a root the caller names.
+///
+/// Split out for ui-rebuild UR9: an isolated Run's paths resolve against its own
+/// worktree, not against the process-wide workspace root, and there must be
+/// exactly **one** implementation of "is this path inside that directory" for both
+/// cases. A second copy is the shape a confinement bypass takes — a fix applied to
+/// one caller and not the other.
+pub fn ensure_within_root(root: &Path, target: &Path) -> Result<PathBuf, String> {
     let root_canon =
-        std::fs::canonicalize(&root).map_err(|e| format!("workspace root invalid: {e}"))?;
+        std::fs::canonicalize(root).map_err(|e| format!("workspace root invalid: {e}"))?;
 
     let joined = if target.is_absolute() {
         target.to_path_buf()
@@ -136,6 +147,12 @@ pub fn ensure_within_workspace(state: &WorkspaceState, target: &Path) -> Result<
     Ok(resolved)
 }
 
+/// One settings scope as stored: a flat map of setting key → JSON value.
+///
+/// A `Map` rather than a struct because the registry that gives these keys meaning
+/// is the renderer's — see [`DesktopConfig::settings_user`].
+pub type SettingsMap = serde_json::Map<String, serde_json::Value>;
+
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct DesktopConfig {
     pub workspace_root: Option<String>,
@@ -157,6 +174,41 @@ pub struct DesktopConfig {
     /// the model list by omitting it.
     #[serde(default)]
     pub local_models: Vec<serde_json::Value>,
+    /// The **user** settings scope — ui-rebuild UR4.1, UR4.3, designs §5.
+    ///
+    /// Opaque for exactly the reason `local_models` is. `lib/settings.ts` owns
+    /// `SETTINGS_REGISTRY` and validates every value against it on both read and
+    /// write, so a typed mirror here would be a second copy of that schema and
+    /// every setting added on the TypeScript side would silently vanish on the
+    /// next write.
+    ///
+    /// Written only by [`settings_scope_set`], and carried across untouched by
+    /// [`desktop_config_set`] — a renderer config write must not be able to erase
+    /// the user's settings by omitting them, which is how the model list is
+    /// protected too.
+    ///
+    /// The *workspace* scope is not here: it lives in `<root>/.zoc/settings.json`
+    /// so it travels with the project and can be read without a `$HOME`.
+    #[serde(default)]
+    pub settings_user: SettingsMap,
+    /// Is the Hugging Face model catalog allowed to reach the network?
+    /// (doc/requirements.md R8.2, task 7.1)
+    ///
+    /// `#[serde(default)]` on a `bool` gives `false`, which is the ship default
+    /// design §11 asks for: a "local-first" app does not make its first outbound
+    /// request because a user opened Settings. Every existing install therefore
+    /// reads as opted-out without a migration.
+    ///
+    /// Unlike `local_models`, this **is** carried from the incoming config by
+    /// [`desktop_config_set`] — it is a user-facing toggle whose only writer is
+    /// the Settings page, so honouring the renderer's value is the point.
+    #[serde(default)]
+    pub catalog_enabled: bool,
+    /// User-controlled half of ui-rebuild UR8's enforced offline policy.
+    /// The `ZOC_OFFLINE` environment variable is deliberately not persisted;
+    /// `net_guard` resolves it above this value and reports the effective state.
+    #[serde(default)]
+    pub offline_enabled: bool,
 }
 
 fn config_path() -> PathBuf {
@@ -185,6 +237,15 @@ fn write_config_at(path: &Path, config: &DesktopConfig) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| e.to_string())
 }
 
+/// Persist the complete Desktop_Core configuration.
+///
+/// Kept crate-visible for policy owners such as `net_guard`; renderer writes
+/// still go through the narrower commands below so stale UI state cannot erase
+/// independently-owned fields.
+pub(crate) fn write_config(config: &DesktopConfig) -> Result<(), String> {
+    write_config_at(&config_path(), config)
+}
+
 /// Replace the stored model list, leaving every other config field as it was.
 ///
 /// Read-modify-write rather than a whole-config write from the renderer: the
@@ -199,6 +260,50 @@ fn set_local_models_at(
     cfg.local_models = models;
     write_config_at(path, &cfg)?;
     Ok(cfg.local_models)
+}
+
+/// Replace the stored user settings, leaving every other config field as it was.
+///
+/// Read-modify-write for the same reason [`set_local_models_at`] is: the settings
+/// page and the workspace picker write at different times from different surfaces.
+fn set_settings_user_at(path: &Path, values: SettingsMap) -> Result<SettingsMap, String> {
+    let mut cfg = read_config_at(path);
+    cfg.settings_user = values;
+    write_config_at(path, &cfg)?;
+    Ok(cfg.settings_user)
+}
+
+/// Where the workspace scope lives: `<root>/.zoc/settings.json` (designs §5).
+///
+/// In the project rather than in the config dir because that is what makes it a
+/// *workspace* setting: it travels with the folder, survives a machine change, and
+/// — the reason it is a file and not another `desktop.json` field — the Rust side
+/// and the gateway can read it straight off disk without asking the renderer.
+///
+/// Derived entirely from the confined root, never from a caller-supplied path, so
+/// there is nothing here for [`ensure_within_workspace`] to check.
+fn workspace_settings_path(state: &WorkspaceState) -> Result<PathBuf, String> {
+    let root = state
+        .get()
+        .ok_or_else(|| "no workspace root configured".to_string())?;
+    Ok(root.join(".zoc").join("settings.json"))
+}
+
+/// Missing, unreadable or malformed all read as "no overrides", which is the same
+/// answer the renderer's own `sanitizeScope` gives that file.
+fn read_settings_file(path: &Path) -> SettingsMap {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_settings_file(path: &Path, values: &SettingsMap) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(values).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| e.to_string())
 }
 
 pub fn load_config() -> DesktopConfig {
@@ -249,13 +354,16 @@ pub fn desktop_config_set(
         Some(raw) => Some(canonical_workspace_root(raw)?),
         None => None,
     };
+    let stored = read_config_at(&config_path());
     let config = DesktopConfig {
         workspace_root: next.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        // The model list is owned by `local_models_set` and is never taken from
-        // the incoming config: the renderer's config writers all send a whole
-        // object built from an earlier read, so honouring their copy would let a
-        // stale Settings page delete a model added since it loaded.
-        local_models: read_config_at(&config_path()).local_models,
+        // The model list and the user settings are owned by their own command
+        // pairs and are never taken from the incoming config: the renderer's
+        // config writers all send a whole object built from an earlier read, so
+        // honouring their copy would let a stale Settings page delete a model
+        // added since it loaded — or every setting changed since it loaded.
+        local_models: stored.local_models,
+        settings_user: stored.settings_user,
         ..config
     };
     let path = config_path();
@@ -291,6 +399,55 @@ pub fn local_models_get() -> Vec<serde_json::Value> {
 #[tauri::command]
 pub fn local_models_set(models: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>, String> {
     set_local_models_at(&config_path(), models)
+}
+
+/// Read one persisted settings scope — ui-rebuild UR4.1, UR4.3, UR4.4.
+///
+/// One command pair for both scopes rather than two, because the renderer's job is
+/// identical either way: whole-scope read, whole-scope write. Which *store* answers
+/// is this function's business — the config file for `user`, the project's own
+/// `.zoc/settings.json` for `workspace` — and is precisely what the caller should
+/// not have to know.
+///
+/// An unknown scope reads as empty. A workspace read with no workspace open reads
+/// as empty too: no project is open, so there are no project overrides, and that is
+/// a fact rather than a failure.
+#[tauri::command]
+pub fn settings_scope_get(
+    state: tauri::State<'_, Arc<WorkspaceState>>,
+    scope: String,
+) -> SettingsMap {
+    match scope.as_str() {
+        "user" => load_config().settings_user,
+        "workspace" => workspace_settings_path(&state)
+            .map(|path| read_settings_file(&path))
+            .unwrap_or_default(),
+        _ => SettingsMap::new(),
+    }
+}
+
+/// Replace one settings scope, returning what was stored.
+///
+/// Returns the map rather than `()` so the caller's synchronous cache is seeded
+/// from the file it was just written to, the way `local_models_set` does.
+///
+/// Unlike the read, an unknown scope is an **error**: a write that silently landed
+/// in the wrong store would be a setting the user changed and cannot find again.
+#[tauri::command]
+pub fn settings_scope_set(
+    state: tauri::State<'_, Arc<WorkspaceState>>,
+    scope: String,
+    values: SettingsMap,
+) -> Result<SettingsMap, String> {
+    match scope.as_str() {
+        "user" => set_settings_user_at(&config_path(), values),
+        "workspace" => {
+            let path = workspace_settings_path(&state)?;
+            write_settings_file(&path, &values)?;
+            Ok(values)
+        }
+        other => Err(format!("unknown settings scope: {other}")),
+    }
 }
 
 /// Resolve a user-supplied workspace root to an absolute, canonical directory.
@@ -655,6 +812,9 @@ mod tests {
                 telemetry_opt_in: true,
                 legacy_imported: true,
                 local_models: vec![],
+                settings_user: SettingsMap::new(),
+                catalog_enabled: true,
+                offline_enabled: false,
             },
         )
         .unwrap();
@@ -666,6 +826,10 @@ mod tests {
         assert!(cfg.first_run_done);
         assert!(cfg.telemetry_opt_in);
         assert!(cfg.legacy_imported);
+        // The catalog toggle is one of the "every other field" this test names:
+        // a user who enabled the catalog and then added a model must not find it
+        // switched off again (doc/requirements.md R8.2).
+        assert!(cfg.catalog_enabled);
         assert_eq!(cfg.local_models.len(), 1);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
@@ -686,8 +850,91 @@ mod tests {
         let cfg = read_config_at(&path);
         assert_eq!(cfg.workspace_root.as_deref(), Some("/work/proj"));
         assert!(cfg.local_models.is_empty());
+        // Same clause, same reason, for the settings scope added in ui-rebuild 6.2.
+        assert!(cfg.settings_user.is_empty());
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// ui-rebuild UR4.1, UR4.3, task 6.2 — the user scope's half of the durability
+    /// claim. The renderer's half (a cleared `localStorage`) is
+    /// `lib/__tests__/settings-durability.test.ts`; this is the part only a real
+    /// file can answer.
+    #[test]
+    fn user_settings_round_trip_and_do_not_disturb_their_neighbours() {
+        let path = temp_config("settings-user");
+        write_config_at(
+            &path,
+            &DesktopConfig {
+                workspace_root: Some("/work/proj".to_string()),
+                first_run_done: true,
+                telemetry_opt_in: true,
+                legacy_imported: true,
+                local_models: vec![serde_json::json!({ "id": "local:kept" })],
+                settings_user: SettingsMap::new(),
+                catalog_enabled: true,
+                offline_enabled: false,
+            },
+        )
+        .unwrap();
+
+        let mut values = SettingsMap::new();
+        values.insert("editor.fontSize".into(), serde_json::json!(15));
+        values.insert("agent.autonomy".into(), serde_json::json!("Low"));
+
+        let stored = set_settings_user_at(&path, values.clone()).unwrap();
+        assert_eq!(stored, values);
+
+        let cfg = read_config_at(&path);
+        assert_eq!(cfg.settings_user, values);
+        // The read-modify-write's whole point: a settings write is not a config
+        // write, and the model list is the field a whole-object write would eat.
+        assert_eq!(cfg.local_models.len(), 1);
+        assert_eq!(cfg.workspace_root.as_deref(), Some("/work/proj"));
+        assert!(cfg.catalog_enabled);
+
+        // And the converse, which is the one a reviewer should check: writing the
+        // *models* must leave the settings alone.
+        set_local_models_at(&path, vec![]).unwrap();
+        assert_eq!(read_config_at(&path).settings_user, values);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn workspace_settings_live_in_the_project_and_survive_a_missing_file() {
+        // designs §5: the workspace scope is a file inside the project, so it
+        // travels with the folder and the Rust side can read it without the
+        // renderer. A project that has never had one reads as no overrides rather
+        // than as an error — that is the state every existing workspace is in.
+        let root = temp_workspace("settings-workspace");
+        let state = WorkspaceState::default();
+        state.set(Some(root.clone()));
+
+        let path = workspace_settings_path(&state).unwrap();
+        assert_eq!(path, root.join(".zoc").join("settings.json"));
+        assert!(read_settings_file(&path).is_empty());
+        // Not created by a read: an app that has only ever *looked* at settings
+        // should not leave a directory behind in the user's project.
+        assert!(!root.join(".zoc").exists());
+
+        let mut values = SettingsMap::new();
+        values.insert("editor.minimap".into(), serde_json::json!(true));
+        write_settings_file(&path, &values).unwrap();
+        assert_eq!(read_settings_file(&path), values);
+
+        // Garbage in the file is somebody hand-editing it, and it costs the
+        // overrides rather than the launch.
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(read_settings_file(&path).is_empty());
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_workspace_settings_path_needs_a_workspace() {
+        let state = WorkspaceState::default();
+        assert!(workspace_settings_path(&state).is_err());
     }
 
     #[test]

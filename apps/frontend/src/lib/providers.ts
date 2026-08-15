@@ -262,6 +262,34 @@ export function getProvider(id: string): ProviderConfig | undefined {
   return loadProviders().find((p) => p.id === id);
 }
 
+/**
+ * The renderer's id for llama.cpp — R13.4.
+ *
+ * The store, Settings, onboarding and the telemetry tag have all said `llamacpp`
+ * since before the runtime existed. The Agent_Runtime's registry calls the same
+ * provider `local-llamacpp`, and that is the id on the wire because it is the
+ * one `GET /v1/providers` publishes.
+ *
+ * Renaming the renderer's constant would rewrite every persisted
+ * `selectedModel` and silently deselect the model of anyone upgrading, so the
+ * two names both stay and {@link wireProviderId} is the single crossing point.
+ */
+export const LOCAL_PROVIDER_ID = "llamacpp";
+
+/** The runtime's id for the same provider, and the only one it will resolve. */
+export const LOCAL_PROVIDER_WIRE_ID = "local-llamacpp";
+
+/**
+ * Translate a renderer provider id to the one the Agent_Runtime resolves.
+ *
+ * Only llama.cpp differs; every cloud id is the same string on both sides, and
+ * a custom provider's id is whatever the user typed, so passing it through
+ * unchanged is what keeps custom providers working.
+ */
+export function wireProviderId(providerId: string): string {
+  return providerId === LOCAL_PROVIDER_ID ? LOCAL_PROVIDER_WIRE_ID : providerId;
+}
+
 export function upsertProvider(next: ProviderConfig): void {
   const all = loadProviders();
   const idx = all.findIndex((p) => p.id === next.id);

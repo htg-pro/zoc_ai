@@ -66,10 +66,13 @@ import {
   type ChatRunStatus,
 } from "./panel-state";
 import { PermissionDock } from "./permission/PermissionDock";
+import { pendingRequestOf } from "./permission/permission-model";
 import { ReadOnlyBanner } from "./ReadOnlyBanner";
 import { RunStreamSelector } from "./RunStreamSelector";
 import { SessionUsageSummary } from "./SessionUsageSummary";
 import type { ReviewSurface } from "./review/review-surface";
+import type { ApplySelection } from "./review/hunk-selection";
+import { receiptsOfMessages } from "./review/receipt-map";
 import { RuntimeUnavailableBanner } from "./RuntimeUnavailableBanner";
 import { AppliedRulesSummary, RulesEditor } from "./rules/RulesEditor";
 import {
@@ -84,6 +87,7 @@ import { cumulativeUsageOf } from "./session-usage";
 import type { ActiveRun, SubmissionContext } from "./wire/zoc-transport";
 import { ZocChatTransport } from "./wire/zoc-transport";
 import type { ZocUIMessage } from "./wire/ui-message";
+import { WorktreeReview } from "./worktree/WorktreeReview";
 
 export interface ChatPanelProps {
   /** The Session on screen. `useChat` is keyed by it, so a change is a new chat. */
@@ -183,11 +187,21 @@ export function ChatPanel(props: ChatPanelProps) {
   const forgetRun = useChatSurface((state) => state.forgetRun);
   const resetForSession = useChatSurface((state) => state.resetForSession);
   const setConversationMode = useChatSurface((state) => state.setConversationMode);
-  const pendingApprovalId = useChatSurface((state) => state.pendingApprovalId);
 
   const [runtimeFailure, setRuntimeFailure] = useState<string | null>(null);
   const [restarting, setRestarting] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
+  /**
+   * Isolation — ui-rebuild UR9.1, UR9.3.
+   *
+   * Two pieces of state, not one. `isolation` is what the *next* submission asks for, and
+   * `isolatedRunId` is the Run that actually got a worktree and therefore owes a review: they come
+   * apart the moment the user turns the setting off, and it is the second one the review card reads.
+   * A Run's worktree outlives its Run, so nothing here clears itself — the card is dismissed by
+   * keeping, merging, or abandoning.
+   */
+  const [isolation, setIsolation] = useState(false);
+  const [isolatedRunId, setIsolatedRunId] = useState<string | null>(null);
   const [ruleEnabled, setRuleEnabled] = useState<RuleEnableMap>(() =>
     loadRuleEnableMap(workspaceRoot),
   );
@@ -254,6 +268,12 @@ export function ChatPanel(props: ChatPanelProps) {
           lastRenderedSeq: run.lastRenderedSeq,
         });
         recordRenderedSeq(run.runId, run.lastRenderedSeq);
+        // Read from the submission rather than from the setting: this fires again on every seq
+        // advance, and by then the user may have turned isolation off. What the Run was submitted
+        // with is what decides whether it has a worktree to review (UR9.3).
+        if (submissionRef.current?.isolation === true) {
+          setIsolatedRunId((current) => (current === run.runId ? current : run.runId));
+        }
       },
     });
   }, [providedTransport, endpoint, recordRenderedSeq]);
@@ -281,6 +301,24 @@ export function ChatPanel(props: ChatPanelProps) {
   const focusedStream =
     runStreams.find((stream) => stream.runId === focusedRunId) ?? runStreams.at(-1) ?? null;
   const focusedMessages = focusedStream?.messages ?? messages;
+
+  /**
+   * The request waiting on a decision, read from the transcript rather than from the store.
+   *
+   * The store's `pendingApprovalId` is *focus* bookkeeping — which request the dock has already moved
+   * focus to — and `permission-model.ts` says so in its own docstring. Reading it as "which request is
+   * pending" made the panel depend on a child's effect having run, and on nothing having cleared it
+   * since: `resetForSession` runs on mount *after* the dock's effect in the same flush, so a panel
+   * mounted on a transcript that already holds an undecided request came up with the id cleared and no
+   * re-render to restore it. The review card's Apply then had no request to narrow (UR2.5.8) and the run
+   * pill said "Running" beside a dock asking a question. Both are the same defect, so both read this.
+   *
+   * Not memoised, for the dock's reason: `focusedMessages` changes identity on every delta anyway, and
+   * the scan is over parts this Session already holds. `Date.now()` on every render is also what keeps
+   * an expired request from staying applicable — a memo keyed on the messages would hold one for ever.
+   */
+  const pendingRequest = pendingRequestOf(focusedMessages, Date.now());
+  const pendingApprovalId = pendingRequest?.requestId ?? null;
 
   // Everything scoped to one Session — the draft, the mentions, the hunk decisions, the focused
   // approval — is dropped on a switch. The store owns the list; this is the one caller that knows a
@@ -314,6 +352,7 @@ export function ChatPanel(props: ChatPanelProps) {
 
   const census = useMemo(() => censusOf(messages), [messages]);
   const sessionUsage = useMemo(() => cumulativeUsageOf(messages), [messages]);
+  const transcriptReceipts = useMemo(() => receiptsOfMessages(messages), [messages]);
 
   // The pill's clock. Ticked here because the pill is a presentational component and a `setInterval`
   // inside it would run for every mounted pill in a story or a test.
@@ -383,6 +422,7 @@ export function ChatPanel(props: ChatPanelProps) {
               })),
             }),
         ...(Object.keys(ruleEnabled).length === 0 ? {} : { rulesSelection: ruleEnabled }),
+        ...(isolation ? { isolation: true } : {}),
       };
       clearError();
       void sendMessage({
@@ -390,7 +430,7 @@ export function ChatPanel(props: ChatPanelProps) {
         files: (submission.attachments ?? []).map(attachmentFilePart),
       });
     },
-    [permissionMode, ruleEnabled, clearError, sendMessage],
+    [permissionMode, ruleEnabled, isolation, clearError, sendMessage],
   );
 
   const [queue, setQueue] = useState<readonly ComposerSubmission[]>([]);
@@ -441,6 +481,7 @@ export function ChatPanel(props: ChatPanelProps) {
         requestId: string;
         decision: "approve" | "reject";
         scope?: "call" | "run" | "workspace";
+        selection?: { hunkIds: readonly string[]; acceptedFiles: readonly string[] };
       },
     ) => Promise<void>;
   };
@@ -455,11 +496,37 @@ export function ChatPanel(props: ChatPanelProps) {
       requestId: string;
       decision: "approve" | "reject";
       scope: "call" | "run" | "workspace";
+      selection?: { hunkIds: readonly string[]; acceptedFiles: readonly string[] };
     }) => {
       if (run.runId === null) return;
       await runControls.decideApproval?.(run.runId, decision);
     },
     [run.runId, runControls],
+  );
+
+  /**
+   * The review card's Apply — ui-rebuild UR2.5.8.
+   *
+   * Apply **is** the pending write's approval, narrowed to the ticked hunks. That identity is the
+   * design rather than a shortcut: `workspace_apply_hunks` is the single gated mutation path, so a
+   * second route from the renderer to the filesystem would be a write the permission gate never saw.
+   * The dock's plain Approve sends no selection and applies the whole call; this sends one.
+   *
+   * It lives here rather than in the host because only the panel knows both halves — the transport,
+   * and which request is pending. `pendingApprovalId` is the dock's own state (19.1), which is what
+   * makes the two controls agree about what is being decided.
+   */
+  const handleApply = useCallback(
+    (selection: ApplySelection) => {
+      if (pendingApprovalId === null) return;
+      void handleDecide({
+        requestId: pendingApprovalId,
+        decision: "approve",
+        scope: "call",
+        selection: { hunkIds: selection.hunkIds, acceptedFiles: selection.acceptedFiles },
+      });
+    },
+    [pendingApprovalId, handleDecide],
   );
 
   /**
@@ -539,14 +606,30 @@ export function ChatPanel(props: ChatPanelProps) {
   // informative for a host and an invitation to nothing for a viewer. Passed even when the host
   // supplied no `review` at all, so a plan in a viewer's transcript is inert either way.
   const reviewSurface = useMemo<ReviewSurface | undefined>(() => {
-    if (!readOnly) return review;
-    if (review === undefined) return { readOnly: true };
+    const receiptOf =
+      review?.receiptOf ?? ((planId: string) => transcriptReceipts.get(planId) ?? null);
+    if (readOnly) {
+      if (review === undefined) return { readOnly: true, receiptOf };
+      return {
+        readOnly: true,
+        receiptOf,
+        ...(review.onDisk === undefined ? {} : { onDisk: review.onDisk }),
+        ...(review.onExportProvenance === undefined
+          ? {}
+          : { onExportProvenance: review.onExportProvenance }),
+        // Copy is mutation-adjacent (it writes this device's clipboard), so a remote viewer keeps
+        // the readable lineage and report export but gets no local clipboard action.
+      };
+    }
+    // Apply is the panel's, not the host's: only this component holds the transport and the pending
+    // request id. Offered only while there *is* a pending approval — with nothing to narrow, an
+    // enabled Apply would be a control that cannot work (UR2.5.8).
     return {
-      readOnly: true,
-      ...(review.onDisk === undefined ? {} : { onDisk: review.onDisk }),
-      ...(review.receiptOf === undefined ? {} : { receiptOf: review.receiptOf }),
+      ...review,
+      receiptOf,
+      ...(pendingApprovalId === null ? {} : { onApply: handleApply }),
     };
-  }, [review, readOnly]);
+  }, [review, readOnly, pendingApprovalId, handleApply, transcriptReceipts]);
 
   const modelReference = useMemo(
     () =>
@@ -597,6 +680,8 @@ export function ChatPanel(props: ChatPanelProps) {
                 ...(onCompact === undefined ? {} : { onCompact }),
                 ...(onRestartRuntime === undefined ? {} : { onRestartRuntime: handleRestart }),
                 onOpenRules: () => setRulesOpen(true),
+                isolation,
+                onIsolationChange: setIsolation,
                 ...(run.active ? { onCancelRun: handleCancel } : {}),
               })}
         />
@@ -626,64 +711,112 @@ export function ChatPanel(props: ChatPanelProps) {
         <SessionUsageSummary usage={sessionUsage} />
         <AppliedRulesSummary sources={appliedRules} />
 
-        {messages.length === 0 ? (
-          <EmptyState
-            workspaceRoot={workspaceRoot}
-            model={model}
-            onPick={setDraft}
-            {...(readOnly || onAddKey === undefined ? {} : { onAddKey })}
-          />
-        ) : (
-          <Transcript
-            messages={focusedMessages}
-            streaming={run.active}
-            // The same value the pill draws, so the announcement and the visible state can never
-            // disagree about what the Run is doing (R21.2).
-            runState={run.state}
-            {...(error === undefined ? {} : { runFailureDetail: error.message })}
-            {...(toolKindOf === undefined ? {} : { toolKindOf })}
-            {...(reviewSurface === undefined ? {} : { review: reviewSurface })}
-            {...(readOnly ? {} : { onErrorContinue: handleContinue })}
-          />
-        )}
-
         {/*
-          A transport rejection, which is the one failure that is not a part: `sendMessages` throws for a
-          Run that was never opened, so there is no transcript to append to and R7.5's card renders off
-          the hook's error instead. Outside the scroll container for the same reason the dock is — the
-          answer to "did my send land" must not scroll away.
+          The home surface centres the composer with the greeting rather than pinning it to the
+          bottom of an empty window (ui-rebuild UR13.5, canvas ch-01: "composer centred, not
+          pinned"). `display: contents` for the transcript case is what makes that one wrapper
+          instead of two layouts: the children participate in this column exactly as they did
+          before, so a streaming Run's geometry — the virtualiser's scroll container, the dock above
+          the composer — is byte-for-byte unchanged.
         */}
-        {error === undefined ? null : (
-          <div className="shrink-0 px-4 pb-2">
-            <ErrorRow error={error} fallbackCode="runtime_unavailable" />
+        <div
+          data-zoc-chat-body={messages.length === 0 ? "home" : "transcript"}
+          className={
+            messages.length === 0 ? "flex min-h-0 flex-1 flex-col overflow-y-auto" : "contents"
+          }
+        >
+          {/*
+            `m-auto` rather than `justify-center` on the scroll parent: a centred flex line whose
+            content is taller than the container puts the overflow above the scroll origin, where it
+            cannot be reached. Auto margins collapse to zero instead, so a short window scrolls to
+            the greeting rather than hiding it.
+          */}
+          <div
+            className={
+              messages.length === 0 ? "m-auto flex w-full shrink-0 flex-col gap-2" : "contents"
+            }
+          >
+            {messages.length === 0 ? (
+              <EmptyState
+                className="flex-none"
+                workspaceRoot={workspaceRoot}
+                model={model}
+                onPick={setDraft}
+                {...(readOnly || onAddKey === undefined ? {} : { onAddKey })}
+              />
+            ) : (
+              <Transcript
+                messages={focusedMessages}
+                streaming={run.active}
+                // The same value the pill draws, so the announcement and the visible state can never
+                // disagree about what the Run is doing (R21.2).
+                runState={run.state}
+                {...(error === undefined ? {} : { runFailureDetail: error.message })}
+                {...(toolKindOf === undefined ? {} : { toolKindOf })}
+                {...(reviewSurface === undefined ? {} : { review: reviewSurface })}
+                {...(readOnly ? {} : { onErrorContinue: handleContinue })}
+              />
+            )}
+
+            {/*
+            A transport rejection, which is the one failure that is not a part: `sendMessages` throws
+            for a Run that was never opened, so there is no transcript to append to and R7.5's card
+            renders off the hook's error instead. Outside the scroll container for the same reason the
+            dock is — the answer to "did my send land" must not scroll away.
+          */}
+            {error === undefined ? null : (
+              <div className="shrink-0 px-4 pb-2">
+                <ErrorRow error={error} fallbackCode="runtime_unavailable" />
+              </div>
+            )}
+
+            {readOnly || isolatedRunId === null || run.active ? null : (
+              /*
+                UR9.3: the diff is reviewed *before* anything merges back, so the card appears when
+                the isolated Run settles and not while it is still writing. Outside the scroll
+                container, for the dock's reason — a decision about the user's checkout must not
+                scroll away.
+              */
+              <WorktreeReview
+                runId={isolatedRunId}
+                onKeep={() => {
+                  setIsolatedRunId(null);
+                }}
+                onResolved={() => {
+                  setIsolatedRunId(null);
+                }}
+              />
+            )}
+
+            {readOnly ? null : (
+              <PermissionDock messages={focusedMessages} onDecide={handleDecide} />
+            )}
+
+            {readOnly ? null : (
+              <Composer
+                key={sessionId}
+                streaming={run.active}
+                candidates={candidates}
+                model={modelReference}
+                census={census}
+                permissionMode={permissionMode}
+                workspaceRoot={workspaceRoot}
+                onSubmit={handleSubmit}
+                queued={queue.length}
+                disabled={model === null}
+                sendBlockedReason={modelGateReason}
+                // Not a control the composer draws — the pair the global shortcuts act on (R20.3,
+                // R20.4, task 24.2). `onCancelRun` is passed unconditionally, unlike the header's: the
+                // header renders a Stop button and omitting the handler is how the button disappears,
+                // while here `runState` is what decides whether `mod+.` does anything.
+                onCancelRun={handleCancel}
+                runState={run.state}
+                transcriptionBackend={transcriptionBackend}
+                {...(onCompact === undefined ? {} : { onCompact })}
+              />
+            )}
           </div>
-        )}
-
-        {readOnly ? null : <PermissionDock messages={focusedMessages} onDecide={handleDecide} />}
-
-        {readOnly ? null : (
-          <Composer
-            key={sessionId}
-            streaming={run.active}
-            candidates={candidates}
-            model={modelReference}
-            census={census}
-            permissionMode={permissionMode}
-            workspaceRoot={workspaceRoot}
-            onSubmit={handleSubmit}
-            queued={queue.length}
-            disabled={model === null}
-            sendBlockedReason={modelGateReason}
-            // Not a control the composer draws — the pair the global shortcuts act on (R20.3, R20.4,
-            // task 24.2). `onCancelRun` is passed unconditionally, unlike the header's: the header
-            // renders a Stop button and omitting the handler is how the button disappears, while here
-            // `runState` is what decides whether `mod+.` does anything.
-            onCancelRun={handleCancel}
-            runState={run.state}
-            transcriptionBackend={transcriptionBackend}
-            {...(onCompact === undefined ? {} : { onCompact })}
-          />
-        )}
+        </div>
         {readOnly ? null : (
           <RulesEditor
             open={rulesOpen}

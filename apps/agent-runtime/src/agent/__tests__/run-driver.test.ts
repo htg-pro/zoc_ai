@@ -443,3 +443,168 @@ describe("RunManager: admission and the queue drain (R25.1, R25.2)", () => {
     expect(harness.manager.hasActiveRun("session_run_a")).toBe(false);
   });
 });
+
+/**
+ * Isolation rides the Slot budget — ui-rebuild UR9.1, UR9.5, UR9.6, task 11.5.
+ *
+ * Feature: zoc-agent-chat-rebuild, task 11.5 (UR9.1, UR9.5, UR9.6).
+ *
+ * What these pin is a *moment*, because that is all UR9.5 is: the worktree is created
+ * between the Slot being granted and the stream being opened. Every other placement is
+ * wrong in a way no type catches — at submit time it is a second concurrency limit with
+ * its own bookkeeping, and after `open` it is a Run whose first tool call already wrote to
+ * the shared checkout.
+ */
+describe("RunManager: isolation happens at admission (UR9.5)", () => {
+  function isolatingManager(capacity: number): {
+    manager: RunManager;
+    sources: Map<string, ReturnType<typeof controllable>>;
+    isolatedIds: string[];
+    resolveIsolation: () => void;
+    submit: (runId: string, isolated?: boolean) => ReturnType<RunManager["submit"]>;
+  } {
+    const store = new RunStore();
+    const slots = new SlotManager({ capacity, isLocal: () => false });
+    const sources = new Map<string, ReturnType<typeof controllable>>();
+    const isolatedIds: string[] = [];
+    // Held open so a test can look at the window between "Slot granted" and "stream
+    // opened" — the window the whole requirement lives in.
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const instance = new RunManager({
+      store,
+      slots,
+      graceMs: 20,
+      isolate: async (runId) => {
+        isolatedIds.push(runId);
+        await gate;
+        return { isolated: true };
+      },
+    });
+
+    return {
+      manager: instance,
+      sources,
+      isolatedIds,
+      resolveIsolation: () => {
+        release();
+      },
+      submit: (runId, isolated = true) =>
+        instance.submit({
+          runId,
+          messageId: `msg_${runId}`,
+          sessionId: `session_${runId}`,
+          provider: "openai",
+          model: "gpt-4o",
+          conversationMode: "agent",
+          permissionMode: "ask",
+          isolated,
+          open: () => {
+            const source = controllable();
+            sources.set(runId, source);
+            return source.stream;
+          },
+        }),
+    };
+  }
+
+  it("isolates only the Runs that hold a Slot, and the queued one when it is promoted", async () => {
+    const harness = isolatingManager(1);
+    harness.submit("run_a");
+    harness.submit("run_b");
+    await settle();
+
+    // `run_b` is queued, so it has no worktree: isolation added no second admission
+    // gate, it inherited this one.
+    expect(harness.isolatedIds).toEqual(["run_a"]);
+
+    harness.resolveIsolation();
+    await settle();
+    expect(harness.sources.has("run_a")).toBe(true);
+
+    harness.sources.get("run_a")?.close();
+    await harness.manager.driver("run_a")?.settled;
+    await settle();
+
+    // The promotion path isolates too. Miss it and a queued isolated Run runs in the
+    // shared checkout — the exact collision UR9.2 exists to prevent, on the one path
+    // that is easy to forget because it is not the one the submit route takes.
+    expect(harness.isolatedIds).toEqual(["run_a", "run_b"]);
+    expect(harness.sources.has("run_b")).toBe(true);
+  });
+
+  it("opens no stream until the worktree exists", async () => {
+    const harness = isolatingManager(2);
+    harness.submit("run_a");
+    await settle();
+    await settle();
+
+    // Isolation was asked for and has not answered; `open` has not been called, so
+    // there is no tool call that could have written to the shared checkout yet.
+    expect(harness.isolatedIds).toEqual(["run_a"]);
+    expect(harness.sources.has("run_a")).toBe(false);
+
+    harness.resolveIsolation();
+    await settle();
+    expect(harness.sources.has("run_a")).toBe(true);
+  });
+
+  it("leaves a Run that asked for nothing exactly as it was", async () => {
+    const harness = isolatingManager(2);
+    harness.submit("run_plain", false);
+    await settle();
+
+    // No isolation call at all, and the stream opened without waiting on the gate:
+    // UR9.6's untouched default is that a Run nobody isolated pays nothing for the
+    // feature — not one round trip.
+    expect(harness.isolatedIds).toEqual([]);
+    expect(harness.sources.has("run_plain")).toBe(true);
+  });
+
+  it("streams anyway when isolation is refused, and says why (UR9.6)", async () => {
+    const store = new RunStore();
+    const slots = new SlotManager({ capacity: 1, isLocal: () => false });
+    const sources = new Map<string, ReturnType<typeof controllable>>();
+    const instance = new RunManager({
+      store,
+      slots,
+      graceMs: 20,
+      isolate: async () => ({
+        isolated: false,
+        reason: "This workspace is not a git repository, so this Run shares the checkout.",
+      }),
+    });
+
+    const admitted = instance.submit({
+      runId: "run_degraded",
+      messageId: "msg_1",
+      sessionId: "s1",
+      provider: "openai",
+      model: "gpt-4o",
+      conversationMode: "agent",
+      permissionMode: "ask",
+      isolated: true,
+      open: () => {
+        const source = controllable();
+        sources.set("run_degraded", source);
+        return source.stream;
+      },
+    });
+    await settle();
+
+    expect(sources.has("run_degraded")).toBe(true);
+    const errors = admitted.driver.record.ring
+      .snapshot()
+      .filter((entry) => (entry.chunk as { type: string }).type === "data-zoc-error")
+      .map((entry) => (entry.chunk as { data: { code: string; message: string } }).data);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.code).toBe("isolation_unavailable");
+    expect(errors[0]?.message).toContain("not a git repository");
+    // And it is the *first* part on the stream, so the reason is above the answer it
+    // explains rather than appended once the user has stopped reading.
+    expect(admitted.driver.record.ring.snapshot()[0]?.seq).toBe(1);
+  });
+});

@@ -1,4 +1,4 @@
-import { getProvider } from "./providers";
+import { LOCAL_PROVIDER_ID, getProvider, wireProviderId } from "./providers";
 import { useApp } from "./store";
 
 /** Model-selection fields accepted by the editor completion and inline-edit routes. */
@@ -32,8 +32,13 @@ export async function resolveActiveModelRequestContext(): Promise<ActiveModelReq
   if (!provider || provider === "mock") {
     return { provider, model, baseUrl: null };
   }
-  if (provider === "llamacpp") {
-    return { provider, model, baseUrl: state.llamaCppStatus?.base_url ?? null };
+  if (provider === LOCAL_PROVIDER_ID) {
+    // Translated on the way out, not stored translated — see `wireProviderId`.
+    return {
+      provider: wireProviderId(provider),
+      model,
+      baseUrl: state.llamaCppStatus?.base_url ?? null,
+    };
   }
 
   return { provider, model, baseUrl: getProvider(provider)?.baseUrl ?? null };

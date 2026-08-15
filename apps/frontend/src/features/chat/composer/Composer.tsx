@@ -72,6 +72,9 @@ import type { PermissionMode } from "./mode-consequence";
 import { checkSubmission, refusalIsWorthStating } from "./submission-gate";
 import { markSubmit } from "../first-part-latency";
 import { registerChatKeyboard, type RunLifecycleState } from "../gating/keyboard-actions";
+// `rootName` only, and it is a pure string function — `panel-state`'s own imports are all
+// type-only, so this is not a runtime cycle back into the panel.
+import { rootName } from "../panel-state";
 import { requestableMentions, useChatSurface, type Effort, type ResolvedMention } from "../store";
 
 export interface ComposerSubmission {
@@ -217,6 +220,21 @@ export function Composer({
     [conversationMode, workspaceRoot, draft],
   );
 
+  /**
+   * "Ask a follow-up" is wrong when there is nothing to follow (ui-rebuild UR13.5).
+   *
+   * Derived from the census rather than taken as a prop: the Session's message count is already here
+   * for the context meter, and a prop would let the placeholder and the meter disagree about whether
+   * this Session has said anything. The first submission flips it, which is when a *follow-up* is
+   * what the next sentence actually is.
+   */
+  const openingPlaceholder =
+    census.sessionMessageCount > 0
+      ? "Ask a follow-up…"
+      : workspaceRoot === null
+        ? "Describe a task, or ask a question…"
+        : `Describe a task, or ask about ${rootName(workspaceRoot) ?? "this workspace"}…`;
+
   // R12.6: overflow blocks submission. Checked beside the gate rather than inside it, because the gate is
   // about the *mode* contract and this is about the request's size — two reasons a send cannot happen, and
   // conflating them would put a token count in a policy module.
@@ -349,6 +367,7 @@ export function Composer({
               else setDraft("");
             }}
             popoverOpen={popoverOpen}
+            placeholder={openingPlaceholder}
             onAcceptMention={() => {
               const result = results[selected];
               if (result !== undefined) acceptMention(result);

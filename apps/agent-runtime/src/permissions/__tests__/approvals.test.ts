@@ -166,3 +166,39 @@ describe("run release", () => {
     await expect(tool).resolves.toMatchObject({ decision: "approve" });
   });
 });
+
+describe("ui-rebuild UR2.5.8: a decision may carry what the user accepted", () => {
+  it("passes a selection through to the waiting gate", async () => {
+    const registry = createApprovalRegistry({ runId: "run_1" });
+    const pending = openToolRequest(registry);
+    await tick();
+
+    const selection = { hunkIds: ["aa11bb22cc33"], acceptedFiles: ["to.ts"] };
+    expect(registry.decideTool("req_1", "approve", "call", selection)).toBe("resolved");
+    await expect(pending).resolves.toEqual({ decision: "approve", scope: "call", selection });
+  });
+
+  it("omits the selection when there is none, so 'all of it' stays the default", async () => {
+    // Every caller before per-hunk review sends no selection, and the dock's plain Approve still
+    // does. An empty selection object here would narrow those writes to nothing.
+    const registry = createApprovalRegistry({ runId: "run_1" });
+    const pending = openToolRequest(registry);
+    await tick();
+
+    registry.decideTool("req_1", "approve", "call");
+    const outcome = await pending;
+    expect(outcome).toEqual({ decision: "approve", scope: "call" });
+    expect("selection" in outcome).toBe(false);
+  });
+
+  it("drops a selection on a reject", async () => {
+    // Rejecting part of a call is not a thing this protocol expresses, and carrying it would let the
+    // gate narrow a refusal into a partial write.
+    const registry = createApprovalRegistry({ runId: "run_1" });
+    const pending = openToolRequest(registry);
+    await tick();
+
+    registry.decideTool("req_1", "reject", "call", { hunkIds: ["aa11"], acceptedFiles: [] });
+    await expect(pending).resolves.toEqual({ decision: "reject", scope: "call" });
+  });
+});

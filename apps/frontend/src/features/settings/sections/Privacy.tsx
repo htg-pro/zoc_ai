@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Loader2, ShieldOff, Trash2 } from "lucide-react";
+import { CheckCircle2, Loader2, LockKeyhole, ShieldOff, Trash2, WifiOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
@@ -7,9 +7,12 @@ import { toast } from "@/components/ui/toast";
 import {
   desktopConfigGet,
   desktopConfigSet,
+  offlineSet,
+  offlineStatus,
   telemetryClear,
   telemetryStats,
   type DesktopConfig,
+  type OfflineStatus,
   type TelemetryStats,
 } from "@/lib/tauri-bridge";
 import { TELEMETRY_ENDPOINT, invalidateConsent } from "@/lib/telemetry";
@@ -30,12 +33,23 @@ function formatBytes(bytes: number): string {
 export function PrivacySection() {
   const [config, setConfig] = useState<DesktopConfig | null>(null);
   const [stats, setStats] = useState<TelemetryStats | null>(null);
+  const [networkPolicy, setNetworkPolicy] = useState<OfflineStatus | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [offlineBusy, setOfflineBusy] = useState(false);
 
   const refresh = useCallback(async () => {
-    const [cfg, current] = await Promise.all([desktopConfigGet(), telemetryStats()]);
+    const [cfg, current, policy] = await Promise.all([
+      desktopConfigGet(),
+      telemetryStats(),
+      offlineStatus().catch(() => null),
+    ]);
     setConfig(cfg);
     setStats(current);
+    setNetworkPolicy(policy);
+    setPolicyError(
+      policy === null ? "Offline policy is unavailable outside the desktop runtime." : null,
+    );
   }, []);
 
   useEffect(() => {
@@ -63,6 +77,21 @@ export function PrivacySection() {
     toast.success("Local telemetry data deleted");
   };
 
+  const toggleOffline = async (enabled: boolean) => {
+    if (networkPolicy === null || networkPolicy.enforced_by_env) return;
+    setOfflineBusy(true);
+    setPolicyError(null);
+    try {
+      const next = await offlineSet(enabled);
+      setNetworkPolicy(next);
+      toast.message(enabled ? "Offline mode enforced" : "Normal network operation restored");
+    } catch (cause) {
+      setPolicyError(cause instanceof Error ? cause.message : "Offline mode could not be changed.");
+    } finally {
+      setOfflineBusy(false);
+    }
+  };
+
   const optedIn = !!config?.telemetry_opt_in;
 
   return (
@@ -75,6 +104,131 @@ export function PrivacySection() {
           Zoc is local-first. Nothing leaves your machine unless you turn the switch below on.
         </p>
       </header>
+
+      <div
+        data-zoc-offline-policy={
+          networkPolicy?.enforced_by_env === true
+            ? "environment"
+            : networkPolicy?.enabled === true
+              ? "offline"
+              : "normal"
+        }
+        className="rounded-[var(--zoc-radius-card)] border p-3"
+        style={{
+          borderColor: networkPolicy?.enabled === true ? "var(--zoc-agent)" : "var(--zoc-border)",
+          backgroundColor: "var(--zoc-elev-1)",
+        }}
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              {networkPolicy?.enforced_by_env === true ? (
+                <LockKeyhole className="size-4" style={{ color: "var(--zoc-agent)" }} />
+              ) : networkPolicy?.enabled === true ? (
+                <WifiOff className="size-4" style={{ color: "var(--zoc-agent)" }} />
+              ) : (
+                <CheckCircle2 className="size-4" style={{ color: "var(--zoc-success)" }} />
+              )}
+              <Label htmlFor="offline-toggle" style={{ fontSize: "var(--zoc-text-body)" }}>
+                Enforced offline mode
+              </Label>
+            </div>
+            <p style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-meta)" }}>
+              {networkPolicy === null
+                ? "The effective network policy could not be read."
+                : networkPolicy.enforced_by_env
+                  ? "Offline mode is required by the environment. The setting is locked for this process."
+                  : networkPolicy.enabled
+                    ? "Only the effective allow-list below may be reached. Turn this off to restore normal operation immediately."
+                    : "Normal operation is active. Turn this on to refuse non-loopback outbound requests without restarting."}
+            </p>
+          </div>
+          <Switch
+            id="offline-toggle"
+            checked={networkPolicy?.enabled === true}
+            disabled={networkPolicy === null || networkPolicy.enforced_by_env || offlineBusy}
+            aria-label="Enforced offline mode"
+            onCheckedChange={(value) => void toggleOffline(value)}
+          />
+        </div>
+
+        {networkPolicy === null ? null : (
+          <div
+            className="mt-3 grid gap-3 border-t pt-3"
+            style={{ borderColor: "var(--zoc-border)" }}
+          >
+            <div>
+              <div
+                className="mb-1 uppercase tracking-wide"
+                style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-label)" }}
+              >
+                Effective allow-list
+              </div>
+              {networkPolicy.allow_list.length === 0 ? (
+                <p style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-meta)" }}>
+                  No destinations are allow-listed.
+                </p>
+              ) : (
+                <ul role="list" className="flex flex-wrap gap-1.5" data-zoc-offline-allow-list="">
+                  {networkPolicy.allow_list.map((entry) => (
+                    <li
+                      key={entry}
+                      className="rounded-[var(--zoc-radius-chip)] border px-1.5 py-0.5 font-mono"
+                      style={{
+                        borderColor: "var(--zoc-border)",
+                        color: "var(--zoc-text-secondary)",
+                        fontSize: "var(--zoc-text-label)",
+                      }}
+                    >
+                      {entry}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div>
+              <div
+                className="mb-1 uppercase tracking-wide"
+                style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-label)" }}
+              >
+                Blocked while offline
+              </div>
+              {networkPolicy.blocked_categories.length === 0 ? (
+                <p style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-meta)" }}>
+                  No categories are currently blocked.
+                </p>
+              ) : (
+                <ul role="list" className="flex flex-wrap gap-1.5" data-zoc-offline-blocked="">
+                  {networkPolicy.blocked_categories.map((category) => (
+                    <li
+                      key={category}
+                      className="rounded-[var(--zoc-radius-chip)] border px-1.5 py-0.5"
+                      style={{
+                        borderColor: "var(--zoc-border)",
+                        color: "var(--zoc-text-secondary)",
+                        fontSize: "var(--zoc-text-label)",
+                      }}
+                    >
+                      {category}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+
+        {policyError === null ? null : (
+          <p
+            role="status"
+            className="mt-2"
+            style={{ color: "var(--zoc-ember)", fontSize: "var(--zoc-text-label)" }}
+          >
+            {policyError}
+          </p>
+        )}
+      </div>
 
       <div className="flex items-start justify-between gap-4 rounded-lg border border-border p-3">
         <div className="space-y-1">

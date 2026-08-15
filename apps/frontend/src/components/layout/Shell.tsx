@@ -6,6 +6,8 @@ import { SidePanel } from "./SidePanel";
 import { BottomDock } from "./BottomDock";
 import { StatusBar } from "./StatusBar";
 import { EditorArea } from "@/features/editor/EditorArea";
+import { OverlayEditor } from "@/features/editor/OverlayEditor";
+import { AssistantView } from "@/features/chat/AssistantView";
 import { ChatPanelHost } from "@/features/chat/ChatPanelHost";
 import { SessionsView } from "@/features/sessions/SessionsView";
 import { SettingsView } from "@/features/settings/SettingsView";
@@ -48,9 +50,18 @@ export function Shell() {
   // Panels are sized as percentages of the window (resolution-adaptive) and
   // collapse automatically on narrow windows. The center editor stays mounted
   // across toggles so its scroll/cursor state is preserved.
-  const showSide = layout.sidePanelOpen && !vp.hideSide;
-  const showRight = layout.rightPanelOpen && !vp.hideRight;
-  const showBottom = layout.bottomDockOpen;
+  // The Assistant is a surface, not a pane in the workbench: the canvas gives `ch-01` one Session
+  // rail and one column, and the Explorer beside it would be a second rail listing something else.
+  // Its own rail replaces the side panel; the dock and the Explorer belong to the editor, which the
+  // Activity bar's own entries switch to (UR13.1).
+  // ponytail: the dock is hidden here rather than relocated. The canvas's `ch-02` puts Changes /
+  // Terminal / Context in a right rail beside the column — build that when the run surface lands.
+  const assistant = mainView === "chat";
+  const showSide = layout.sidePanelOpen && !vp.hideSide && !assistant;
+  // Never two chats. The Assistant view *is* `ChatPanelHost`, and a second instance on the same
+  // Session would construct a second transport — two reconnects racing one stream (UR13.1).
+  const showRight = layout.rightPanelOpen && !vp.hideRight && !assistant;
+  const showBottom = layout.bottomDockOpen && !assistant;
 
   const handleHorizontal = useCallback(
     (l: Layout) => {
@@ -139,6 +150,12 @@ export function Shell() {
       </div>
       <StatusBar />
       <CommandPalette />
+      {/*
+        The peek is mounted at the shell, not inside the editor view: floating over *whatever* the
+        user was looking at is the requirement (UR5.1), and a host under `MainViewRenderer` could
+        only ever float over one view. It renders nothing until `peekPath` is set.
+      */}
+      <OverlayEditor />
       <Toaster theme="dark" position="top-right" />
     </div>
   );
@@ -146,6 +163,8 @@ export function Shell() {
 
 function MainViewRenderer({ view }: { view: string }) {
   switch (view) {
+    case "chat":
+      return <AssistantView />;
     case "settings":
       return <SettingsView />;
     case "sessions":

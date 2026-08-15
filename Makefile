@@ -1,4 +1,4 @@
-.PHONY: install dev build check lint typecheck fmt test schema schema-check scan-secrets clean clean-all doctor version sidecar release zip
+.PHONY: install dev build bundle-check check lint typecheck fmt test schema schema-check scan-secrets clean clean-all doctor version sidecar release zip
 
 install:
 	pnpm install
@@ -16,6 +16,9 @@ doctor:
 	@printf "rustc     : "; rustc --version 2>/dev/null || echo "MISSING (https://rustup.rs)"
 	@printf "cargo     : "; cargo --version 2>/dev/null || echo "MISSING"
 	@printf "tauri-cli : "; (cargo tauri --version 2>/dev/null || pnpm --filter @zoc-studio/desktop exec tauri --version 2>/dev/null) || echo "MISSING (pnpm --filter @zoc-studio/desktop add -D @tauri-apps/cli)"
+	@printf "cmake     : "; cmake --version 2>/dev/null | head -1 || echo "MISSING (needed to build vendored llama.cpp — https://cmake.org/download)"
+	@printf "ninja     : "; ninja --version 2>/dev/null || echo "not found (optional — CMake falls back to Make/MSBuild, just slower)"
+	@printf "llama.cpp : "; test -f vendor/llama.cpp/CMakeLists.txt && echo "vendored at $$(git rev-parse --short HEAD:vendor/llama.cpp 2>/dev/null || echo '?')" || echo "MISSING (git submodule update --init)"
 	@printf "pyinstaller (release only): "; uv run python -c "import PyInstaller; print(PyInstaller.__version__)" 2>/dev/null || echo "MISSING (uv pip install pyinstaller — only needed for release)"
 	@echo ""
 	@echo "==> Language servers (Monaco LSP):"
@@ -32,7 +35,15 @@ dev:
 
 build:
 	pnpm -r build
+	python3 scripts/check_bundle.py
 	cargo build --release --workspace
+
+# The Monaco chunk shape (ui-rebuild UR5.2). It reads `apps/frontend/dist`, so it
+# belongs to `build` and not to `check`, which runs no build — a bundle assertion
+# in the test suite would have to skip on a clean checkout, and a skipped gate is
+# a green one. `--update` re-records the baseline; say why in the commit.
+bundle-check:
+	python3 scripts/check_bundle.py
 
 lint:
 	pnpm -r lint

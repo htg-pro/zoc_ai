@@ -84,7 +84,7 @@ export function TrustSection() {
       <header>
         <h1 className="text-lg font-semibold tracking-tight">Trust &amp; Safety</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Control what the agent, terminal, tasks, and plugins may do in this workspace.
+          Control what the agent, terminal, tasks, and extensions may do in this workspace.
         </p>
       </header>
 
@@ -100,7 +100,7 @@ export function TrustSection() {
           </CardTitle>
           <CardDescription>
             {restricted
-              ? "Restricted — terminal, tasks, and plugin actions are blocked until you trust this workspace."
+              ? "Restricted — terminal, tasks, and extension actions are blocked until you trust this workspace."
               : "Trusted — privileged actions run according to the run mode below."}
           </CardDescription>
         </CardHeader>

@@ -260,7 +260,14 @@ export function PermissionRow({
             fontSize: "var(--zoc-text-label)",
           }}
         >
-          Approve
+          {/*
+            The grant is in the label, not only in the chip beside it — ui-rebuild UR6.8 (task 8.5).
+            One word covered three different acts: a single call, a whole run, and a standing
+            permission for the workspace. `A` presses this from anywhere in the row, so the chip is
+            not necessarily where the eye is, and `SCOPE_LABELS` is the chip's own string, so the
+            two cannot spell the same grant differently.
+          */}
+          Approve · {SCOPE_LABELS[scope]}
         </button>
       </div>
     </div>

@@ -13,11 +13,12 @@
  * supplied in the first place, so the menu takes the actions it should offer and renders exactly those — an
  * item whose handler is absent is absent, following the panel's rule for controls that cannot act.
  */
-import { MoreVertical, RotateCcw, Scissors, ScrollText } from "lucide-react";
+import { GitBranch, MoreVertical, RotateCcw, Scissors, ScrollText } from "lucide-react";
 import type { ReactNode } from "react";
 
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
@@ -31,6 +32,15 @@ export interface ChatMenuProps {
   onRestartRuntime?: () => void;
   /** Open the rules and steering editor (R30.1). */
   onOpenRules?: () => void;
+  /**
+   * Give the *next* Run its own git worktree — ui-rebuild UR9.1.
+   *
+   * A setting rather than an action, and the one item here that is not per-Session: it is read at
+   * submission time, so toggling it mid-Run changes the Run after this one and nothing about the one
+   * on screen (R7.11's rule that a Run's terms are fixed when it is submitted).
+   */
+  isolation?: boolean;
+  onIsolationChange?: (isolation: boolean) => void;
   /** Whatever the container query pushed in: the model picker and the context figure, as elements. */
   overflow?: ReactNode;
   className?: string;
@@ -40,6 +50,8 @@ export function ChatMenu({
   onCompact,
   onRestartRuntime,
   onOpenRules,
+  isolation = false,
+  onIsolationChange,
   overflow,
   className,
 }: ChatMenuProps) {
@@ -74,6 +86,20 @@ export function ChatMenu({
             <Scissors aria-hidden className="mr-2 size-3.5" />
             Compact conversation
           </DropdownMenuItem>
+        )}
+        {onIsolationChange === undefined ? null : (
+          <DropdownMenuCheckboxItem
+            data-zoc-menu-action="isolation"
+            checked={isolation}
+            onCheckedChange={onIsolationChange}
+            onSelect={(event) => {
+              // Kept open: this is a setting, and closing the menu on a toggle hides whether it took.
+              event.preventDefault();
+            }}
+          >
+            <GitBranch aria-hidden className="mr-2 size-3.5" />
+            Run in its own worktree
+          </DropdownMenuCheckboxItem>
         )}
         {onRestartRuntime === undefined ? null : (
           <DropdownMenuItem data-zoc-menu-action="restart-runtime" onSelect={onRestartRuntime}>

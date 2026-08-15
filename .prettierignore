@@ -16,3 +16,7 @@ Cargo.lock
 # paths named on the command line too — so it also covers the package's own
 # `format` script and any hand-run `pnpm exec prettier`.
 packages/shared-types/typescript/src/
+
+# Vendored llama.cpp (R9.2). Upstream's own formatting is upstream's business;
+# reformatting it would make every version bump an unreadable diff.
+vendor

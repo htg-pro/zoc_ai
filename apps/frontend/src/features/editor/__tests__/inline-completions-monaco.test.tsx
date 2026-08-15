@@ -105,6 +105,12 @@ const executeEditsSpy = vi.hoisted(() => vi.fn());
 const setPositionSpy = vi.hoisted(() => vi.fn());
 const revealRangeSpy = vi.hoisted(() => vi.fn());
 const streamInlineEditSpy = vi.hoisted(() => vi.fn(async (_request: unknown) => "edited"));
+const provenanceQuerySpy = vi.hoisted(() => vi.fn(async () => [] as unknown[]));
+
+vi.mock("@/lib/tauri-bridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tauri-bridge")>()),
+  provenanceQuery: provenanceQuerySpy,
+}));
 
 vi.mock("@/features/chat/wire/inline-edit-client", () => ({
   streamInlineEdit: streamInlineEditSpy,
@@ -228,6 +234,7 @@ describe("MonacoView inline completions registration (R8.1)", () => {
     setPositionSpy.mockClear();
     revealRangeSpy.mockClear();
     streamInlineEditSpy.mockClear();
+    provenanceQuerySpy.mockClear();
     resetAgentEditBridgeForTests();
     useApp.setState({ openFiles: [file], activeFile: file.path });
   });
@@ -362,5 +369,44 @@ describe("MonacoView inline completions registration (R8.1)", () => {
     expect(request.code).toBe("beta");
     expect(request.prefix).toHaveLength(200);
     expect(request.suffix).toHaveLength(200);
+  });
+
+  /**
+   * The provenance question has a caller — ui-rebuild UR7.5 (task 9.4). `[Guard]`
+   *
+   * `provenanceQuery` shipped with a Rust command, a capability entry and no call site outside its
+   * own bridge test, so the ledger was queryable and unaskable. This asserts the editor action
+   * exists and reaches the bridge with a workspace-relative path, which is the pair of facts that
+   * were missing; `provenance-lens.test.ts` covers what the answer says.
+   */
+  it("asks the ledger about the selection with a workspace-relative path (UR7.5)", async () => {
+    useApp.setState({
+      openFiles: [{ ...file, path: "/w/src/App.tsx" }],
+      activeFile: "/w/src/App.tsx",
+      workspaceRoot: "/w",
+    });
+    render(<MonacoView file={{ ...file, path: "/w/src/App.tsx" }} />);
+    await screen.findByTestId("mock-monaco-editor");
+
+    const action = addActionSpy.mock.calls
+      .map(([candidate]) => candidate as { id: string; run: (editor: unknown) => void })
+      .find((candidate) => candidate.id === "zoc.provenance-for-selection");
+    expect(action).toBeDefined();
+
+    // No selection at all is a no-op rather than a query for line `undefined`.
+    act(() => action?.run({ getSelection: () => null }));
+    expect(provenanceQuerySpy).not.toHaveBeenCalled();
+
+    act(() => action?.run({ getSelection: () => ({ startLineNumber: 12, endLineNumber: 18 }) }));
+
+    // Rust's `safe_relative` refuses an absolute path, so the store's absolute
+    // `activeFile` has to be reduced against `workspaceRoot` before it is sent.
+    await waitFor(() =>
+      expect(provenanceQuerySpy).toHaveBeenCalledWith({
+        path: "src/App.tsx",
+        startLine: 12,
+        endLine: 18,
+      }),
+    );
   });
 });

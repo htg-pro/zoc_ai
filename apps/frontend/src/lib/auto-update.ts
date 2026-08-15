@@ -1,7 +1,7 @@
 /**
  * Auto-update client (§11.3).
  *
- * Wraps Tauri's updater plugin behind a small, testable surface. Two design
+ * Wraps Desktop_Core's guarded updater commands behind a small surface. Two design
  * choices matter:
  *
  * - **Non-blocking.** The check runs in the background and its only effect is a
@@ -12,9 +12,11 @@
  *   {@link DISMISS_WINDOW_MS} (24 h), persisted per version so a *newer* release
  *   still gets to announce itself.
  *
- * The plugin is imported dynamically because it only exists inside the desktop
- * shell; in the browser preview every function degrades to a no-op.
+ * The renderer deliberately has no direct updater-plugin capability. Desktop_Core
+ * checks both the metadata endpoint and announced artifact URL through NetGuard.
  */
+
+import { networkCheck, updaterCheck, updaterInstall } from "./tauri-bridge";
 
 /** How long a dismissal suppresses the update bar. */
 export const DISMISS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -37,30 +39,7 @@ export interface AvailableUpdate {
   date: string | null;
 }
 
-/** Minimal shape we need from the updater plugin's `Update` object. */
-interface UpdateHandle {
-  available?: boolean;
-  version: string;
-  currentVersion: string;
-  body?: string | null;
-  date?: string | null;
-  downloadAndInstall: () => Promise<void>;
-}
-
-let pending: UpdateHandle | null = null;
-
-async function updaterModule(): Promise<{
-  check: () => Promise<UpdateHandle | null>;
-} | null> {
-  try {
-    return (await import("@tauri-apps/plugin-updater")) as unknown as {
-      check: () => Promise<UpdateHandle | null>;
-    };
-  } catch {
-    // Plugin not installed / not in the desktop shell.
-    return null;
-  }
-}
+let pending: AvailableUpdate | null = null;
 
 interface DismissRecord {
   version: string;
@@ -117,21 +96,14 @@ export function dismissUpdate(
  * design: an update check must never surface an error to the user.
  */
 export async function checkForUpdate(): Promise<AvailableUpdate | null> {
-  const mod = await updaterModule();
-  if (!mod) return null;
   try {
-    const update = await mod.check();
-    if (!update || update.available === false) {
+    const update = await updaterCheck();
+    if (!update) {
       pending = null;
       return null;
     }
     pending = update;
-    return {
-      version: update.version,
-      currentVersion: update.currentVersion,
-      notes: update.body ?? null,
-      date: update.date ?? null,
-    };
+    return update;
   } catch {
     pending = null;
     return null;
@@ -146,13 +118,14 @@ export async function checkForUpdate(): Promise<AvailableUpdate | null> {
  */
 export async function installUpdate(): Promise<void> {
   if (!pending) throw new Error("No update is pending");
-  await pending.downloadAndInstall();
+  await updaterInstall();
   const process = await import("@tauri-apps/plugin-process").catch(() => null);
   if (process) await process.relaunch();
 }
 
 /** Open the releases page in the system browser. */
 export async function openReleaseNotes(): Promise<void> {
+  if (!(await networkCheck(RELEASES_URL))) return;
   try {
     const shell = await import("@tauri-apps/plugin-shell");
     await shell.open(RELEASES_URL);
@@ -168,8 +141,10 @@ export async function openReleaseNotes(): Promise<void> {
  * notes are a nicety, not something worth an error state for.
  */
 export async function fetchReleaseNotes(version: string): Promise<string | null> {
+  const url = releaseNotesApiUrl(version);
+  if (!(await networkCheck(url))) return null;
   try {
-    const res = await fetch(releaseNotesApiUrl(version), {
+    const res = await fetch(url, {
       headers: { Accept: "application/vnd.github+json" },
     });
     if (!res.ok) return null;

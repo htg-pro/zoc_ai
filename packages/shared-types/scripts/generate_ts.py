@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]  # packages/shared-types
 PY_PKG = ROOT / "python"
 sys.path.insert(0, str(PY_PKG))
 
-from shared_schema import agent_events, message_parts, models  # noqa: E402
+from shared_schema import agent_events, message_parts, model_catalog, models  # noqa: E402
 
 # Type mapping from JSON Schema to TypeScript
 TYPE_MAP = {
@@ -487,6 +487,10 @@ def generate_index_typescript() -> str:
             'export * as AgentEvents from "./agent-events";',
             "",
             *message_parts_reexport_footer(),
+            "",
+            "// ── Model_Catalog (llama.cpp search + download, R1-R6) ─────────────────",
+            "",
+            'export * from "./model-catalog";',
         ],
     )
 
@@ -507,6 +511,13 @@ def generate_message_parts_typescript() -> str:
     )
 
 
+def generate_model_catalog_typescript() -> str:
+    return generate_typescript(
+        model_catalog,
+        source_name="packages/shared-types/python/shared_schema/model_catalog.py",
+    )
+
+
 def generated_files() -> dict[Path, str]:
     """The single registry of emitted files.
 
@@ -517,6 +528,7 @@ def generated_files() -> dict[Path, str]:
         ROOT / "typescript" / "src" / "index.ts": generate_index_typescript(),
         ROOT / "typescript" / "src" / "agent-events.ts": generate_agent_events_typescript(),
         ROOT / "typescript" / "src" / "message-parts.ts": generate_message_parts_typescript(),
+        ROOT / "typescript" / "src" / "model-catalog.ts": generate_model_catalog_typescript(),
     }
 
 

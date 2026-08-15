@@ -624,3 +624,8 @@ export type {
   VisitedSource,
   PermissionScope as GrantScope,
 } from "./message-parts";
+
+
+// ── Model_Catalog (llama.cpp search + download, R1-R6) ─────────────────
+
+export * from "./model-catalog";

@@ -80,6 +80,8 @@ export interface ResolveOpts {
   readonly apiKey: string | null;
   readonly modelId: string;
   readonly baseUrl?: string | null;
+  /** Request transport wrapped by Desktop_Core's central outbound policy. */
+  readonly fetch?: typeof globalThis.fetch;
 }
 
 /**
@@ -120,7 +122,11 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     requiresKey: true,
     local: false,
     capabilities: { ...CLOUD_DEFAULTS, reasoning: true, search: true },
-    resolve: ({ apiKey, modelId }) => createOpenAI({ apiKey: apiKey ?? undefined })(modelId),
+    resolve: ({ apiKey, modelId, fetch }) =>
+      createOpenAI({
+        apiKey: apiKey ?? undefined,
+        ...(fetch === undefined ? {} : { fetch }),
+      })(modelId),
   },
   {
     id: "anthropic",
@@ -132,7 +138,11 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     // `model_runtime.py` keeps `_anthropic_tools_messages` separate from
     // `_openai_tools_chat`. The shim loses tool-use blocks and extended
     // thinking, which are two of the three things this runtime is for.
-    resolve: ({ apiKey, modelId }) => createAnthropic({ apiKey: apiKey ?? undefined })(modelId),
+    resolve: ({ apiKey, modelId, fetch }) =>
+      createAnthropic({
+        apiKey: apiKey ?? undefined,
+        ...(fetch === undefined ? {} : { fetch }),
+      })(modelId),
   },
   {
     id: "google-ai-studio",
@@ -140,8 +150,11 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     requiresKey: true,
     local: false,
     capabilities: { ...CLOUD_DEFAULTS, search: true },
-    resolve: ({ apiKey, modelId }) =>
-      createGoogleGenerativeAI({ apiKey: apiKey ?? undefined })(modelId),
+    resolve: ({ apiKey, modelId, fetch }) =>
+      createGoogleGenerativeAI({
+        apiKey: apiKey ?? undefined,
+        ...(fetch === undefined ? {} : { fetch }),
+      })(modelId),
   },
   {
     id: "groq",
@@ -150,7 +163,11 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     local: false,
     // No server-side search facility (R33.2).
     capabilities: { ...CLOUD_DEFAULTS, vision: false },
-    resolve: ({ apiKey, modelId }) => createGroq({ apiKey: apiKey ?? undefined })(modelId),
+    resolve: ({ apiKey, modelId, fetch }) =>
+      createGroq({
+        apiKey: apiKey ?? undefined,
+        ...(fetch === undefined ? {} : { fetch }),
+      })(modelId),
   },
   {
     id: "xai",
@@ -158,7 +175,11 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     requiresKey: true,
     local: false,
     capabilities: { ...CLOUD_DEFAULTS },
-    resolve: ({ apiKey, modelId }) => createXai({ apiKey: apiKey ?? undefined })(modelId),
+    resolve: ({ apiKey, modelId, fetch }) =>
+      createXai({
+        apiKey: apiKey ?? undefined,
+        ...(fetch === undefined ? {} : { fetch }),
+      })(modelId),
   },
   {
     id: "local-llamacpp",
@@ -168,10 +189,11 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     capabilities: { tools: true, vision: false, reasoning: false, search: false },
     // R13.4/R13.5: no key, and the baseURL is loopback-only, so no request can
     // leave the machine.
-    resolve: ({ baseUrl, modelId }) =>
+    resolve: ({ baseUrl, modelId, fetch }) =>
       createOpenAICompatible({
         name: "local-llamacpp",
         baseURL: assertLoopback(baseUrl ?? DEFAULT_LOCAL_BASE_URL),
+        ...(fetch === undefined ? {} : { fetch }),
       })(modelId),
   },
 ]);
@@ -253,6 +275,8 @@ export function resolveModel(request: {
   readonly policy?: ModelRoutingPolicy | null;
   /** Keys for policy candidates on providers other than the requested one. */
   readonly apiKeys?: Readonly<Record<string, string | null | undefined>>;
+  /** Shared policy-wrapped transport for every candidate provider. */
+  readonly fetch?: typeof globalThis.fetch;
 }): ResolvedModel {
   const candidates = routingChainFor(request.model, request.policy);
   let lastUnavailable: HttpError | null = null;
@@ -283,6 +307,7 @@ export function resolveModel(request: {
         apiKey,
         modelId: candidate.modelId,
         baseUrl: candidate.baseUrl ?? null,
+        ...(request.fetch === undefined ? {} : { fetch: request.fetch }),
       });
 
       return {

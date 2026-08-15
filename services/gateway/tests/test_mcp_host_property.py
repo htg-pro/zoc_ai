@@ -111,6 +111,40 @@ def test_transport_classification() -> None:
     assert servers["http"]["status"] == "stopped"
 
 
+def test_live_offline_policy_stops_and_restores_mcp_without_an_app_restart() -> None:
+    offline = [True]
+    sessions = [FakeSession(tools=("search",)), FakeSession(tools=("search",))]
+    requested: list[str] = []
+
+    def factory(definition: ServerDefinition) -> FakeSession:
+        requested.append(definition.id)
+        return sessions[len(requested) - 1]
+
+    host = MCPHost(
+        default_config=(_stdio("networked"),),
+        registry=McpToolRegistry(),
+        session_factory=factory,
+        offline_policy=lambda: offline[0],
+    )
+
+    async def scenario() -> None:
+        await host.load()
+        assert requested == []
+        assert host.tools() == []
+
+        offline[0] = False
+        await host.sync_network_policy(start_servers=True)
+        assert requested == ["networked"]
+        assert host.tools()[0]["bareName"] == "search"
+
+        offline[0] = True
+        await host.sync_network_policy(start_servers=True)
+        assert sessions[0].closed is True
+        assert host.tools() == []
+
+    asyncio.run(scenario())
+
+
 # Feature: mcp-host-and-servers, Property 8: Startup failure leaks no process
 def test_startup_failure_reaps_process() -> None:
     """Validates: Requirements 2.12, 2.13."""

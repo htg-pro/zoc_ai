@@ -220,15 +220,36 @@ export function setPluginCommandInvoker(
   commandInvoker = invoker;
 }
 
+/**
+ * Why a declared command is not live, or `null` when nothing is stopping it.
+ *
+ * The host's own admission rule, in one place: `registerPluginCommand` refuses on exactly this, and
+ * `contributionStatuses` reports it (ui-rebuild UR5.6, task 7.5). Before, the rule existed only as
+ * the condition on a rejection log line, so a surface describing activation would have been a second
+ * copy of it — free to drift from the copy that actually decides.
+ */
+function commandBlocker(plugin: InstalledPlugin | undefined, commandId: string): string | null {
+  if (!plugin) return "the plugin is not installed";
+  if (!plugin.enabled) return "the plugin is switched off";
+  if (plugin.errored) return "the plugin failed to activate";
+  if (!plugin.code) return "metadata only — no worker code was installed";
+  if (!plugin.manifest.contributes.commands.some((command) => command.id === commandId)) {
+    return "not declared in the manifest";
+  }
+  return null;
+}
+
 /** Publish a worker handler only when it belongs to an enabled coded plugin and is declared. */
 export function registerPluginCommand(pluginId: string, commandId: string): boolean {
   hydrate();
   const plugin = plugins.find((candidate) => candidate.manifest.id === pluginId);
-  const declared = plugin?.manifest.contributes.commands.some(
-    (command) => command.id === commandId,
-  );
-  if (!plugin?.enabled || plugin.errored || !plugin.code || !declared) {
-    log("error", pluginId, `Rejected undeclared or inactive command registration: ${commandId}`);
+  const blocked = commandBlocker(plugin, commandId);
+  if (blocked) {
+    log(
+      "error",
+      pluginId,
+      `Rejected undeclared or inactive command registration: ${commandId} — ${blocked}`,
+    );
     emit();
     return false;
   }
@@ -237,6 +258,66 @@ export function registerPluginCommand(pluginId: string, commandId: string): bool
   registeredCommands.set(pluginId, commands);
   syncContributions();
   return true;
+}
+
+/** One declared contribution, and whether the host actually activated it (UR5.6). */
+export interface ContributionStatus {
+  /** The contribution point, singular: `command`, `view`, `task`, `theme`, `language`, `snippet`. */
+  point: string;
+  id: string;
+  label: string;
+  active: boolean;
+  /** Why, in the words the log uses — "registered by its worker", or what is stopping it. */
+  detail: string;
+}
+
+const NO_CONSUMER = "nothing in the app reads this contribution point yet";
+
+/**
+ * Every contribution a manifest declares, with whether it is live.
+ *
+ * Commands are the only point the host activates, and only for an enabled, coded, unerrored plugin
+ * whose worker registered the handler — the four ways that fails are `commandBlocker`'s, plus the
+ * declared-but-never-registered case that has no blocker at all and is the one UR5.6 names.
+ *
+ * Everything else parses and persists and is then read by nothing: `activeContributedViews()` has no
+ * caller in the app, and tasks, themes, languages and snippets have no consumer at all. A count
+ * badge saying "3 tasks" implied three working tasks; this says what is actually true.
+ */
+export function contributionStatuses(pluginId: string): ContributionStatus[] {
+  const plugin = getPlugin(pluginId);
+  if (!plugin) return [];
+  const contributes = plugin.manifest.contributes;
+  const registered = registeredCommands.get(pluginId);
+  const commands = contributes.commands.map<ContributionStatus>((command) => {
+    const blocked = commandBlocker(plugin, command.id);
+    const active = !blocked && (registered?.has(command.id) ?? false);
+    return {
+      point: "command",
+      id: command.id,
+      label: command.title,
+      active,
+      detail: active
+        ? "registered by its worker"
+        : (blocked ?? "declared, but no worker handler registered it"),
+    };
+  });
+  const inert = [
+    ...contributes.views.map((v) => ({ point: "view", id: v.id, label: v.name })),
+    ...contributes.tasks.map((t) => ({ point: "task", id: t.id, label: t.label })),
+    ...contributes.themes.map((t) => ({ point: "theme", id: t.id, label: t.label })),
+    ...contributes.languages.map((l) => ({
+      point: "language",
+      id: l.id,
+      label: l.aliases[0] ?? l.id,
+    })),
+    ...contributes.snippets.map((s) => ({
+      point: "snippet",
+      id: `${s.language}.${s.prefix}`,
+      label: s.name,
+    })),
+  ].map<ContributionStatus>((entry) => ({ ...entry, active: false, detail: NO_CONSUMER }));
+  return [...commands, ...inert];
 }
 
 /** Remove every command backed by a worker that is stopping or has failed. */
@@ -258,7 +339,7 @@ export function activeContributedCommands(): Command[] {
       .map<Command>((c) => ({
         id: c.id,
         title: c.title,
-        category: "Plugin",
+        category: "Extension",
         icon: "Puzzle",
         aliases: [p.manifest.name],
         run: () => {

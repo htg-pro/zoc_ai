@@ -8,13 +8,18 @@ mod fs_commands;
 mod git;
 mod hardware_fit;
 mod llama_server;
+mod model_catalog;
+mod net_guard;
 mod patch;
+mod provenance;
 mod runtime_bridge;
 mod search_commands;
 mod secrets;
 mod share;
 mod sidecar;
+mod updater;
 mod workspace;
+mod worktree;
 
 use std::sync::Arc;
 
@@ -49,6 +54,9 @@ pub fn run() {
     let watcher: Arc<WatcherState> = Arc::new(WatcherState::default());
     let workspace: Arc<WorkspaceState> = Arc::new(WorkspaceState::default());
     let llama_server: Arc<LlamaServerSupervisor> = Arc::new(LlamaServerSupervisor::default());
+    let net_guard: Arc<net_guard::NetGuard> = Arc::new(net_guard::NetGuard::from_process());
+    let guarded_updater: Arc<updater::GuardedUpdaterState> =
+        Arc::new(updater::GuardedUpdaterState::default());
     let share: Arc<ShareState> = Arc::new(ShareState::default());
     // The Secret_Vault probes its backend at construction (R14.7), so the
     // degraded state is known before the first key is entered rather than
@@ -65,6 +73,11 @@ pub fn run() {
     let checkpoints: Arc<zoc_studio_hotpath::checkpoint::CheckpointStore> = Arc::new(
         zoc_studio_hotpath::checkpoint::CheckpointStore::new(runtime_bridge::checkpoint_dir()),
     );
+    // One `run_id → worktree` registry for both callers (ui-rebuild UR9.1): the
+    // `worktree_create` command binds a Run, and the loopback bridge resolves that Run's
+    // paths against the binding. Two registries would mean a Run isolated by the command
+    // whose writes still landed in the main checkout.
+    let run_roots: Arc<worktree::RunRoots> = Arc::new(worktree::RunRoots::default());
     // Seed the in-memory workspace state from any persisted desktop.json so
     // FS commands work immediately after boot, even before the UI explicitly
     // pushes a workspace root via `set_workspace_root`.
@@ -93,16 +106,25 @@ pub fn run() {
         .manage(watcher.clone())
         .manage(workspace.clone())
         .manage(llama_server.clone())
+        .manage(net_guard.clone())
+        .manage(guarded_updater)
         .manage(share.clone())
         .manage(vault.clone())
         .manage(bridge.clone())
         .manage(checkpoints.clone())
+        .manage(run_roots.clone())
+        // Model_Catalog downloads (doc/requirements.md R3). Managed rather than
+        // module-static so the cancel command and the streaming task reach the
+        // same handle map — a second manager would leave cancels writing to a
+        // flag nobody polls.
+        .manage(Arc::new(model_catalog::DownloadManager::default()))
         .setup({
             let supervisor = supervisor.clone();
             let runtime_supervisor = runtime_supervisor.clone();
             let vault = vault.clone();
             let bridge = bridge.clone();
             let checkpoints = checkpoints.clone();
+            let run_roots = run_roots.clone();
             move |app| {
                 let handle = app.handle().clone();
                 // Start the bridge before the runtime, so the first spawn already
@@ -112,7 +134,9 @@ pub fn run() {
                     vault.clone(),
                     runtime_supervisor.clone(),
                     workspace.clone(),
+                    run_roots.clone(),
                     checkpoints.clone(),
+                    net_guard.clone(),
                 );
                 sidecar::supervise(handle.clone(), supervisor.clone());
                 // The runtime is supervised alongside the Python sidecar rather
@@ -203,10 +227,20 @@ pub fn run() {
             patch::apply_patch,
             patch::apply_transaction,
             patch::workspace_rollback,
+            provenance::provenance_query,
+            provenance::provenance_export,
+            provenance::provenance_commit_trailer,
+            net_guard::offline_status,
+            net_guard::offline_set,
+            net_guard::network_check,
+            updater::updater_check,
+            updater::updater_install,
             workspace::desktop_config_get,
             workspace::desktop_config_set,
             workspace::local_models_get,
             workspace::local_models_set,
+            workspace::settings_scope_get,
+            workspace::settings_scope_set,
             workspace::set_workspace_root,
             workspace::legacy_detect,
             workspace::legacy_import,
@@ -229,6 +263,25 @@ pub fn run() {
             sidecar::agent_runtime_status,
             sidecar::runtime_restart,
             hardware_fit::local_model_hardware_fit,
+            // ── Model_Catalog (doc/requirements.md R1, R2) ──
+            model_catalog::model_catalog_search,
+            model_catalog::model_catalog_repo_files,
+            // ── Model_Catalog downloads (doc/requirements.md R3) ──
+            model_catalog::model_catalog_download_start,
+            model_catalog::model_catalog_download_cancel,
+            // ── Model_Catalog resume & disk (doc/requirements.md R5, R6) ──
+            model_catalog::model_catalog_list_paused,
+            model_catalog::model_catalog_download_resume,
+            model_catalog::model_catalog_discard_paused,
+            model_catalog::model_catalog_disk_usage,
+            model_catalog::model_catalog_delete_weights,
+            // ── Model_Catalog registration (doc/requirements.md R4.3) ──
+            model_catalog::model_catalog_context_length,
+            // ── Per-Run worktree isolation (doc/ui-rebuild UR9) ──
+            worktree::worktree_create,
+            worktree::worktree_diff,
+            worktree::worktree_merge,
+            worktree::worktree_remove,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

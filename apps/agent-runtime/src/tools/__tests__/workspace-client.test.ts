@@ -239,6 +239,7 @@ describe("WorkspaceClient.applyHunks and .rollback", () => {
       value: {
         planId: "plan_1",
         checkpointId: "ckpt_17_0001",
+        provenance: null,
         applied: [
           { path: "src/a.ts", action: "modify", created: false, deleted: false, bytesWritten: 42 },
           { path: "src/b.ts", action: "delete", created: false, deleted: true, bytesWritten: 0 },
@@ -248,7 +249,15 @@ describe("WorkspaceClient.applyHunks and .rollback", () => {
 
     // R10.5's "identifying the Run" is only true if the run id is on the wire.
     const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
-    expect(JSON.parse(String(init.body))).toMatchObject({ plan_id: "plan_1", run_id: "run_1" });
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      plan_id: "plan_1",
+      run_id: "run_1",
+      model_id: "",
+      conversation_mode: "",
+      prompt_hash: "",
+      timestamp: "",
+      transcript_uri: "",
+    });
   });
 
   it("reports an absent checkpoint as null rather than as undefined", async () => {
@@ -291,5 +300,90 @@ describe("WorkspaceClient.applyHunks and .rollback", () => {
       expect(outcome.code).toBe("no_such_checkpoint");
       expect(outcome.retryable).toBe(false);
     }
+  });
+});
+
+/**
+ * `run_id` on the wire — zoc-agent-chat-rebuild UR9.1, UR9.6, task 11.4.
+ *
+ * Isolation is enforced in Desktop_Core: the bridge resolves every path through the
+ * Run's bound worktree and falls back to the main checkout when the Run has no
+ * binding. That fallback is why these are wire assertions rather than behaviour ones
+ * — drop `run_id` from the body and nothing fails anywhere. The bridge answers
+ * normally, having read and written the main checkout, and an isolated Run silently
+ * stops being isolated. Only the request itself can catch that.
+ */
+describe("WorkspaceClient run attribution", () => {
+  it("sends run_id on a read so the bridge resolves the Run's own worktree", async () => {
+    const fetchImpl = vi.fn(async () =>
+      json({ path: "src/a.ts", content: "x", truncated: false, digest: "sha256:0" }),
+    );
+    const outcome = await clientWith(fetchImpl as unknown as typeof fetch).read(
+      "src/a.ts",
+      "run_1",
+    );
+
+    expect(outcome.ok).toBe(true);
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:9/bridge/workspace/read");
+    expect(JSON.parse(String(init.body))).toEqual({ path: "src/a.ts", run_id: "run_1" });
+  });
+
+  it("sends an empty run_id when the caller has no Run, not an absent field", async () => {
+    // `#[serde(default)]` on the Rust side accepts both, but an empty string is the
+    // one value `root_for_run` treats as unbound by construction: `validate_run_id`
+    // rejects it, so it can never name a binding.
+    const fetchImpl = vi.fn(async () =>
+      json({ path: "src/a.ts", content: "x", truncated: false, digest: "sha256:0" }),
+    );
+    await clientWith(fetchImpl as unknown as typeof fetch).read("src/a.ts");
+
+    const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ path: "src/a.ts", run_id: "" });
+  });
+
+  it("sends run_id on a command so it runs in the Run's worktree, not the checkout", async () => {
+    const fetchImpl = vi.fn(async () =>
+      json({ exit_code: 0, stdout: "", stderr: "", timed_out: false }),
+    );
+    await clientWith(fetchImpl as unknown as typeof fetch).runCommand({
+      command: "pnpm",
+      args: ["test"],
+      runId: "run_2",
+    });
+
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:9/bridge/workspace/run-command");
+    // `cwd: null` is what makes this matter: with no cwd the bridge defaults to the
+    // root it resolved for the Run, so `run_id` alone decides where the command runs.
+    expect(JSON.parse(String(init.body))).toMatchObject({ cwd: null, run_id: "run_2" });
+  });
+
+  it("reads a degraded isolation as a success carrying the reason (UR9.6)", async () => {
+    // The bridge answers 200 for a workspace it could not isolate, and the distinction
+    // is load-bearing: mapped to a failure here, `RunManager.begin` would log an internal
+    // error and the user would never see the sentence explaining why their Run is sharing
+    // the checkout.
+    const fetchImpl = vi.fn(async () =>
+      json({
+        runId: "run_3",
+        root: "/w",
+        branch: null,
+        base: null,
+        isolated: false,
+        reason: "This workspace is not a git repository.",
+      }),
+    );
+    const outcome = await clientWith(fetchImpl as unknown as typeof fetch).isolateRun("run_3");
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.value.isolated).toBe(false);
+      expect(outcome.value.reason).toBe("This workspace is not a git repository.");
+      expect(outcome.value.branch).toBeNull();
+    }
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:9/bridge/workspace/isolate");
+    expect(JSON.parse(String(init.body))).toEqual({ run_id: "run_3" });
   });
 });

@@ -15,7 +15,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import process from "node:process";
 
-import { createAdmission, refusalEnvelope, type Admit } from "./http/admission.ts";
+import { createAdmission, corsHeaders, refusalEnvelope, type Admit } from "./http/admission.ts";
 import { ErrorCode, HttpError, envelope, type ErrorEnvelope } from "./http/errors.ts";
 import { defaultRoute } from "./composition.ts";
 
@@ -91,14 +91,34 @@ export type RouteHandler = (req: IncomingMessage, res: ServerResponse) => void |
  *
  * Admission runs on every request including `/health`, because the loopback
  * check applies to `/health` too — it is only the *token* that `/health` skips.
+ *
+ * CORS headers are attached here, before anything else, for the same reason
+ * admission lives here: it is the one point every response passes through. The
+ * renderer fetches `http://127.0.0.1:<port>` from a `tauri://localhost` document,
+ * which is cross-origin, so a response without them is discarded by the webview
+ * before the page sees it — the failure that reads as
+ * `did not pass /health (Load failed)` rather than as anything about CORS.
  */
 export function createRequestListener(admit: Admit, route: RouteHandler): RouteHandler {
   return async function onRequest(req, res) {
+    for (const [name, value] of Object.entries(corsHeaders(req))) {
+      res.setHeader(name, value);
+    }
+
     const verdict = admit(req as Parameters<Admit>[0]);
     if (!verdict.ok) {
       // The body comes from `admission.ts` rather than being composed here, so
       // the refusal text lives with the decision and stays identifier-free.
       writeEnvelope(res, verdict.status, refusalEnvelope(verdict.code));
+      return;
+    }
+
+    // The preflight is answered here rather than by a route: it is a property of
+    // the boundary, not of any endpoint, and routing it would mean registering
+    // OPTIONS against every pattern.
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { "cache-control": "no-store" });
+      res.end();
       return;
     }
 

@@ -1,5 +1,5 @@
 /**
- * Settings system (develop.md Phase 10).
+ * Settings system (develop.md Phase 10, ui-rebuild UR4).
  *
  * A small, typed settings registry with two persisted scopes — **user**
  * (applies across every workspace) and **workspace** (overrides the user value
@@ -7,11 +7,16 @@
  *
  *     default  <  user  <  workspace
  *
- * Both scopes are stored as plain JSON in localStorage (the desktop shell can
- * later route the same shapes to real `settings.json` files). Everything here
- * is pure and dependency-free so it unit-tests without a DOM; a tiny pub/sub
- * lets React surfaces re-render when a value changes.
+ * The resolution above the store is pure and unit-tests without a DOM. *Where* a
+ * scope is stored is one seam below it ({@link ScopeStore}), and in the desktop
+ * shell that is disk: the user scope is a field in `~/.zoc-studio/desktop.json`,
+ * the workspace scope is the project's own `.zoc/settings.json`. See
+ * {@link hydrateSettings} for why a synchronous cache still sits in front.
+ *
+ * A tiny pub/sub lets React surfaces re-render when a value changes.
  */
+
+import { isTauri, settingsScopeGet, settingsScopeSet } from "./tauri-bridge";
 
 export type SettingScope = "user" | "workspace";
 export type SettingValue = boolean | string | number;
@@ -123,6 +128,30 @@ export const SETTINGS_REGISTRY: SettingSpec[] = [
       { value: "browser", label: "Browser speech recognition" },
     ],
   },
+  {
+    /**
+     * ui-rebuild UR4.6, UR4.8. Added **with** its consumer: `lib/reduced-motion.ts`'s
+     * `useReducedMotion` reads it, and every animated surface in the app already resolves through
+     * that hook. Registry entries whose value nothing reads are the defect UR4.8 is about, so this
+     * one arrived in the same change as the code that obeys it.
+     *
+     * Three values rather than a switch, because "off" is genuinely different from "follow the OS":
+     * a user whose system asks for reduced motion and who wants animation here has no way to say so
+     * with a boolean.
+     */
+    key: "ui.reduceMotion",
+    label: "Appearance: Reduce Motion",
+    description:
+      "Replace animations with a static state. Follow system uses your OS accessibility setting.",
+    category: "Appearance",
+    type: "enum",
+    default: "system",
+    options: [
+      { value: "system", label: "Follow system" },
+      { value: "always", label: "Always reduce" },
+      { value: "never", label: "Never reduce" },
+    ],
+  },
 ];
 
 const USER_KEY = "zoc.settings.user";
@@ -165,38 +194,200 @@ export function sanitizeScope(raw: unknown): Record<string, SettingValue> {
   return out;
 }
 
-function storage(): Storage | null {
-  if (typeof localStorage === "undefined") return null;
-  if (typeof localStorage.getItem !== "function" || typeof localStorage.setItem !== "function") {
-    return null;
-  }
-  return localStorage;
+/**
+ * Where the two scopes are stored — ui-rebuild UR4.5.
+ *
+ * One indirection, and it exists because the browser's `Storage` is not always there. Node 22
+ * exposes a `localStorage` global that is not a `Storage` unless the process was started with
+ * `--localstorage-file`, so in the Vitest environment `localStorage.getItem` is **not a function**.
+ * The old guard returned `null` for that case, which made every read resolve to the registry default
+ * and every write a silent no-op: the whole settings system was untested by construction, and a test
+ * that set a value and read it back would have passed while asserting the default.
+ *
+ * So the fallback is a real store rather than an absence. Three backends, chosen once per process:
+ * a working `Storage`, then this in-memory map. `designs.md` §5's Settings_Store is this seam — the
+ * Tauri adapter joins it as a third case, and the pure resolution above it never learns which one
+ * answered.
+ */
+interface ScopeStore {
+  read(scope: SettingScope): Record<string, SettingValue>;
+  write(scope: SettingScope, values: Record<string, SettingValue>): void;
 }
 
 function keyFor(scope: SettingScope): string {
   return scope === "user" ? USER_KEY : WORKSPACE_KEY;
 }
 
-export function loadScope(scope: SettingScope): Record<string, SettingValue> {
-  const s = storage();
-  if (!s) return {};
-  try {
-    const raw = s.getItem(keyFor(scope));
-    return raw ? sanitizeScope(JSON.parse(raw)) : {};
-  } catch {
-    return {};
+function webStorage(): Storage | null {
+  if (typeof localStorage === "undefined" || localStorage === null) return null;
+  // Both, because a partial shim is the case that produced the silent no-op above.
+  if (typeof localStorage.getItem !== "function" || typeof localStorage.setItem !== "function") {
+    return null;
   }
+  return localStorage;
+}
+
+function createStore(): ScopeStore {
+  const web = webStorage();
+  if (web !== null) {
+    return {
+      read(scope) {
+        try {
+          const raw = web.getItem(keyFor(scope));
+          return raw === null ? {} : sanitizeScope(JSON.parse(raw));
+        } catch {
+          return {};
+        }
+      },
+      write(scope, values) {
+        try {
+          web.setItem(keyFor(scope), JSON.stringify(sanitizeScope(values)));
+        } catch {
+          /* quota etc — nothing to do, and the in-memory read below is not a substitute */
+        }
+      },
+    };
+  }
+
+  // No usable Storage: jsdom under Node 22, Ladle in some hosts, a locked-down webview.
+  const memory = new Map<SettingScope, Record<string, SettingValue>>();
+  return {
+    read(scope) {
+      return memory.get(scope) ?? {};
+    },
+    write(scope, values) {
+      memory.set(scope, sanitizeScope(values));
+    },
+  };
+}
+
+let store: ScopeStore | null = null;
+
+function scopeStore(): ScopeStore {
+  store ??= createStore();
+  return store;
+}
+
+export function loadScope(scope: SettingScope): Record<string, SettingValue> {
+  return scopeStore().read(scope);
 }
 
 export function saveScope(scope: SettingScope, values: Record<string, SettingValue>): void {
-  const s = storage();
-  if (!s) return;
-  try {
-    s.setItem(keyFor(scope), JSON.stringify(sanitizeScope(values)));
-  } catch {
-    /* quota etc — ignore */
-  }
+  scopeStore().write(scope, values);
+  // Persist the copy the store actually holds rather than the caller's argument,
+  // so the durable file and the cache can never disagree about what was sanitized.
+  schedulePersist(scope, scopeStore().read(scope));
   emit();
+}
+
+/* ── Disk-backed durability (ui-rebuild UR4.1, UR4.3, UR4.4, task 6.2) ─────
+ *
+ * The store above stays synchronous because it has to: `getSetting` is called from
+ * render, and `applyEffectiveSettings` runs before the first frame. Tauri's
+ * `invoke` is async. So this mirrors `lib/local-models.ts`'s arrangement rather
+ * than inventing a second one — the cache answers *now*, disk is what is *true*,
+ * and boot reconciles the two:
+ *
+ *   - {@link hydrateSettings} reads both scopes off disk and seeds the cache. Disk
+ *     wins, which is what makes a cleared `localStorage` survivable.
+ *   - A scope that exists only in the cache is written **up** to disk rather than
+ *     discarded — an install from before 6.2 has its settings in `localStorage`
+ *     and nowhere else.
+ *   - Writes are debounced and whole-scope: a number input fires one `setSetting`
+ *     per keystroke, and each would otherwise be a file write.
+ */
+
+/** How long a write waits for its neighbours. Long enough to coalesce a drag on a slider. */
+const PERSIST_DEBOUNCE_MS = 250;
+
+const pendingWrites = new Map<SettingScope, Record<string, SettingValue>>();
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersist(scope: SettingScope, values: Record<string, SettingValue>): void {
+  if (!isTauri()) return;
+  pendingWrites.set(scope, values);
+  persistTimer ??= setTimeout(() => {
+    persistTimer = null;
+    void flushSettings();
+  }, PERSIST_DEBOUNCE_MS);
+}
+
+/**
+ * Write every pending scope now, and resolve when disk has it.
+ *
+ * Exported for the caller that cannot wait out a debounce: a test asserting
+ * durability, and a shutdown path that must not lose the last keystroke.
+ */
+export async function flushSettings(): Promise<void> {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  const batch = [...pendingWrites];
+  pendingWrites.clear();
+  await Promise.all(batch.map(([scope, values]) => settingsScopeSet(scope, values)));
+}
+
+/**
+ * Reconcile the synchronous cache with disk. Called once, at boot.
+ *
+ * Returns whether anything changed, so the caller can re-apply the effective
+ * settings without doing so unconditionally — `applyEffectiveSettings` has already
+ * run by the time this resolves, and re-running it for no reason would reset a
+ * conversation mode the user may have changed in between.
+ */
+export async function hydrateSettings(): Promise<boolean> {
+  if (!isTauri()) return false;
+  const changed = await Promise.all([hydrateScope("user"), hydrateScope("workspace")]);
+  const anyChanged = changed.some(Boolean);
+  if (anyChanged) emit();
+  return anyChanged;
+}
+
+async function hydrateScope(scope: SettingScope): Promise<boolean> {
+  const stored = await settingsScopeGet(scope);
+  // `null` is "Desktop_Core could not answer", which is not the same as "no
+  // overrides": treating it as empty would blank the cache on a transient failure.
+  if (stored === null) return false;
+
+  const cached = scopeStore().read(scope);
+  const disk = sanitizeScope(stored);
+  if (Object.keys(disk).length === 0) {
+    // Nothing on disk. A cache with content is a pre-6.2 install, whose settings
+    // exist only in `localStorage`; write them up rather than lose them.
+    if (Object.keys(cached).length > 0) await settingsScopeSet(scope, cached);
+    return false;
+  }
+
+  if (JSON.stringify(disk) === JSON.stringify(cached)) return false;
+  scopeStore().write(scope, disk);
+  return true;
+}
+
+/**
+ * Re-read the workspace scope after the workspace root changes (ui-rebuild UR4.4).
+ *
+ * Not {@link hydrateSettings}, and the difference is the whole reason this exists. Boot's rule is
+ * "disk wins, and a cache-only scope migrates *up*" — correct when the cache and the file are two
+ * copies of one project's settings. After a project switch they are two *different* projects, so
+ * migrating up would write the previous project's overrides into the new project's
+ * `.zoc/settings.json`, and an empty new project would keep inheriting the old one's values. Here
+ * the file is the only authority and an empty one means "no overrides", including when that clears
+ * the cache.
+ *
+ * Callers must have flushed pending writes *before* re-pointing the root: `settings_scope_set`
+ * resolves the path from Desktop_Core's current workspace, so a debounced write in flight would
+ * land in the wrong project. {@link store}'s `setWorkspaceRoot` is the one caller and does both.
+ */
+export async function reloadWorkspaceScope(): Promise<boolean> {
+  if (!isTauri()) return false;
+  const stored = await settingsScopeGet("workspace");
+  if (stored === null) return false;
+  const next = sanitizeScope(stored);
+  if (JSON.stringify(next) === JSON.stringify(scopeStore().read("workspace"))) return false;
+  scopeStore().write("workspace", next);
+  emit();
+  return true;
 }
 
 /** Merge default < user < workspace into the effective settings map. */
@@ -282,4 +473,30 @@ export function getReasoningEffort(): ReasoningEffort {
 /** Persist the Reasoning_Effort level to the user scope (R17.3). */
 export function setReasoningEffort(effort: ReasoningEffort): void {
   setSetting("user", REASONING_EFFORT_KEY, effort);
+}
+
+/** The persisted reduced-motion preference (ui-rebuild UR4.6). */
+export const REDUCE_MOTION_KEY = "ui.reduceMotion";
+
+export type ReduceMotionPreference = "system" | "always" | "never";
+
+export function getReduceMotion(): ReduceMotionPreference {
+  const value = getSetting(REDUCE_MOTION_KEY);
+  return value === "always" || value === "never" ? value : "system";
+}
+
+/**
+ * Resolve the preference against the OS query.
+ *
+ * Pure and exported so the precedence is assertable without a `matchMedia` stub: the interesting
+ * case is a user who asks for animation on a system that asks for less, and that is a claim about
+ * two booleans rather than about a hook.
+ */
+export function resolveReducedMotion(
+  preference: ReduceMotionPreference,
+  systemPrefersReduced: boolean,
+): boolean {
+  if (preference === "always") return true;
+  if (preference === "never") return false;
+  return systemPrefersReduced;
 }

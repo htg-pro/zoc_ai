@@ -87,7 +87,11 @@ pub struct BlameLine {
 
 /// Abstraction over invoking `git`, so the guard's invocation order and count
 /// can be property-tested with a recording runner and no real repository.
-trait GitRunner {
+///
+/// `pub(crate)` for [`crate::worktree`], which needs the same abstraction for the
+/// same reason and must not grow a second one: two runners would be two places a
+/// confinement or a `--force` could be reviewed.
+pub(crate) trait GitRunner {
     /// Run `git <args>` in `root`. Returns stdout on success, a typed error on
     /// failure. A non-zero exit is reported as [`GitError::CommandFailed`];
     /// the guard translates a failing `rev-parse` into `NotARepository`.
@@ -95,7 +99,7 @@ trait GitRunner {
 }
 
 /// The production runner: shells out to the user's own `git`.
-struct SystemGitRunner;
+pub(crate) struct SystemGitRunner;
 
 impl GitRunner for SystemGitRunner {
     fn run(&self, root: &Path, args: &[&str]) -> Result<String, GitError> {
@@ -125,7 +129,7 @@ impl GitRunner for SystemGitRunner {
 /// operation. A failing or non-`true` `rev-parse` becomes `NotARepository`
 /// (R14.2); a runner that could not execute git at all propagates as
 /// `GitUnavailable`.
-fn ensure_repository<R: GitRunner>(runner: &R, root: &Path) -> Result<(), GitError> {
+pub(crate) fn ensure_repository<R: GitRunner>(runner: &R, root: &Path) -> Result<(), GitError> {
     match runner.run(root, &["rev-parse", "--is-inside-work-tree"]) {
         Ok(out) if out.trim() == "true" => Ok(()),
         Ok(_) => Err(GitError::NotARepository {

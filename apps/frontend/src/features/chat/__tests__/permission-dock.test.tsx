@@ -26,7 +26,7 @@ import type { PermissionRequestPart } from "@zoc-studio/shared-types";
 
 import { ChatMotionProvider } from "@/lib/reduced-motion-provider";
 import { PermissionDock } from "@/features/chat/permission/PermissionDock";
-import { APPROVAL_WINDOW_MS } from "@/features/chat/permission/permission-model";
+import { APPROVAL_WINDOW_MS, SCOPE_LABELS } from "@/features/chat/permission/permission-model";
 import type { ZocUIMessage } from "@/features/chat/wire/ui-message";
 import { resetChatSurface } from "./transcript-harness";
 
@@ -136,6 +136,20 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.13: approval flows (R22.1)", 
     });
   });
 
+  it("names the grant it is about to make, and follows the scope (ui-rebuild UR6.8)", () => {
+    // The magnitude is taken from `SCOPE_LABELS` rather than restated, so a label that stopped
+    // following the radio group fails here even if someone reworded the button.
+    mountDock(messagesWith(requestPart()));
+    const approve = () => el("[data-zoc-permission-approve]")?.textContent ?? "";
+
+    expect(approve()).toContain(SCOPE_LABELS.call);
+    press('[data-zoc-permission-scope="workspace"]');
+    // A standing permission and a one-off used to share the word "Approve", with only the chip
+    // above — which `A` from anywhere in the row does not make the user look at — telling them apart.
+    expect(approve()).toContain(SCOPE_LABELS.workspace);
+    expect(approve()).not.toContain(SCOPE_LABELS.call);
+  });
+
   it("rejects at call scope, because a refusal grants nothing to widen", () => {
     const { onDecide } = mountDock(messagesWith(requestPart()));
     press('[data-zoc-permission-scope="workspace"]');
@@ -181,6 +195,27 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.13: approval flows (R22.1)", 
     nowMs = START + APPROVAL_WINDOW_MS + 1_000;
     mountDock(messagesWith(requestPart()));
     expect(el("[data-zoc-permission-dock]")).toBeNull();
+  });
+
+  it("retracts the request when the run is gone, instead of asking a question nothing can answer", async () => {
+    // The transcript can outlive its run: the Run ends, its rows stay as a record, and a pending
+    // permission part from before the end can still be derived as "the pending request". Clicking
+    // Approve then hits the runtime's 404 `run_not_found`. The card must not keep asking under an
+    // error — it must go away.
+    const onDecide = vi.fn().mockRejectedValue(
+      Object.assign(new Error("That run is not active, so there is nothing to approve."), {
+        envelope: { code: "run_not_found" },
+      }),
+    );
+    mountDock(messagesWith(requestPart()), onDecide);
+
+    press("[data-zoc-permission-approve]");
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(el("[data-zoc-permission-dock]")).toBeNull();
+    expect(el("[data-zoc-permission-failure]")).toBeNull();
   });
 
   it("takes the request away when the deadline lapses while it is shown", () => {

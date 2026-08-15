@@ -61,7 +61,10 @@ export function RulesEditor({
       const complete = completeEnableMap(result.documents, enabled);
       if (JSON.stringify(complete) !== JSON.stringify(enabled)) onEnabledChange(complete);
     } catch (cause) {
-      setLoadError(cause instanceof Error ? cause.message : "Project rules could not be loaded.");
+      // "Rules", not "project rules" (UR6.9, task 8.6): the dialog above this line is titled
+      // "Rules and steering" and the transport's `getProjectRules` is a wire name, not a word the
+      // user has ever been shown.
+      setLoadError(cause instanceof Error ? cause.message : "Rules could not be loaded.");
     } finally {
       setLoading(false);
     }

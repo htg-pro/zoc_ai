@@ -15,7 +15,7 @@
  * 17.x. These are the unit-level facts those properties will rest on.
  */
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   ANCHOR_THRESHOLD_PX,
@@ -24,10 +24,12 @@ import {
   attachedTokenCost,
   fileDecisionOf,
   hunkDecisionOf,
+  persistedEffort,
   requestableMentions,
   useChatSurface,
   type ResolvedMention,
 } from "@/features/chat/store";
+import { getSetting, resetSetting, setSetting } from "@/lib/settings";
 
 function mention(overrides: Partial<ResolvedMention> = {}): ResolvedMention {
   return {
@@ -316,5 +318,56 @@ describe("expanded rows and session scope", () => {
     // Property 78 restores `Agent` for a Session with no submissions, and the reset is the
     // path a Session switch takes.
     expect(store().conversationMode).toBe("agent");
+  });
+});
+
+/**
+ * The Effort dial is the `agent.reasoningEffort` setting — ui-rebuild UR4.8 (task 6.6), R17.3.
+ *
+ * Two defects met here. The registry entry had a Settings control and no reader at all, and the
+ * live dial was memory-only, so R17.3's "this preference persists" held for neither. Both are the
+ * same missing wire, which is why one test covers both directions: the dial writes the setting, and
+ * the setting is what the dial reads back.
+ */
+describe("the Effort dial persists as agent.reasoningEffort (UR4.8, R17.3)", () => {
+  afterEach(() => {
+    resetSetting("user", "agent.reasoningEffort");
+    resetSetting("workspace", "agent.reasoningEffort");
+  });
+
+  it("writes the setting on every step of the dial", () => {
+    store().setEffort("thorough");
+    expect(getSetting("agent.reasoningEffort")).toBe("high");
+    store().setEffort("fast");
+    expect(getSetting("agent.reasoningEffort")).toBe("low");
+    store().setEffort("balanced");
+    expect(getSetting("agent.reasoningEffort")).toBe("medium");
+  });
+
+  it("reads the persisted value rather than the initial constant, on a reload and a Session switch", () => {
+    setSetting("user", "agent.reasoningEffort", "high");
+    // A reload is a fresh store, and this is the closest a unit test gets to one: the same
+    // function the store's creation seeds `effort` with.
+    expect(persistedEffort()).toBe("thorough");
+
+    // The Session switch is the case the reset made a regression: `resetForSession` spreads the
+    // initial state, whose `effort` is the constant's `balanced` — so a switch would silently
+    // undo the user's choice while the Settings page still showed it.
+    store().setEffort("fast");
+    setSetting("user", "agent.reasoningEffort", "high");
+    store().resetForSession();
+    expect(store().effort).toBe("thorough");
+  });
+
+  it("maps the two vocabularies 1:1, so no step of the dial is unreachable", () => {
+    // `fast | balanced | thorough` is what the choice costs the user; `low | medium | high` is
+    // what R17.3 persists. A mapping that collapsed two steps into one would lose a setting the
+    // Settings page can still select.
+    const persisted = (["fast", "balanced", "thorough"] as const).map((effort) => {
+      store().setEffort(effort);
+      return getSetting("agent.reasoningEffort");
+    });
+    expect(persisted).toEqual(["low", "medium", "high"]);
+    expect(new Set(persisted).size).toBe(3);
   });
 });

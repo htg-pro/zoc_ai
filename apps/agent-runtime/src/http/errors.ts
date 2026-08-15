@@ -80,6 +80,8 @@ export const ErrorCode = {
   APPLY_FAILED: "apply_failed",
   /** Provider-native search failed; the Run continues without it (M2 R33.9). */
   WEB_SEARCH_FAILED: "web_search_failed",
+  /** Desktop_Core refused non-loopback egress while offline mode is enabled. */
+  OFFLINE: "offline",
 
   // ── Provider ─────────────────────────────────────────────────────────
   PROVIDER_AUTH_FAILED: "provider_auth_failed",

@@ -1,5 +1,5 @@
 // Feature: zoc-ai-agent-chat-overhaul, Task 14: ModelPicker probes files + guides key setup + names invalid providers
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const providersList = vi.hoisted(() => [
@@ -51,7 +51,7 @@ describe("ModelPicker production wiring (Task 9/4)", () => {
   });
 
   it("offers an interactive action opening Settings → Providers when a key is missing (R4.4)", async () => {
-    vi.spyOn(secure.secureStore, "get").mockResolvedValue(null);
+    vi.spyOn(secure.secureStore, "has").mockResolvedValue(false);
     render(<ModelPicker />);
     openMenu();
     const action = await screen.findByText(/Add OpenAI API key in Settings/i);
@@ -61,7 +61,7 @@ describe("ModelPicker production wiring (Task 9/4)", () => {
   });
 
   it("names a provider whose key the provider rejected as invalid (R4.5)", async () => {
-    vi.spyOn(secure.secureStore, "get").mockResolvedValue("sk-present");
+    vi.spyOn(secure.secureStore, "has").mockResolvedValue(true);
     useApp.setState({ invalidProviders: { openai: true } });
     render(<ModelPicker />);
     openMenu();
@@ -70,7 +70,7 @@ describe("ModelPicker production wiring (Task 9/4)", () => {
   });
 
   it("clears only the provider whose API key changed (R4.5)", async () => {
-    vi.spyOn(secure.secureStore, "get").mockResolvedValue("sk-present");
+    vi.spyOn(secure.secureStore, "has").mockResolvedValue(true);
     useApp.setState({ invalidProviders: { openai: true, anthropic: true } });
     render(<ModelPicker />);
 
@@ -82,5 +82,41 @@ describe("ModelPicker production wiring (Task 9/4)", () => {
       expect(useApp.getState().invalidProviders.openai).toBeUndefined();
     });
     expect(useApp.getState().invalidProviders.anthropic).toBe(true);
+  });
+
+  it("offers Disconnect for a loaded local model and stops the server", async () => {
+    saveLocalModels([{ id: "local:ready", name: "Ready Model", path: "/models/ready.gguf" }]);
+    useApp.setState({
+      selectedModel: { provider: "llamacpp", model: "local:ready" },
+      llamaCppStatus: {
+        running: true,
+        state: "ready",
+        host: "127.0.0.1",
+        port: 8080,
+        base_url: "http://127.0.0.1:8080",
+        loaded_model_id: "local:ready",
+        loaded_model_path: "/models/ready.gguf",
+        n_gpu_layers: 99,
+        n_ctx: 8192,
+        n_threads: 8,
+        n_batch: 2048,
+        temperature: 0.2,
+        top_p: 0.95,
+        top_k: 40,
+        repeat_penalty: 1.1,
+        max_tokens: 4096,
+        flash_attn: false,
+        last_error: null,
+      },
+    });
+    const unload = vi.spyOn(bridge, "llamacppUnload").mockResolvedValue(null);
+
+    render(<ModelPicker />);
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Disconnect llama.cpp" }));
+
+    await waitFor(() => expect(unload).toHaveBeenCalledOnce());
+    expect(useApp.getState().llamaCppStatus?.running).toBe(false);
+    expect(useApp.getState().llamaCppStatus?.state).toBe("stopped");
   });
 });

@@ -26,7 +26,7 @@
  * selection is empty because its decisions are gone. Property 22 asserts exactly that.
  */
 import { useMemo, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { Check, ChevronRight, Copy, ExternalLink, FileOutput, ShieldCheck } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import type { DiffPart, PlanPart } from "@zoc-studio/shared-types";
@@ -75,6 +75,8 @@ export interface PlanRowProps {
   onDiscard?: () => void;
   onRegenerate?: (path: string) => void;
   onRollback?: (checkpointId: string) => void;
+  onExportProvenance?: (path?: string) => Promise<{ path: string; records: number }>;
+  onCopyCommitTrailer?: (runId: string) => Promise<void>;
   /**
    * R1.4: a read-only viewer reads the plan and decides nothing.
    *
@@ -95,6 +97,8 @@ export function PlanRow({
   onDiscard,
   onRegenerate,
   onRollback,
+  onExportProvenance,
+  onCopyCommitTrailer,
   readOnly = false,
   className,
 }: PlanRowProps) {
@@ -139,6 +143,8 @@ export function PlanRow({
       <ReceiptCard
         receipt={receipt}
         {...(onRollback === undefined ? {} : { onRollback })}
+        {...(onExportProvenance === undefined ? {} : { onExportProvenance })}
+        {...(onCopyCommitTrailer === undefined ? {} : { onCopyCommitTrailer })}
         className={className}
       />
     );
@@ -376,6 +382,8 @@ export function PlanRow({
 interface ReceiptCardProps {
   receipt: ApplyReceipt;
   onRollback?: (checkpointId: string) => void;
+  onExportProvenance?: (path?: string) => Promise<{ path: string; records: number }>;
+  onCopyCommitTrailer?: (runId: string) => Promise<void>;
   className?: string;
 }
 
@@ -387,7 +395,48 @@ interface ReceiptCardProps {
  * receipt carries a checkpoint id — inferring that a checkpoint "must" exist would offer a control that
  * fails when pressed.
  */
-function ReceiptCard({ receipt, onRollback, className }: ReceiptCardProps) {
+function ReceiptCard({
+  receipt,
+  onRollback,
+  onExportProvenance,
+  onCopyCommitTrailer,
+  className,
+}: ReceiptCardProps) {
+  const [actionStatus, setActionStatus] = useState<string | null>(null);
+  const provenance = receipt.provenance ?? null;
+  const abbreviatedHash =
+    provenance === null || provenance.prompt_hash.length <= 14
+      ? (provenance?.prompt_hash ?? "")
+      : `${provenance.prompt_hash.slice(0, 12)}…`;
+
+  const exportReport = async (path?: string): Promise<void> => {
+    if (onExportProvenance === undefined) return;
+    setActionStatus("Writing local provenance report…");
+    try {
+      const report = await onExportProvenance(path);
+      setActionStatus(
+        `Exported ${String(report.records)} record${report.records === 1 ? "" : "s"} to ${report.path}.`,
+      );
+    } catch (cause) {
+      setActionStatus(
+        cause instanceof Error ? cause.message : "The provenance report could not be exported.",
+      );
+    }
+  };
+
+  const copyTrailer = async (): Promise<void> => {
+    if (provenance === null || onCopyCommitTrailer === undefined) return;
+    setActionStatus("Copying commit trailer…");
+    try {
+      await onCopyCommitTrailer(provenance.run_id);
+      setActionStatus("Commit trailer copied. It has not been added to a commit.");
+    } catch (cause) {
+      setActionStatus(
+        cause instanceof Error ? cause.message : "The commit trailer could not be copied.",
+      );
+    }
+  };
+
   return (
     <section
       className={cn("flex flex-col rounded-[var(--zoc-radius-card)] border p-3", className)}
@@ -417,18 +466,165 @@ function ReceiptCard({ receipt, onRollback, className }: ReceiptCardProps) {
       )}
 
       <ul role="list" className="flex list-none flex-col" data-zoc-receipt-files="">
-        {receipt.files.map((file) => (
-          <li
-            key={file.path}
-            className="font-mono"
-            data-zoc-receipt-file={file.path}
-            {...(file.action === undefined ? {} : { "data-action": file.action })}
-            style={{ color: "var(--zoc-text-secondary)", fontSize: "var(--zoc-text-meta)" }}
-          >
-            {file.path}
-          </li>
-        ))}
+        {receipt.files.map((file) => {
+          const recorded = provenance?.files.find((candidate) => candidate.path === file.path);
+          return (
+            <li
+              key={file.path}
+              className="flex flex-wrap items-baseline gap-x-2 font-mono"
+              data-zoc-receipt-file={file.path}
+              {...(file.action === undefined ? {} : { "data-action": file.action })}
+              style={{ color: "var(--zoc-text-secondary)", fontSize: "var(--zoc-text-meta)" }}
+            >
+              <span>{file.path}</span>
+              {recorded === undefined ? null : (
+                <span
+                  data-zoc-provenance-range=""
+                  style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-label)" }}
+                >
+                  L{recorded.start_line}–L{recorded.end_line}
+                </span>
+              )}
+              {provenance?.superseded === true ? (
+                <span
+                  data-zoc-provenance-superseded=""
+                  style={{ color: "var(--zoc-ember)", fontSize: "var(--zoc-text-label)" }}
+                >
+                  superseded
+                </span>
+              ) : null}
+            </li>
+          );
+        })}
       </ul>
+
+      {provenance === null ? (
+        <div
+          data-zoc-provenance-unavailable=""
+          className="rounded-[var(--zoc-radius-chip)] border px-2 py-1.5"
+          style={{ borderColor: "var(--zoc-border)", backgroundColor: "var(--zoc-row-bg)" }}
+        >
+          <span style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-label)" }}>
+            Local provenance is unavailable for this receipt. Older applies may not carry a ledger
+            record.
+          </span>
+        </div>
+      ) : (
+        <div
+          data-zoc-provenance={provenance.run_id}
+          className="flex flex-col rounded-[var(--zoc-radius-chip)] border px-2.5 py-2"
+          style={{
+            borderColor: provenance.superseded ? "var(--zoc-ember)" : "var(--zoc-border)",
+            backgroundColor: "var(--zoc-row-bg)",
+            gap: "var(--zoc-row-gap-tight)",
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <ShieldCheck
+              aria-hidden
+              className="size-3.5"
+              style={{ color: provenance.superseded ? "var(--zoc-ember)" : "var(--zoc-success)" }}
+            />
+            <span style={{ color: "var(--zoc-text)", fontSize: "var(--zoc-text-meta)" }}>
+              {provenance.superseded
+                ? "Local lineage is superseded by later disk edits."
+                : "Local lineage matches the applied files."}
+            </span>
+            <span className="flex-1" />
+            <a
+              href={provenance.transcript_uri}
+              data-zoc-provenance-run-link=""
+              className="flex items-center gap-1 rounded-[var(--zoc-radius-chip)] px-1.5 py-0.5 hover:bg-[var(--zoc-elev-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--zoc-agent-strong)]"
+              style={{ color: "var(--zoc-text-secondary)", fontSize: "var(--zoc-text-label)" }}
+            >
+              Run {provenance.run_id}
+              <ExternalLink aria-hidden className="size-3" />
+            </a>
+          </div>
+
+          <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-0.5">
+            <ReceiptDatum label="Model" value={provenance.model_id} />
+            <ReceiptDatum label="Mode" value={provenance.conversation_mode} />
+            <ReceiptDatum label="Time" value={provenance.timestamp} />
+            <ReceiptDatum label="Checkpoint" value={provenance.checkpoint_id} />
+            <dt style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-label)" }}>
+              Prompt hash
+            </dt>
+            <dd
+              className="truncate font-mono"
+              title={provenance.prompt_hash}
+              aria-label={`Prompt hash ${provenance.prompt_hash}`}
+              style={{ color: "var(--zoc-text-secondary)", fontSize: "var(--zoc-text-label)" }}
+            >
+              {abbreviatedHash}
+            </dd>
+          </dl>
+
+          {onExportProvenance === undefined && onCopyCommitTrailer === undefined ? null : (
+            <div
+              className="flex flex-wrap items-center gap-1.5 border-t pt-1.5"
+              style={{ borderColor: "var(--zoc-border)" }}
+            >
+              {onExportProvenance === undefined ? null : (
+                <>
+                  {provenance.files.map((file) => (
+                    <button
+                      key={file.path}
+                      type="button"
+                      data-zoc-provenance-export-path={file.path}
+                      onClick={() => void exportReport(file.path)}
+                      className="flex items-center gap-1 rounded-[var(--zoc-radius-chip)] px-1.5 py-0.5 hover:bg-[var(--zoc-elev-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--zoc-agent-strong)]"
+                      style={{
+                        color: "var(--zoc-text-secondary)",
+                        fontSize: "var(--zoc-text-label)",
+                      }}
+                    >
+                      <FileOutput aria-hidden className="size-3" />
+                      Export {file.path}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    data-zoc-provenance-export-workspace=""
+                    onClick={() => void exportReport()}
+                    className="flex items-center gap-1 rounded-[var(--zoc-radius-chip)] px-1.5 py-0.5 hover:bg-[var(--zoc-elev-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--zoc-agent-strong)]"
+                    style={{
+                      color: "var(--zoc-text-secondary)",
+                      fontSize: "var(--zoc-text-label)",
+                    }}
+                  >
+                    <FileOutput aria-hidden className="size-3" />
+                    Export workspace report
+                  </button>
+                </>
+              )}
+              {onCopyCommitTrailer === undefined ? null : (
+                <button
+                  type="button"
+                  data-zoc-provenance-copy-trailer=""
+                  onClick={() => void copyTrailer()}
+                  className="flex items-center gap-1 rounded-[var(--zoc-radius-chip)] px-1.5 py-0.5 hover:bg-[var(--zoc-elev-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--zoc-agent-strong)]"
+                  style={{ color: "var(--zoc-text-secondary)", fontSize: "var(--zoc-text-label)" }}
+                >
+                  <Copy aria-hidden className="size-3" />
+                  Copy commit trailer
+                </button>
+              )}
+            </div>
+          )}
+          {actionStatus === null ? null : (
+            <p
+              role="status"
+              data-zoc-provenance-action-status=""
+              className="flex items-start gap-1 font-mono"
+              style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-label)" }}
+            >
+              <Check aria-hidden className="mt-0.5 size-3 shrink-0" />
+              {actionStatus}
+            </p>
+          )}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         {receipt.checkpointId === null ? (
@@ -465,5 +661,20 @@ function ReceiptCard({ receipt, onRollback, className }: ReceiptCardProps) {
         ) : null}
       </div>
     </section>
+  );
+}
+
+function ReceiptDatum({ label, value }: { label: string; value: string }) {
+  return (
+    <>
+      <dt style={{ color: "var(--zoc-text-muted)", fontSize: "var(--zoc-text-label)" }}>{label}</dt>
+      <dd
+        className="truncate font-mono"
+        title={value}
+        style={{ color: "var(--zoc-text-secondary)", fontSize: "var(--zoc-text-label)" }}
+      >
+        {value}
+      </dd>
+    </>
   );
 }

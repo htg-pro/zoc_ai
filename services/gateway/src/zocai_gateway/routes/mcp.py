@@ -24,6 +24,7 @@ from zocai_gateway.context.mcp_host.models import (
     ToolCallSuccess,
 )
 from zocai_gateway.errors import ErrorCode, error_body
+from zocai_gateway.net_guard import offline_mode_enabled
 
 if TYPE_CHECKING:  # avoid importing the heavy host module at import time
     from zocai_gateway.context.mcp_host.host import MCPHost
@@ -33,6 +34,7 @@ __all__ = ["McpHostResolver", "create_mcp_router", "serialize_test_outcome"]
 #: Resolves the MCP host of the *current* workspace scope, or ``None`` when no
 #: workspace is open. Async because resolving the scope may build/rebind it.
 McpHostResolver = Callable[[], "Awaitable[MCPHost | None]"]
+OfflinePolicy = Callable[[], bool]
 
 
 def serialize_test_outcome(outcome: object) -> dict[str, object]:
@@ -52,7 +54,10 @@ def serialize_test_outcome(outcome: object) -> dict[str, object]:
     return {"outcome": "failure", "reason": "unknown outcome"}
 
 
-def create_mcp_router(resolve_host: McpHostResolver) -> APIRouter:
+def create_mcp_router(
+    resolve_host: McpHostResolver,
+    offline_policy: OfflinePolicy = offline_mode_enabled,
+) -> APIRouter:
     """Build the admitted MCP control router bound to a current-scope resolver.
 
     ``resolve_host`` returns the MCP host of the workspace open right now (D3),
@@ -62,7 +67,18 @@ def create_mcp_router(resolve_host: McpHostResolver) -> APIRouter:
     and the mutating ``/reload`` and ``/test`` routes return a typed
     ``no_workspace`` 409 — never a ``/nonexistent`` sentinel host.
     """
-    router = APIRouter(prefix="/v1/mcp", dependencies=[Depends(require_admission)])
+
+    def require_online() -> None:
+        if offline_policy():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=error_body(ErrorCode.OFFLINE),
+            )
+
+    router = APIRouter(
+        prefix="/v1/mcp",
+        dependencies=[Depends(require_admission), Depends(require_online)],
+    )
 
     @router.get("/servers")
     async def list_servers() -> dict[str, object]:

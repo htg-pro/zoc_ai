@@ -286,10 +286,33 @@ export function markStateOf(state: RunPillState): "idle" | "running" | "complete
 /** One of the empty state's three starting points. */
 export interface Suggestion {
   readonly id: string;
-  /** The chip's text, short enough to sit on one line. */
+  /** The card's title, short enough to sit on one line. */
   readonly label: string;
+  /**
+   * One line saying what the prompt will actually do (ui-rebuild UR13.4, canvas `ch-01`).
+   *
+   * The canvas pairs every opener with this line for a reason worth keeping: a bare title is a
+   * gamble — "Review my changes" could mean lint, or a diff read, or a test run — and a user who
+   * cannot predict the prompt reads all three and types their own instead.
+   */
+  readonly detail: string;
   /** What pressing it puts in the composer. Full sentences, because that is what gets sent. */
   readonly prompt: string;
+}
+
+/**
+ * The greeting's time band (ui-rebuild UR13.3).
+ *
+ * A pure function over a supplied clock, because the alternative — reading `new Date()` inside the
+ * component — is a surface whose text cannot be asserted without freezing time globally. The bands
+ * are the conventional ones, and the boundary cases matter: exactly noon is afternoon and exactly
+ * 18:00 is evening, so no hour is unlabelled and none is labelled twice.
+ */
+export function greetingFor(now: Date): string {
+  const hour = now.getHours();
+  if (hour < 12) return "Good morning";
+  if (hour < 18) return "Good afternoon";
+  return "Good evening";
 }
 
 /** The last path segment, with either separator, or `null` for a root that names nothing. */
@@ -319,17 +342,23 @@ export function suggestionsFor(workspaceRoot: string | null): readonly Suggestio
     return [
       {
         id: "open-folder",
-        label: "How do I open a project?",
-        prompt: "How do I open a project folder in Zoc Studio?",
+        // UR6.9 (task 8.6): the concept is a *workspace* — the word the wizard, the submission gate
+        // and the status bar all use. "Project" here made the first thing a new user reads a
+        // different word for the thing the next screen asks them to choose.
+        label: "How do I open a workspace?",
+        detail: "Where the workspace root comes from, and what the agent may touch inside it.",
+        prompt: "How do I open a workspace folder in Zoc Studio?",
       },
       {
         id: "what-can-you-do",
         label: "What can you do?",
+        detail: "The tools this build actually has, not a feature list.",
         prompt: "What can you help me with in this editor?",
       },
       {
         id: "explain-modes",
         label: "Explain the modes",
+        detail: "What Ask, Plan and Agent each allow, and when a run stops for you.",
         prompt: "Explain the difference between Ask, Plan, and Agent mode.",
       },
     ];
@@ -339,16 +368,19 @@ export function suggestionsFor(workspaceRoot: string | null): readonly Suggestio
     {
       id: "explain-structure",
       label: `How is ${name} structured?`,
+      detail: "The main directories and what each one is for.",
       prompt: `Explain how ${name} is structured — the main directories and what each one is for.`,
     },
     {
       id: "review-changes",
       label: "Review my changes",
+      detail: "Reads the uncommitted diff and says what looks wrong. No writes.",
       prompt: "Review my uncommitted changes and tell me what looks wrong.",
     },
     {
       id: "find-tests",
       label: "Where are the tests?",
+      detail: "Finds the suites and the command that runs them.",
       prompt: `Where are the tests in ${name}, and how do I run them?`,
     },
   ];

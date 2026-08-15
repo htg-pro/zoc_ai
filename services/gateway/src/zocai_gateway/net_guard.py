@@ -20,10 +20,13 @@ posture rather than re-deriving it.
 from __future__ import annotations
 
 import ipaddress
+import json
+import os
 import re
 import socket
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlparse
 
 from zocai_gateway.security import log_security_event
@@ -33,12 +36,15 @@ __all__ = [
     "FETCH_TIMEOUT_SECONDS",
     "MAX_RESPONSE_BYTES",
     "NETWORK_COMMAND_ERROR",
+    "OFFLINE_ENV",
+    "OFFLINE_ERROR",
     "STRIPPED_RESPONSE_HEADERS",
     "CommandCheck",
     "UrlCheck",
     "check_command",
     "check_url",
     "is_private_address",
+    "offline_mode_enabled",
     "strip_sensitive_headers",
 ]
 
@@ -59,6 +65,13 @@ STRIPPED_RESPONSE_HEADERS = frozenset(
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 
 NETWORK_COMMAND_ERROR = "Network commands are restricted. Use the fetch_url tool instead."
+OFFLINE_ENV = "ZOC_OFFLINE"
+OFFLINE_ERROR = (
+    "Enforced offline mode refused this outbound request. "
+    "Turn offline mode off before using network tools."
+)
+
+_OFFLINE_VALUES = frozenset({"1", "true", "yes", "on", "offline"})
 
 #: Command shapes that are network clients in disguise (§15.2).
 #:
@@ -73,6 +86,53 @@ _END = r"(?![\w.-])"
 
 def _binary(name: str) -> re.Pattern[str]:
     return re.compile(_BOUNDARY + re.escape(name) + _END, re.IGNORECASE)
+
+
+def _env_offline(value: object) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _OFFLINE_VALUES
+
+
+def _persisted_offline(config_path: Path) -> bool:
+    """Read Desktop_Core's live user setting, failing closed on corruption."""
+    try:
+        raw = config_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        document = json.loads(raw)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return True
+    if not isinstance(document, Mapping):
+        return True
+    value = document.get("offline_enabled")
+    if value is None:
+        return False
+    return value if isinstance(value, bool) else True
+
+
+def offline_mode_enabled(
+    *,
+    env: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
+) -> bool:
+    """Resolve the same effective policy as Desktop_Core for every call.
+
+    ``ZOC_OFFLINE`` is process-enforced. The persisted setting is re-read rather
+    than cached so a Settings toggle takes effect without restarting the app or
+    the gateway sidecar.
+    """
+    source = os.environ if env is None else env
+    if _env_offline(source.get(OFFLINE_ENV)):
+        return True
+    if config_path is None:
+        # Import the module, not the function, so the test suite's isolated
+        # config-path monkeypatch and packaged Desktop_Core stay authoritative.
+        from zocai_gateway import workspace_binder
+
+        config_path = workspace_binder.default_desktop_config_path()
+    return _persisted_offline(config_path)
 
 
 BLOCKED_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -187,6 +247,7 @@ def check_url(
     allowlist: Iterable[str] = (),
     enforce_allowlist: bool | None = None,
     run_id: str = "",
+    offline: bool | None = None,
 ) -> UrlCheck:
     """Validate a fetch target against the §15.2 rules.
 
@@ -206,6 +267,11 @@ def check_url(
         reason = "URL has no host"
         log_security_event("network_blocked", reason, url=url, run_id=run_id or None)
         return UrlCheck(allowed=False, reason=reason)
+
+    effective_offline = offline_mode_enabled() if offline is None else offline
+    if effective_offline and not _loopback_host(host):
+        log_security_event("offline_network_blocked", OFFLINE_ERROR, url=url, host=host)
+        return UrlCheck(allowed=False, reason=OFFLINE_ERROR, host=host)
 
     # A literal private address needs no DNS lookup.
     candidates = (host,) if is_private_address(host) else _resolve(host)
@@ -236,6 +302,16 @@ def check_url(
         )
 
     return UrlCheck(allowed=True, host=host, resolved=candidates)
+
+
+def _loopback_host(host: str) -> bool:
+    normalized = host.strip("[]").rstrip(".")
+    if normalized.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
 
 
 def strip_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:

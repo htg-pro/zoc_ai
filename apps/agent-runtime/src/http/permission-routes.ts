@@ -35,6 +35,19 @@ const approvalBodySchema = z.discriminatedUnion("kind", [
     requestId: z.string().min(1),
     decision: z.enum(["approve", "reject"]),
     scope: z.enum(["call", "run", "workspace"]).default("call"),
+    /**
+     * What the user accepted, when they used the review card rather than the dock (UR2.5.8).
+     *
+     * Absent means the whole call. Present narrows the write to exactly these hunks and files, and
+     * both arrays are bounded: a decision is a small selection over one call's diff, and an unbounded
+     * list here would be a cheap way to make the runtime hold arbitrary strings.
+     */
+    selection: z
+      .object({
+        hunkIds: z.array(z.string().min(1).max(128)).max(512).default([]),
+        acceptedFiles: z.array(z.string().min(1).max(1024)).max(64).default([]),
+      })
+      .optional(),
   }),
   z.object({
     kind: z.literal("plan"),
@@ -105,7 +118,7 @@ export function registerPermissionRoutes(router: Router, deps: PermissionRoutesD
 
     const result =
       body.kind === "tool"
-        ? registry.decideTool(body.requestId, body.decision, body.scope)
+        ? registry.decideTool(body.requestId, body.decision, body.scope, body.selection)
         : registry.decidePlan(runId, body.planId, body.decision);
 
     if (result !== "resolved") throwFor(result);

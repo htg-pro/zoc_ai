@@ -31,11 +31,9 @@ beforeEach(() => {
     workspaceRoot: "/ws-a",
     sessions: [mkSession("s-current", "/ws-a"), mkSession("s-foreign", "/ws-b")],
     activeSessionId: "s-current",
-    chat: [],
     agentItems: [],
     plan: null,
     // selectSession fires these unawaited; stub so it never reaches a client.
-    loadMemoryStats: async () => {},
     loadProjectRules: async () => {},
     loadCheckpoints: async () => {},
   });

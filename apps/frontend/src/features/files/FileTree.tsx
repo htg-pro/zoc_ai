@@ -13,6 +13,7 @@ import {
   Copy,
   CopyPlus,
   ExternalLink,
+  Eye,
   File,
   FileCode,
   FileJson,
@@ -215,6 +216,7 @@ function ExplorerToolbar({
 
 function LiveFileTree({ root }: { root: string }) {
   const openFile = useApp((s) => s.openFile);
+  const peekFile = useApp((s) => s.peekFile);
   const activeSessionId = useApp((s) => s.activeSessionId);
   const activeFile = useApp((s) => s.activeFile);
   const workspaceRoot = useApp((s) => s.workspaceRoot) ?? root;
@@ -293,6 +295,12 @@ function LiveFileTree({ root }: { root: string }) {
       onMenu: (e, node) => {
         e.preventDefault();
         e.stopPropagation();
+        // Focus the row this menu belongs to (UR5.3). Every surface the menu opens is modal and
+        // hands focus back to whatever held it when the surface mounted — and by then the menu
+        // item that opened it has unmounted, so focus would return to nothing and a keyboard user
+        // is stranded at the top of the document. Explicit because browsers disagree about
+        // whether a right-click focuses a button at all.
+        if (e.currentTarget instanceof HTMLElement) e.currentTarget.focus();
         setMenu({ node, x: e.clientX, y: e.clientY });
       },
       onMove: (from, toDir) => {
@@ -399,6 +407,13 @@ function LiveFileTree({ root }: { root: string }) {
             newFile: (dir) => startCreate(dir, "newfile"),
             newFolder: (dir) => startCreate(dir, "newfolder"),
             open: (p) => void openFile(p),
+            peek: (p) => {
+              // The menu closes first: it is a fixed-position layer with its own outside-mousedown
+              // and Escape listeners, and left open under the overlay both of those would fire for
+              // clicks and keys that belong to the peek.
+              setMenu(null);
+              void peekFile(p);
+            },
             rename: (p) => {
               setMenu(null);
               setEdit({ kind: "rename", path: p });
@@ -647,6 +662,8 @@ interface MenuActions {
   newFile: (dir: string) => void;
   newFolder: (dir: string) => void;
   open: (path: string) => void;
+  /** ui-rebuild UR5.1 (task 7.1): show the file in the Overlay_Editor, leaving this view in place. */
+  peek: (path: string) => void;
   rename: (path: string) => void;
   duplicate: (path: string) => void;
   del: (node: LiveFileNode) => void;
@@ -698,6 +715,10 @@ function NodeContextMenu({
     <button
       type="button"
       role="menuitem"
+      // The row keeps focus while the menu is open: a mousedown on this item would take it, and
+      // the item is gone one tick later, so the surface it opens would have nothing to return
+      // focus to (UR5.3). The click still fires.
+      onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
       className={cn(
         "flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[12px] hover:bg-accent",
@@ -753,6 +774,7 @@ function NodeContextMenu({
       ) : (
         <>
           <Item icon={File} label="Open" onClick={() => actions.open(node.path)} />
+          <Item icon={Eye} label="Peek" onClick={() => actions.peek(node.path)} />
           <Item icon={Pencil} label="Rename" onClick={() => actions.rename(node.path)} />
           <Item icon={CopyPlus} label="Duplicate" onClick={() => actions.duplicate(node.path)} />
           <Item icon={Trash2} label="Delete" danger onClick={() => actions.del(node)} />

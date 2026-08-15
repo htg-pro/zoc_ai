@@ -22,7 +22,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -60,6 +60,67 @@ const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Enough to show a couple of load attempts' worth of llama.cpp diagnostics
 /// without letting the buffer grow unbounded for the lifetime of the process.
 const LOG_TAIL_CAP: usize = 100;
+
+/// The `externalBin` basename Tauri ships `llama-server` under (R11.1). Tauri
+/// strips the `-<target-triple>` suffix when bundling, so the installed name is
+/// the bare one — same convention `bundled_hotpath_path` relies on in
+/// `sidecar.rs`.
+const SIDECAR_BASENAME: &str = "llama-server";
+
+/// Which of the two resolution paths produced the program we spawn (R11.3).
+///
+/// Carried as a value rather than only logged so the seam is assertable without
+/// a live spawn (R11.5): the decision is a pure function of "does this file
+/// exist", and that is the thing a bundling regression would break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerBinarySource {
+    /// The `externalBin` binary sitting beside the main executable.
+    Bundled,
+    /// No bundled binary found; falling back to whatever `llama-server` is on
+    /// `PATH`. Supported for dev builds, but logged rather than silent (R11.3).
+    Path,
+}
+
+/// The program `llamacpp_load` will spawn, plus how it was found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedServerBinary {
+    pub program: PathBuf,
+    pub source: ServerBinarySource,
+}
+
+/// Pure half of sidecar resolution (R11.2, R11.3).
+///
+/// Split from [`resolve_server_binary`] so the bundled-vs-`PATH` decision can be
+/// tested against a temp directory instead of the real `current_exe()`. Mirrors
+/// `tauri_plugin_shell`'s own `relative_command_path`: the sidecar lives beside
+/// the executable, with `.exe` appended on Windows.
+pub fn resolve_server_binary_in(exe_dir: Option<&Path>) -> ResolvedServerBinary {
+    let name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        SIDECAR_BASENAME
+    };
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return ResolvedServerBinary {
+                program: candidate,
+                source: ServerBinarySource::Bundled,
+            };
+        }
+    }
+    ResolvedServerBinary {
+        program: PathBuf::from(SIDECAR_BASENAME),
+        source: ServerBinarySource::Path,
+    }
+}
+
+/// Resolve the bundled sidecar beside the running executable, else `PATH`.
+fn resolve_server_binary() -> ResolvedServerBinary {
+    let exe = std::env::current_exe().ok();
+    let dir = exe.as_deref().and_then(Path::parent);
+    resolve_server_binary_in(dir)
+}
 
 /// R3.9 — the supervisor reports exactly one of these four states for the
 /// supervised `llama-server` process.
@@ -219,13 +280,12 @@ impl LlamaServerStatus {
         self.running = state == LlamaState::Ready;
     }
 
-    /// Clear the process-connection fields. Used when leaving `Ready`.
+    /// Clear live process fields while retaining model identity for error
+    /// attribution in the picker. `llamacpp_unload` resets the whole status.
     fn clear_connection(&mut self) {
         self.host = None;
         self.port = None;
         self.base_url = None;
-        self.loaded_model_id = None;
-        self.loaded_model_path = None;
         self.n_gpu_layers = None;
         self.n_ctx = None;
         self.n_threads = None;
@@ -518,6 +578,8 @@ pub async fn llamacpp_load<R: Runtime>(
         let mut s = sup.status.lock();
         *s = LlamaServerStatus::default();
         s.set_state(LlamaState::Starting);
+        s.loaded_model_id = Some(model_id.clone());
+        s.loaded_model_path = Some(path.clone());
     }
     let reset = sup.snapshot();
     write_runtime_state(&reset);
@@ -547,9 +609,21 @@ pub async fn llamacpp_load<R: Runtime>(
         deadline_secs = deadline.as_secs(),
         "spawning llama-server"
     );
-    append_log(&format!("spawn: llama-server {}", args.join(" ")));
+    let resolved = resolve_server_binary();
+    tracing::info!(
+        target: "llama_server",
+        source = ?resolved.source,
+        program = %resolved.program.display(),
+        "resolved llama-server binary"
+    );
+    append_log(&format!(
+        "spawn: {:?} ({:?}) {}",
+        resolved.program,
+        resolved.source,
+        args.join(" ")
+    ));
 
-    let mut cmd = Command::new("llama-server");
+    let mut cmd = Command::new(&resolved.program);
     cmd.args(&args);
 
     let mut child = match cmd
@@ -560,12 +634,22 @@ pub async fn llamacpp_load<R: Runtime>(
     {
         Ok(child) => child,
         Err(e) => {
+            let hint = match resolved.source {
+                ServerBinarySource::Bundled => format!(
+                    "expected it bundled beside the app ({}). If this is a dev build, \
+                     stage it with `make dev` (R11.2, R11.4)",
+                    resolved.program.display()
+                ),
+                ServerBinarySource::Path => "make sure the `llama-server` binary from \
+                     llama.cpp is installed and on PATH (R11.3)"
+                    .to_string(),
+            };
             return Err(fail_load(
                 &app,
                 &sup,
                 format!(
-                    "failed to spawn llama-server: {e}. Make sure the `llama-server` \
-                     binary from llama.cpp is on PATH."
+                    "failed to spawn llama-server ({:?}): {e}. {hint}",
+                    resolved.source
                 ),
             ));
         }
@@ -949,6 +1033,27 @@ mod tests {
     }
 
     #[test]
+    fn clear_connection_retains_model_identity_for_error_status() {
+        let mut status = LlamaServerStatus::default();
+        status.loaded_model_id = Some("local:qwen".into());
+        status.loaded_model_path = Some("/models/qwen.gguf".into());
+        status.host = Some(HOST.into());
+        status.port = Some(PORT);
+        status.base_url = Some(format!("http://{HOST}:{PORT}"));
+
+        status.clear_connection();
+
+        assert_eq!(status.loaded_model_id.as_deref(), Some("local:qwen"));
+        assert_eq!(
+            status.loaded_model_path.as_deref(),
+            Some("/models/qwen.gguf")
+        );
+        assert!(status.host.is_none());
+        assert!(status.port.is_none());
+        assert!(status.base_url.is_none());
+    }
+
+    #[test]
     fn error_state_carries_message_and_nonempty_tail() {
         // R3.4: the error report carries the captured output tail and a message
         // naming the per-model deadline setting.
@@ -990,6 +1095,68 @@ mod tests {
     }
 
     // Task 7.5 — assert the `llama-server` argv against the exact spawn contract
+    // ── Sidecar resolution (R11.2, R11.3, R11.5) ──────────────────────────
+    //
+    // Asserts the same seam `build_server_args_*` does — the value
+    // `llamacpp_load` actually spawns from — without a live spawn. A bundling
+    // regression (missing `externalBin` entry, wrong basename) shows up as
+    // `Path` where `Bundled` is expected, which is exactly the silent fallback
+    // R11.3 requires be visible rather than assumed.
+
+    fn sidecar_filename() -> &'static str {
+        if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        }
+    }
+
+    #[test]
+    fn resolves_bundled_binary_beside_the_executable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundled = dir.path().join(sidecar_filename());
+        std::fs::write(&bundled, b"#!/bin/true\n").expect("write stub");
+
+        let resolved = resolve_server_binary_in(Some(dir.path()));
+        assert_eq!(resolved.source, ServerBinarySource::Bundled);
+        assert_eq!(resolved.program, bundled);
+    }
+
+    #[test]
+    fn falls_back_to_path_when_no_bundled_binary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let resolved = resolve_server_binary_in(Some(dir.path()));
+        assert_eq!(resolved.source, ServerBinarySource::Path);
+        // A bare name, so `Command` performs the PATH lookup (R11.3).
+        assert_eq!(resolved.program, PathBuf::from("llama-server"));
+        assert!(resolved
+            .program
+            .parent()
+            .is_none_or(|p| p.as_os_str().is_empty()));
+    }
+
+    #[test]
+    fn a_directory_named_like_the_sidecar_is_not_mistaken_for_it() {
+        // `is_file` rather than `exists`: a stray directory of that name would
+        // otherwise resolve to an unspawnable program and mask the PATH fallback.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(sidecar_filename())).expect("mkdir");
+
+        assert_eq!(
+            resolve_server_binary_in(Some(dir.path())).source,
+            ServerBinarySource::Path
+        );
+    }
+
+    #[test]
+    fn unknown_exe_dir_falls_back_to_path() {
+        assert_eq!(
+            resolve_server_binary_in(None).source,
+            ServerBinarySource::Path
+        );
+    }
+
     // without spawning a process. The pure `build_server_args` is the seam
     // `llamacpp_load` uses to build the command, so this is the real argv.
     #[test]

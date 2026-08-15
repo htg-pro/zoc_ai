@@ -155,3 +155,21 @@ def test_search_pypi_absent_package_typed_failure() -> None:
     result = search_pypi("no-such-pkg-xyz", _FakeClient(exc=RuntimeError("404 not found")))
     assert result["isError"] is True
     assert "no-such-pkg-xyz" in result["content"][0]["text"]
+
+
+def test_native_handlers_refuse_offline_before_opening_http_client(monkeypatch: Any) -> None:
+    monkeypatch.setattr(docs_module, "offline_mode_enabled", lambda: True)
+    monkeypatch.setattr(
+        docs_module.httpx,
+        "Client",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("client must not be created")),
+    )
+
+    for handler, arguments in (
+        (docs_module._fetch_docs_handler, {"url": "https://example.com"}),
+        (docs_module._search_npm_handler, {"package": "react"}),
+        (docs_module._search_pypi_handler, {"package": "fastapi"}),
+    ):
+        result = handler(arguments)
+        assert result["isError"] is True
+        assert "offline" in result["content"][0]["text"].lower()

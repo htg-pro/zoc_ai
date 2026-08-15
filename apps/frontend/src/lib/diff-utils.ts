@@ -19,12 +19,15 @@ export function parseUnifiedDiff(diff: string): { hunks: DiffHunk[]; adds: numbe
   let newNum = 0;
   for (const raw of diff.split("\n")) {
     if (
-      raw.startsWith("---") ||
-      raw.startsWith("+++") ||
-      raw.startsWith("diff ") ||
-      raw.startsWith("index ")
+      current === null &&
+      (raw.startsWith("---") ||
+        raw.startsWith("+++") ||
+        raw.startsWith("diff ") ||
+        raw.startsWith("index "))
     ) {
-      // skip file headers; the diff card shows file path separately
+      // Skip file headers; the diff card shows the file path separately. Only *before* the first
+      // hunk, because inside a body these are content: a removed `---` line — markdown front
+      // matter, a table rule — renders as `----` and was being dropped from the review silently.
       continue;
     }
     if (raw.startsWith("@@")) {

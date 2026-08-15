@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { AlertTriangle, BarChart3, ChevronDown, Cpu, KeyRound, Loader2 } from "lucide-react";
+import { AlertTriangle, BarChart3, ChevronDown, Cpu, KeyRound, Loader2, Power } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -8,15 +8,8 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
-import {
-  getLocalModelsSnapshot,
-  subscribeLocalModels,
-  type LocalModel,
-} from "@/lib/local-models";
-import {
-  getProvidersSnapshot,
-  subscribeProviders,
-} from "@/lib/providers";
+import { getLocalModelsSnapshot, subscribeLocalModels, type LocalModel } from "@/lib/local-models";
+import { getProvidersSnapshot, subscribeProviders } from "@/lib/providers";
 import { secureStore, subscribeSecrets } from "@/lib/secure-store";
 import { fsStat } from "@/lib/tauri-bridge";
 import { useApp } from "@/lib/store";
@@ -24,6 +17,56 @@ import { localModelAvailability } from "./model-availability";
 import { ModelBenchmarkDialog } from "./ModelBenchmarkDialog";
 
 const LLAMACPP_PROVIDER = "llamacpp";
+
+type LocalConnectionState = "connected" | "connecting" | "disconnected" | "error";
+
+const CONNECTION_META: Record<LocalConnectionState, { label: string; dot: string }> = {
+  connected: { label: "connected", dot: "bg-emerald-400" },
+  connecting: { label: "connecting", dot: "bg-amber-400" },
+  disconnected: { label: "disconnected", dot: "bg-red-400" },
+  error: { label: "error", dot: "bg-red-400" },
+};
+
+function connectionState(
+  availability: ReturnType<typeof localModelAvailability>,
+): LocalConnectionState {
+  switch (availability.kind) {
+    case "ready":
+      return "connected";
+    case "starting":
+      return "connecting";
+    case "error":
+    case "unavailable":
+      return "error";
+    default:
+      return "disconnected";
+  }
+}
+
+function ConnectionMark({
+  state,
+  compact = false,
+}: {
+  state: LocalConnectionState;
+  compact?: boolean;
+}) {
+  const meta = CONNECTION_META[state];
+  return (
+    <span
+      role="img"
+      aria-label={meta.label}
+      title={`llama.cpp ${meta.label}`}
+      className={compact ? "inline-flex shrink-0" : "inline-flex shrink-0 items-center gap-1"}
+    >
+      <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
+      {!compact && (
+        <span className="text-[9px] uppercase tracking-wider text-muted-foreground">
+          {meta.label}
+        </span>
+      )}
+    </span>
+  );
+}
 
 // `secureStore` writes API keys at `provider.{id}.api_key`. Mirrored from
 // apps/frontend/src/features/settings/sections/Providers.tsx so the picker
@@ -33,6 +76,7 @@ const apiKeyName = (id: string) => `provider.${id}.api_key`;
 export function ModelPicker() {
   const selected = useApp((s) => s.selectedModel);
   const set = useApp((s) => s.setSelectedModel);
+  const disconnectLocalModel = useApp((s) => s.disconnectLocalModel);
   const llamaStatus = useApp((s) => s.llamaCppStatus);
   const openSettings = useApp((s) => s.openSettings);
   const invalidProviders = useApp((s) => s.invalidProviders ?? {});
@@ -112,8 +156,7 @@ export function ModelPicker() {
           out[p.id] = true;
           continue;
         }
-        const v = await secureStore.get(apiKeyName(p.id));
-        out[p.id] = !!(v && v.trim());
+        out[p.id] = await secureStore.has(apiKeyName(p.id));
       }
       if (!cancelled) {
         setKeyedProviders(out);
@@ -141,6 +184,14 @@ export function ModelPicker() {
     .find((m) => m.id === selected.model);
   const localCurrent = localModels.find((m) => m.id === selected.model);
   const activeLocal = localModels.find((m) => m.id === llamaStatus?.loaded_model_id);
+  const selectedAvailability = localCurrent
+    ? localModelAvailability(localCurrent, llamaStatus, fileExistsFn)
+    : null;
+  const selectedConnection = selectedAvailability ? connectionState(selectedAvailability) : null;
+  const activeAvailability = activeLocal
+    ? localModelAvailability(activeLocal, llamaStatus, fileExistsFn)
+    : null;
+  const activeConnection = activeAvailability ? connectionState(activeAvailability) : null;
   const triggerLabel =
     localCurrent?.name ??
     activeLocal?.name ??
@@ -153,17 +204,9 @@ export function ModelPicker() {
   // touch the supervisor.
   const isLocalSelection =
     selected.provider === LLAMACPP_PROVIDER && (!!localCurrent || !!activeLocal);
-  const llamaLoading =
-    isLocalSelection &&
-    !!llamaStatus &&
-    !llamaStatus.running &&
-    !llamaStatus.last_error &&
-    llamaStatus.loaded_model_id !== selected.model;
-  const llamaError = isLocalSelection && !!llamaStatus?.last_error;
-  const canBenchmark =
-    !!activeLocal &&
-    llamaStatus?.running === true &&
-    !!llamaStatus.base_url;
+  const llamaLoading = isLocalSelection && selectedConnection === "connecting";
+  const llamaError = isLocalSelection && selectedConnection === "error";
+  const canBenchmark = !!activeLocal && activeConnection === "connected" && !!llamaStatus?.base_url;
   const benchmarkModel = useMemo(
     () => (activeLocal ? { id: activeLocal.id, name: activeLocal.name } : null),
     [activeLocal],
@@ -187,13 +230,28 @@ export function ModelPicker() {
               <Cpu className="h-3 w-3 text-muted-foreground" />
             )}
             <span className="min-w-0 truncate font-mono">{triggerLabel || "Select model"}</span>
+            {isLocalSelection && selectedConnection && (
+              <ConnectionMark state={selectedConnection} compact />
+            )}
             <ChevronDown className="h-3 w-3 opacity-60" />
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64">
           {localModels.length > 0 && (
             <>
-              <DropdownMenuLabel>llama.cpp (local)</DropdownMenuLabel>
+              <DropdownMenuLabel className="flex items-center justify-between gap-2">
+                <span>llama.cpp (local)</span>
+                {activeConnection && <ConnectionMark state={activeConnection} />}
+              </DropdownMenuLabel>
+              {activeLocal && activeConnection === "connected" && (
+                <DropdownMenuItem
+                  onSelect={() => void disconnectLocalModel()}
+                  className="gap-2 text-[11px] text-red-300 focus:text-red-200"
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  Disconnect llama.cpp
+                </DropdownMenuItem>
+              )}
               {localModels.map((m) => {
                 const availability = localModelAvailability(m, llamaStatus, fileExistsFn);
                 const missing = availability.kind === "unavailable";
@@ -203,6 +261,7 @@ export function ModelPicker() {
                     model={m}
                     active={llamaStatus?.running === true && llamaStatus.loaded_model_id === m.id}
                     missing={missing}
+                    connection={connectionState(availability)}
                     onSelect={() => set({ provider: LLAMACPP_PROVIDER, model: m.id })}
                   />
                 );
@@ -226,7 +285,8 @@ export function ModelPicker() {
           )}
           {localModels.length === 0 && (
             <div className="px-2 py-1.5 text-[11px] text-muted-foreground">
-              No local <code className="font-mono">.gguf</code> registered. Add one in Settings → Models.
+              No local <code className="font-mono">.gguf</code> registered. Add one in Settings →
+              Models.
             </div>
           )}
           {cloudProviders.map((p, pi) => {
@@ -295,7 +355,9 @@ export function ModelPicker() {
                         <span className="text-destructive">Key was rejected — re-enter it</span>
                       ) : (
                         <>
-                          {m.contextWindow ? `${(m.contextWindow / 1000).toFixed(0)}k ctx` : "model"}
+                          {m.contextWindow
+                            ? `${(m.contextWindow / 1000).toFixed(0)}k ctx`
+                            : "model"}
                           {m.tools && " · tools"}
                           {m.vision && " · vision"}
                         </>
@@ -322,11 +384,13 @@ function LocalModelItem({
   model,
   active,
   missing,
+  connection,
   onSelect,
 }: {
   model: LocalModel;
   active: boolean;
   missing: boolean;
+  connection: LocalConnectionState;
   onSelect: () => void;
 }) {
   return (
@@ -345,7 +409,10 @@ function LocalModelItem({
       className="flex flex-col items-start gap-0.5"
     >
       <span className="flex w-full items-center justify-between gap-2 font-mono text-xs">
-        <span className="truncate">{model.name}</span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <ConnectionMark state={connection} compact />
+          <span className="truncate">{model.name}</span>
+        </span>
         {missing ? (
           <span className="shrink-0 text-[9px] uppercase tracking-wider text-destructive">
             file missing

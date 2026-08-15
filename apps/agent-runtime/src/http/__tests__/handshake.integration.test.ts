@@ -109,13 +109,16 @@ function firstNonLoopbackAddress(): string | null {
 
 async function request(
   path: string,
-  options: { method?: string; token?: string } = {},
-): Promise<{ status: number; body: string }> {
+  options: { method?: string; token?: string; headers?: Record<string, string> } = {},
+): Promise<{ status: number; body: string; headers: Headers }> {
   const response = await fetch(`http://127.0.0.1:${port}${path}`, {
     method: options.method ?? "GET",
-    headers: options.token === undefined ? {} : { authorization: `Bearer ${options.token}` },
+    headers: {
+      ...(options.token === undefined ? {} : { authorization: `Bearer ${options.token}` }),
+      ...options.headers,
+    },
   });
-  return { status: response.status, body: await response.text() };
+  return { status: response.status, body: await response.text(), headers: response.headers };
 }
 
 beforeAll(async () => {
@@ -177,6 +180,74 @@ describe("admission over a real socket (R3.4, R3.5, R3.6)", () => {
     const { body } = await request("/v1/runs", { method: "POST", token: "wrong" });
     expect(body).not.toContain(TOKEN);
     expect(body).not.toContain("wrong");
+  });
+});
+
+/**
+ * The renderer's fetch is cross-origin — a `tauri://localhost` document talking
+ * to `http://127.0.0.1:<port>` — so a response with no CORS headers is dropped by
+ * the webview before the page reads it. That failed as
+ * `did not pass /health (Load failed)`: the runtime was healthy the whole time.
+ */
+describe("the webview's cross-origin fetch", () => {
+  const WEBVIEW_ORIGIN = "tauri://localhost";
+
+  it("lets the renderer read /health", async () => {
+    const { status, headers } = await request("/health", {
+      headers: { origin: WEBVIEW_ORIGIN },
+    });
+    expect(status).toBe(200);
+    expect(headers.get("access-control-allow-origin")).toBe(WEBVIEW_ORIGIN);
+    expect(headers.get("vary")).toBe("origin");
+  });
+
+  it("answers the preflight that the Authorization header forces", async () => {
+    // No token: the spec forbids a preflight from carrying one, which is exactly
+    // why admission has to let OPTIONS past the credential check.
+    const { status, headers } = await request("/v1/runs", {
+      method: "OPTIONS",
+      headers: {
+        origin: WEBVIEW_ORIGIN,
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "authorization, content-type",
+      },
+    });
+    expect(status).toBe(204);
+    expect(headers.get("access-control-allow-origin")).toBe(WEBVIEW_ORIGIN);
+    expect(headers.get("access-control-allow-headers")).toContain("authorization");
+    expect(headers.get("access-control-allow-methods")).toContain("POST");
+  });
+
+  it("carries the headers on the SSE stream route as well", async () => {
+    const { headers } = await request("/v1/runs/run_nope/stream", {
+      token: TOKEN,
+      headers: { origin: WEBVIEW_ORIGIN, accept: "text/event-stream" },
+    });
+    expect(headers.get("access-control-allow-origin")).toBe(WEBVIEW_ORIGIN);
+  });
+
+  it("does not hand a page on the open web an allow-origin header", async () => {
+    for (const origin of [
+      "https://evil.example",
+      "http://127.0.0.1.evil.example",
+      "http://localhost.evil.example",
+    ]) {
+      const { status, headers } = await request("/health", { headers: { origin } });
+      // Answered on the socket — a browser cannot suppress that — but with no
+      // allow-origin header, so the calling page cannot read a byte of it.
+      expect(status).toBe(200);
+      expect(headers.get("access-control-allow-origin")).toBeNull();
+    }
+  });
+
+  it("still refuses an unauthenticated POST that carried a preflight", async () => {
+    // The preflight passes, the real request does not: OPTIONS being admitted
+    // must not widen anything.
+    const { status } = await request("/v1/runs", {
+      method: "POST",
+      headers: { origin: WEBVIEW_ORIGIN },
+    });
+    expect(status).toBe(401);
   });
 });
 

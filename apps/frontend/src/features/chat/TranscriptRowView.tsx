@@ -210,6 +210,12 @@ function PlanRowSlot({ row }: { row: Extract<TranscriptRow, { kind: "plan" }> })
             },
           })}
       {...(surface.onRollback === undefined ? {} : { onRollback: surface.onRollback })}
+      {...(surface.onExportProvenance === undefined
+        ? {}
+        : { onExportProvenance: surface.onExportProvenance })}
+      {...(surface.onCopyCommitTrailer === undefined
+        ? {}
+        : { onCopyCommitTrailer: surface.onCopyCommitTrailer })}
     />
   );
 }

@@ -151,7 +151,10 @@ export function SessionsView() {
           <div>
             <h1 className="text-[21px] font-semibold leading-7 tracking-[-0.01em]">Sessions</h1>
             <p className="mt-0.5 text-[12.5px] text-muted-foreground">
-              Resume any past conversation. Pinned sessions stay at the top.
+              {/* One word for one concept (UR6.9, task 8.6): this sentence called the same thing a
+                  conversation and a session in nine words. "Conversation" belongs to
+                  Conversation_Mode, which is a different concept. */}
+              Resume any past session. Pinned sessions stay at the top.
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2 pt-0.5">

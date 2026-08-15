@@ -1,0 +1,13 @@
+{
+  "chunkCount": 50,
+  "entryBytes": 1545228,
+  "monacoChunkBytes": {
+    "editor.api": 837349,
+    "editor.worker": 335184,
+    "extension.api": 666344,
+    "extensionHost.worker": 1742351,
+    "goToCommands": 1419033,
+    "messageController": 868002,
+    "views": 1063124
+  }
+}

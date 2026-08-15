@@ -1,5 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
-import { FolderOpen, Plus, Save, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  CircleAlert,
+  CheckCircle2,
+  FolderOpen,
+  Loader2,
+  Plus,
+  Power,
+  Save,
+  Trash2,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,6 +21,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { MOCK_PROVIDERS } from "@/lib/mock-data";
 import {
@@ -35,7 +46,11 @@ import {
   DEFAULT_MAX_TOKENS,
   type LocalModel,
 } from "@/lib/local-models";
-import { isTauri, pickGgufFile } from "@/lib/tauri-bridge";
+import { desktopConfigGet, desktopConfigSet, isTauri, pickGgufFile } from "@/lib/tauri-bridge";
+import { subscribeDownloadProgress, type DownloadProgress } from "@/lib/model-catalog";
+import { contextWindowFor, localModelFromDownload } from "@/lib/model-catalog-register";
+import { ModelCatalog } from "./ModelCatalog";
+import { useApp } from "@/lib/store";
 
 const TASKS = [
   { key: "chat", label: "Chat / general", default: "qwen2.5-coder-32b" },
@@ -48,10 +63,45 @@ const TASKS = [
 export function ModelsSection() {
   const [localModels, setLocalModels] = useState<LocalModel[]>(() => loadLocalModels());
   const [defaults, setDefaults] = useState<Record<string, string>>(() => loadTaskDefaults());
+  const llamaStatus = useApp((s) => s.llamaCppStatus);
+  const selectedModel = useApp((s) => s.selectedModel);
+  const setSelectedModel = useApp((s) => s.setSelectedModel);
+  const disconnectLocalModel = useApp((s) => s.disconnectLocalModel);
+
+  // R8.2 — the catalog is opt-in, and off is the ship default (design §11).
+  // `null` while the config is being read, so the tab does not flash into view
+  // and back out again on a machine where it is disabled.
+  const [catalogEnabled, setCatalogEnabled] = useState<boolean | null>(null);
+  // Live download rows, keyed by `download_id` (R3.1, R3.2).
+  const [downloads, setDownloads] = useState<Map<string, DownloadProgress>>(() => new Map());
 
   // Persist on every change so the user doesn't have to hit a global "Save".
   useEffect(() => saveLocalModels(localModels), [localModels]);
   useEffect(() => saveTaskDefaults(defaults), [defaults]);
+
+  useEffect(() => {
+    void desktopConfigGet().then((cfg) => setCatalogEnabled(cfg.catalog_enabled ?? false));
+  }, []);
+
+  // Subscribed here rather than inside `ModelCatalog` because a download
+  // continues while the user is on the "Installed" tab, and a listener that
+  // unmounted with the panel would drop every event in between — including the
+  // terminal `complete` that R4.1 registers from.
+  useEffect(() => {
+    let dispose: (() => void) | null = null;
+    let live = true;
+    void subscribeDownloadProgress((p) => {
+      setDownloads((prev) => new Map(prev).set(p.download_id, p));
+    }).then((unsubscribe) => {
+      if (live) dispose = unsubscribe;
+      // Resolved after unmount: unsubscribe immediately rather than leaking.
+      else unsubscribe();
+    });
+    return () => {
+      live = false;
+      dispose?.();
+    };
+  }, []);
 
   const providerModels = useMemo(
     () =>
@@ -80,7 +130,7 @@ export function ModelsSection() {
     [localOptions, providerModels],
   );
 
-  const addLocalModel = (model: LocalModel) => {
+  const addLocalModel = useCallback((model: LocalModel) => {
     setLocalModels((prev) => {
       if (prev.some((m) => m.id === model.id)) {
         toast.message("Model already added", { description: model.path });
@@ -89,9 +139,42 @@ export function ModelsSection() {
       toast.success(`Added ${model.name}`);
       return [...prev, model];
     });
-  };
+  }, []);
+
+  /**
+   * R4.1 — a completed download becomes a `LocalModel` through the **existing**
+   * add path above. No second store, no catalog-specific list.
+   *
+   * Everything except `n_ctx` is settled synchronously so the model appears in
+   * the picker in the same render pass a hand-browsed one would (R4.2); the
+   * context window is then filled in from the Hub if it advertises one (R4.3).
+   * Doing it the other way round — awaiting first — would leave a downloaded
+   * model missing from the list for as long as a metadata request takes.
+   */
+  const registerDownload = useCallback(
+    (progress: DownloadProgress) => {
+      // The shared builder, so first run and Settings cannot name the same download differently
+      // (ui-rebuild 5.4).
+      const model = localModelFromDownload(progress);
+      addLocalModel(model);
+
+      void contextWindowFor(progress.repo_id).then((n_ctx) => {
+        if (n_ctx === DEFAULT_CONTEXT_WINDOW) return;
+        // Applied as a patch to the stored entry rather than by re-adding: the
+        // user may already have edited this model in the seconds between, and
+        // R4.4 says the per-model controls stay authoritative.
+        setLocalModels((prev) => prev.map((m) => (m.id === model.id ? { ...m, n_ctx } : m)));
+      });
+    },
+    [addLocalModel],
+  );
 
   const removeLocalModel = (id: string) => {
+    if (selectedModel.provider === "llamacpp" && selectedModel.model === id) {
+      setSelectedModel({ provider: "", model: "" });
+    } else if (llamaStatus?.loaded_model_id === id) {
+      void disconnectLocalModel();
+    }
     setLocalModels((prev) => prev.filter((m) => m.id !== id));
     setDefaults((prev) => {
       // If a task was pointing at the deleted model, clear the override so
@@ -113,7 +196,59 @@ export function ModelsSection() {
         </p>
       </header>
 
-      <LocalModelsCard models={localModels} onAdd={addLocalModel} onRemove={removeLocalModel} />
+      {/* design §8 — a tab inside this section, not a new settings page, so
+          "what can I run" stays one screen. */}
+      <Tabs defaultValue="installed">
+        <TabsList>
+          <TabsTrigger value="installed">Installed</TabsTrigger>
+          {/* R8.2 — hidden entirely when the toggle is off, not disabled. */}
+          {catalogEnabled === true && <TabsTrigger value="catalog">Browse catalog</TabsTrigger>}
+        </TabsList>
+
+        <TabsContent value="installed" className="mt-3 space-y-4">
+          <LocalModelsCard
+            models={localModels}
+            selectedModelId={selectedModel.provider === "llamacpp" ? selectedModel.model : null}
+            llamaStatus={llamaStatus}
+            onAdd={addLocalModel}
+            onConnect={(id) => setSelectedModel({ provider: "llamacpp", model: id })}
+            onDisconnect={() => void disconnectLocalModel()}
+            onRemove={removeLocalModel}
+          />
+
+          <CatalogToggle
+            enabled={catalogEnabled}
+            onChange={(next) => {
+              // Optimistic, then reconciled with what Desktop_Core actually
+              // wrote. The read-before-write is not optional: `desktopConfigSet`
+              // persists the whole object, so sending a fresh one built from
+              // literals here would clear the user's workspace root.
+              setCatalogEnabled(next);
+              void desktopConfigGet()
+                .then((cfg) => desktopConfigSet({ ...cfg, catalog_enabled: next }))
+                .then((cfg) => setCatalogEnabled(cfg.catalog_enabled ?? next))
+                .catch(() => {
+                  // The write failed, so the switch must not keep claiming it
+                  // succeeded — R8.2 is a promise about network behaviour.
+                  setCatalogEnabled(!next);
+                  toast.error("Could not save that setting.");
+                });
+            }}
+          />
+        </TabsContent>
+
+        {catalogEnabled === true && (
+          <TabsContent value="catalog" className="mt-3">
+            <ModelCatalog
+              downloads={downloads}
+              onRegister={registerDownload}
+              models={localModels}
+              loadedModelPath={llamaStatus?.loaded_model_path ?? null}
+              onForget={removeLocalModel}
+            />
+          </TabsContent>
+        )}
+      </Tabs>
 
       <Card>
         <CardHeader>
@@ -151,13 +286,61 @@ export function ModelsSection() {
   );
 }
 
+/**
+ * The single "Enable model catalog" switch R8.2 asks for (task 7.1).
+ *
+ * Lives on the Installed tab rather than inside the catalog panel, because a
+ * control that turns the catalog off cannot sensibly live in the thing it
+ * hides.
+ */
+function CatalogToggle({
+  enabled,
+  onChange,
+}: {
+  enabled: boolean | null;
+  onChange: (next: boolean) => void;
+}) {
+  if (!isTauri()) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">Model catalog</CardTitle>
+        <CardDescription>
+          Search and download GGUF models from Hugging Face. While this is off, Zoc AI makes no
+          network requests to Hugging Face at all — models you have already registered and
+          llama-server itself are unaffected.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex items-center gap-2">
+        <Switch
+          id="catalog-enabled"
+          checked={enabled === true}
+          disabled={enabled === null}
+          onCheckedChange={onChange}
+        />
+        <Label htmlFor="catalog-enabled" className="cursor-pointer text-xs">
+          Enable model catalog
+        </Label>
+      </CardContent>
+    </Card>
+  );
+}
+
 function LocalModelsCard({
   models,
+  selectedModelId,
+  llamaStatus,
   onAdd,
+  onConnect,
+  onDisconnect,
   onRemove,
 }: {
   models: LocalModel[];
+  selectedModelId: string | null;
+  llamaStatus: ReturnType<typeof useApp.getState>["llamaCppStatus"];
   onAdd: (m: LocalModel) => void;
+  onConnect: (id: string) => void;
+  onDisconnect: () => void;
   onRemove: (id: string) => void;
 }) {
   const [path, setPath] = useState("");
@@ -547,6 +730,9 @@ function LocalModelsCard({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
+                      <ModelConnectionMark
+                        state={modelConnectionState(m.id, selectedModelId, llamaStatus)}
+                      />
                       <span className="truncate text-xs font-medium">{m.name}</span>
                       <span className="text-[10px] text-muted-foreground">
                         ngl={m.n_gpu_layers ?? DEFAULT_N_GPU_LAYERS}
@@ -561,6 +747,37 @@ function LocalModelsCard({
                     <div className="truncate font-mono text-[10px] text-muted-foreground">
                       {m.path}
                     </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {(() => {
+                      const state = modelConnectionState(m.id, selectedModelId, llamaStatus);
+                      const connected = state === "connected";
+                      const connecting = state === "connecting";
+                      return (
+                        <>
+                          <Button
+                            size="sm"
+                            variant={connected ? "secondary" : "outline"}
+                            className="h-7 px-2 text-[10px]"
+                            disabled={connecting}
+                            onClick={() => onConnect(m.id)}
+                          >
+                            {connecting ? "Connecting" : connected ? "Connected" : "Connect"}
+                          </Button>
+                          {connected && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                              aria-label={`Disconnect ${m.name}`}
+                              onClick={onDisconnect}
+                            >
+                              <Power className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                   <Button
                     size="icon"
@@ -585,5 +802,37 @@ function LocalModelsCard({
         )}
       </CardContent>
     </Card>
+  );
+}
+
+type ModelConnectionState = "connected" | "connecting" | "disconnected" | "error";
+
+function modelConnectionState(
+  modelId: string,
+  selectedModelId: string | null,
+  status: ReturnType<typeof useApp.getState>["llamaCppStatus"],
+): ModelConnectionState {
+  const isThisModel = status?.loaded_model_id === modelId || selectedModelId === modelId;
+  if (status?.running && status.loaded_model_id === modelId) return "connected";
+  if (isThisModel && status?.state === "starting") return "connecting";
+  if (isThisModel && status?.state === "error") return "error";
+  return "disconnected";
+}
+
+function ModelConnectionMark({ state }: { state: ModelConnectionState }) {
+  const meta = {
+    connected: { label: "Connected", color: "text-emerald-400", icon: CheckCircle2 },
+    connecting: { label: "Connecting", color: "text-amber-400", icon: Loader2 },
+    error: { label: "Error", color: "text-red-400", icon: CircleAlert },
+    disconnected: { label: "Disconnected", color: "text-muted-foreground", icon: Power },
+  }[state];
+  const Icon = meta.icon;
+  return (
+    <span
+      className={`inline-flex items-center gap-1 text-[9px] uppercase tracking-wider ${meta.color}`}
+    >
+      <Icon className={`h-3 w-3 ${state === "connecting" ? "animate-spin" : ""}`} />
+      <span className="sr-only">{meta.label}</span>
+    </span>
   );
 }

@@ -812,3 +812,78 @@ describe("audit log", () => {
     expect(audit.entries()[0]?.reason).toBe("mode_not_permitted");
   });
 });
+
+describe("ui-rebuild UR2.5.8: the gate narrows an approved call to the selection", () => {
+  /** A gate in `ask` mode over a write, so every call raises an approval the broker answers. */
+  function narrowingGate(outcome: { hunkIds: string[]; acceptedFiles: string[] } | undefined) {
+    const { writer, log } = recordingWriter();
+    const seen: unknown[] = [];
+    const ctx: GateContext = {
+      runId: "run_1",
+      mode: "agent",
+      permissionMode: "ask",
+      policy: { ...DEFAULT_PERMISSION_CONFIG, trust: "trusted" },
+      workspaceRoot: "/work/proj",
+      planApproval: { approved: false, planId: null, approvedAt: null },
+      planPaths: new Set<string>(),
+      writer,
+      broker: {
+        async request() {
+          return {
+            decision: "approve" as const,
+            scope: "call" as const,
+            ...(outcome === undefined ? {} : { selection: outcome }),
+          };
+        },
+      },
+      grants: createGrantLedger(),
+      audit: createAuditLog(),
+      approvalTimeoutMs: 50,
+    };
+
+    const gated = createGate(ctx);
+    const execute = gated<{ keep: readonly string[] }, Record<string, unknown>>(
+      "workspace_apply_hunks",
+      "write",
+      async (args) => {
+        seen.push(args);
+        return { ok: true };
+      },
+      {
+        // Stands in for `narrowToSelection`: keeps whatever the selection named, and refuses when
+        // that is nothing. The real function has its own suite; what is under test here is that the
+        // gate calls it at the right moment and honours `null`.
+        narrow: (args, selection) => {
+          const keep = args.keep.filter((id) => selection.hunkIds.includes(id));
+          return keep.length === 0 ? null : { keep };
+        },
+      },
+    );
+    return { execute, seen, log };
+  }
+
+  it("hands execute the narrowed args, not the ones the model sent", async () => {
+    const { execute, seen } = narrowingGate({ hunkIds: ["b"], acceptedFiles: [] });
+    const result = (await execute({ keep: ["a", "b", "c"] })) as Record<string, unknown>;
+    expect(result.ok).toBe(true);
+    // The write never sees `a` or `c`, which is the whole point: they were unticked.
+    expect(seen).toEqual([{ keep: ["b"] }]);
+  });
+
+  it("refuses instead of writing everything when the selection matches nothing", async () => {
+    const { execute, seen, log } = narrowingGate({ hunkIds: ["zz"], acceptedFiles: [] });
+    const result = (await execute({ keep: ["a", "b"] })) as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("empty_selection");
+    expect(seen).toEqual([]);
+    // And it says so on the transcript rather than failing silently.
+    expect(log.toolRefusals.map((entry) => entry.tool)).toEqual(["workspace_apply_hunks"]);
+  });
+
+  it("leaves an approval with no selection completely alone", async () => {
+    // The dock's plain Approve, and every caller before per-hunk review existed.
+    const { execute, seen } = narrowingGate(undefined);
+    await execute({ keep: ["a", "b", "c"] });
+    expect(seen).toEqual([{ keep: ["a", "b", "c"] }]);
+  });
+});

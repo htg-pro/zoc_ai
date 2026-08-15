@@ -109,6 +109,16 @@ export function PermissionDock({
     setFailure(null);
     void onDecide({ requestId: request.requestId, decision, scope })
       .catch((error: unknown) => {
+        // The run this request belongs to is gone — the runtime's `run_not_found`, or a request whose
+        // window closed and left no pending call to ask about. The answer to "did my click land" is that
+        // there is no longer a question, so the card retracts instead of staying up under the error and
+        // asking the user to decide something nothing can decide. A live run whose decision failed for
+        // another reason keeps the card and says why.
+        const code = (error as { envelope?: { code?: string } } | null)?.envelope?.code;
+        if (code === "run_not_found" || code === "decision_window_expired") {
+          setExpired((current) => new Set(current).add(request.requestId));
+          return;
+        }
         setFailure(
           error instanceof Error
             ? error.message

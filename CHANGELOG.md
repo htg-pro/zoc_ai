@@ -2,6 +2,59 @@
 
 All notable changes to Zoc AI.
 
+## [0.0.3] - 2026-08-11
+
+Interface release: six surfaces rebuilt against the design canvas, and five
+defects where the interface asserted something untrue fixed at the producer.
+Full notes in [`RELEASE_NOTES_v0.0.3.md`](./RELEASE_NOTES_v0.0.3.md).
+
+### Fixed
+
+- Assistant answers render block typography again (headings, lists, tables,
+  blockquotes). The markdown pipeline was correct; Tailwind Preflight was
+  removing the block styles and nothing restored them. No new dependency.
+- Change review is reachable. Nothing emitted `DiffPart`s, so the review tally
+  counted an empty set ("0 of 0" beside "1 hunk") and Apply was permanently
+  disabled. The runtime now emits one part per file in a mutation call, before
+  the approval gate resolves, with content-derived hunk ids that survive a
+  re-emission.
+- An approval request is retracted when the run it belonged to is gone, instead
+  of rendering "already decided" beneath a live Approve control.
+- A run that ends by calling `declare_complete` settles. The call has no
+  executor, so it never resolved and the run indicator span for ever; the
+  settlement is written inside the stream, where the terminal lifecycle is.
+- Tool rows show measured durations rather than "—".
+- The bundled MCP servers start in the packaged build. `--collect-submodules`
+  imported the package in a build interpreter that could not see `services/`,
+  collected nothing, and exited 0; the old `--help` smoke test returned before
+  the import and could not have caught it.
+- Appearance settings that did nothing are gone or wired: reduce motion is a
+  real three-value preference read by every animated surface; the theme picker
+  and density switch are removed with the reason stated in their place.
+- Settings resolve in hosts with no usable `localStorage` (including the test
+  environment), where every read had silently fallen back to the default and
+  every write was a no-op.
+
+### Added
+
+- The Assistant is a full-window view and the one the app boots into: a session
+  list, one conversation column at a fixed measure, a time-of-day greeting, a
+  subtitle naming where the model runs and what that means for the data, and
+  three workspace-derived openers that each say what they will do. `⌘0`, the
+  Activity bar, or "View: Show Assistant".
+- First run is a full-viewport surface with named steps and a running summary of
+  what has been chosen. The step machine is unchanged.
+- Settings → First-time setup re-runs setup without claiming the app was never
+  set up.
+- `--zoc-measure`, `--zoc-font-display`, `--zoc-text-display` tokens; the display
+  serif is reserved for the one headline on a surface.
+
+### Known limitations
+
+Per-hunk apply (the selection does not yet travel with the approval decision);
+the Assistant view hides the Explorer, dock and right rail; the model catalog is
+not in first run; one theme. `cargo clippy`/`fmt` remain red on untouched files.
+
 ## [0.0.2] - 2026-07-25
 
 Production-hardening patch release for the local-first agent runtime, advanced

@@ -39,6 +39,8 @@
 import { create } from "zustand";
 import type { ConversationMode } from "@zoc-studio/shared-types";
 
+import { getReasoningEffort, setReasoningEffort, type ReasoningEffort } from "@/lib/settings";
+
 import type { MentionRef } from "./wire/zoc-transport";
 
 /**
@@ -83,6 +85,36 @@ export const FILE_LEVEL_DECISION = "__file__";
 export type HunkDecisions = Record<string, Record<string, Record<string, HunkDecision>>>;
 
 export type Effort = "fast" | "balanced" | "thorough";
+
+/**
+ * The Effort dial and the `agent.reasoningEffort` setting are one preference — ui-rebuild UR4.8.
+ *
+ * Two vocabularies for the same three-step dial: R17.3 persists `low | medium | high`, and
+ * `EffortControl` labels the steps `fast | balanced | thorough` because that is what the choice
+ * costs the user rather than what it asks of the provider (see its docstring). Ordered 1:1, which
+ * is the only mapping either list admits.
+ *
+ * Before this, the registry entry had a control on the Settings page and **no reader**: the dial
+ * lived in memory and a reload lost it, while the durable value was never consulted. That is
+ * UR4.8's defect, and R17.3 says this preference persists — so it is wired here rather than struck
+ * from the registry the way `ui.theme` and `ui.density` were.
+ */
+const EFFORT_BY_REASONING: Record<ReasoningEffort, Effort> = {
+  low: "fast",
+  medium: "balanced",
+  high: "thorough",
+};
+
+const REASONING_BY_EFFORT: Record<Effort, ReasoningEffort> = {
+  fast: "low",
+  balanced: "medium",
+  thorough: "high",
+};
+
+/** The persisted Effort, for the store's initial state and for a Session switch. */
+export function persistedEffort(): Effort {
+  return EFFORT_BY_REASONING[getReasoningEffort()];
+}
 
 /** R20.7's anchoring threshold: roughly half a row. */
 export const ANCHOR_THRESHOLD_PX = 32;
@@ -212,6 +244,9 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
 
 export const useChatSurface = create<ChatSurfaceStore>((set, get) => ({
   ...INITIAL_CHAT_SURFACE_STATE,
+  // Seeded here rather than in the constant above, which several tests spread as a known baseline:
+  // this is the one entry that is a *user preference* and so comes off disk (UR4.8).
+  effort: persistedEffort(),
 
   setDraft: (draft) => set({ draft }),
   setMentionQuery: (mentionQuery) => set({ mentionQuery }),
@@ -236,7 +271,12 @@ export const useChatSurface = create<ChatSurfaceStore>((set, get) => ({
     })),
 
   setConversationMode: (conversationMode) => set({ conversationMode }),
-  setEffort: (effort) => set({ effort }),
+  setEffort: (effort) => {
+    // A standing preference, not a per-turn one: persisted to the user scope so the dial reads the
+    // same way after a reload, and so the Settings page's row agrees with the composer's.
+    setReasoningEffort(REASONING_BY_EFFORT[effort]);
+    set({ effort });
+  },
 
   decideHunk: (planId, path, hunkId, decision) =>
     set((state) => ({
@@ -330,6 +370,10 @@ export const useChatSurface = create<ChatSurfaceStore>((set, get) => ({
       mentions: [],
       hunkDecisions: {},
       lastRenderedSeq: {},
+      // Everything above is Session state. Effort is not — it is the persisted preference, and
+      // resetting it to the constant's default would silently undo the user's choice on every
+      // Session switch while the Settings page still showed what they picked.
+      effort: persistedEffort(),
     }),
 }));
 

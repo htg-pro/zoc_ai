@@ -382,6 +382,43 @@ describe("streamRun ordering (R7.7)", () => {
     await run({ languageModel: model });
     expect(model.doStreamCalls).toHaveLength(1);
   });
+
+  it("measures how long each tool call took, so the row does not read 0ms (R9.2)", async () => {
+    // The renderer has no clock — `transcript-model.ts` defaults a missing `durationMs` to `0`,
+    // which is why every row read `0ms`. A stepping clock is enough to prove the interval is
+    // measured; the exact figure is not asserted because it would pin how many times `now()` is
+    // called inside the stream, which is a refactor away from changing for no behavioural reason.
+    let tick = 0;
+    const chunks = await run({
+      languageModel: modelOf([toolStep("src/index.ts"), completingStep("read it")]),
+      bind: () => ({ descriptors: [readTool(() => undefined), completion] }),
+      now: () => new Date(1_000 * (tick += 1)),
+    });
+
+    const settled = chunks.find((chunk) => chunk.type === "tool-output-available") as
+      | { providerMetadata?: { zoc?: { durationMs?: number } } }
+      | undefined;
+    expect(settled?.providerMetadata?.zoc?.durationMs).toBeGreaterThan(0);
+  });
+
+  it("settles the declare_complete call, so the surface does not show it running forever", async () => {
+    // R11.3 makes the *absence* of an `execute` the terminal signal, so the SDK has nothing to run
+    // and never emits an output for this call. The renderer maps "no output yet" to `running`
+    // (`transcript-model.ts`'s `toolStateOf`), so every completed Run ended with its last row
+    // spinning — and unlike an abandoned tool, nothing later corrects it: the terminal lifecycle
+    // shuts `SeqFraming`, so the settlement has to be written here or not at all.
+    const chunks = await run({ languageModel: modelOf([completingStep("hi")]) });
+    const settlement = chunks.find(
+      (chunk) =>
+        chunk.type === "tool-output-available" &&
+        (chunk as { toolCallId?: unknown }).toolCallId === "c0",
+    );
+    expect(settlement).toBeDefined();
+
+    // Before the lifecycle, or `SeqFraming` drops it and the row spins anyway.
+    const types = typesOf(chunks);
+    expect(types.indexOf("tool-output-available")).toBeLessThan(types.lastIndexOf("data-zoc-run"));
+  });
 });
 
 // ── Metadata and usage ────────────────────────────────────────────────
@@ -579,7 +616,14 @@ describe("a tool call the schema rejects", () => {
     const errors = toolErrors(chunks);
     expect(errors).toHaveLength(1);
     expect(errors[0]?.providerMetadata).toEqual({
-      zoc: { code: ErrorCode.TOOL_SCHEMA_INVALID, retryable: false, details: null },
+      zoc: {
+        code: ErrorCode.TOOL_SCHEMA_INVALID,
+        retryable: false,
+        details: null,
+        // A failed call still took time, and R9.2 wants the row to say how long. Asserted here
+        // rather than loosened away, so the taxonomy stays pinned to an exact shape.
+        durationMs: expect.any(Number) as number,
+      },
     });
 
     // The tool body never ran — the wrapper rejected before delegating — and the Run
@@ -658,7 +702,12 @@ describe("a tool call the schema rejects", () => {
     // A tool that throws rather than returning an outcome is a defect in the tool, not
     // something the model can fix, so it is `internal` and not retryable.
     expect(outputErrors[0]?.providerMetadata).toEqual({
-      zoc: { code: ErrorCode.INTERNAL, retryable: false, details: null },
+      zoc: {
+        code: ErrorCode.INTERNAL,
+        retryable: false,
+        details: null,
+        durationMs: expect.any(Number) as number,
+      },
     });
   });
 });

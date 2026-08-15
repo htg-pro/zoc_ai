@@ -117,6 +117,7 @@ import {
   fsReadText,
   isTauri,
   llamacppLoad,
+  llamacppUnload,
   llamacppStatus,
   onLlamaCppStatus,
   setWorkspaceRoot as tauriSetWorkspaceRoot,
@@ -165,10 +166,18 @@ import { evaluateRunGate, selectionAvailabilityMap } from "@/lib/model-availabil
 import { sessionOrigin } from "@/lib/session-origin";
 import { buildReasoningEffortField, modelSupportsReasoningEffort } from "@/lib/composer-controls";
 import { resolveSessionIntent } from "./session-lifecycle";
-import { effectiveSettings, getReasoningEffort, setSetting } from "./settings";
+import {
+  effectiveSettings,
+  flushSettings,
+  getReasoningEffort,
+  reloadWorkspaceScope,
+  setSetting,
+} from "./settings";
 import { checkAction } from "./trust";
 
 export type AgentMode = "ask" | "plan" | "agent";
+
+let llamaLoadRequest = 0;
 
 /**
  * Agent autonomy level for the active run config (R9.4).
@@ -255,7 +264,15 @@ export type ActivityView =
   | "timeline"
   | "sessions"
   | "settings";
-export type MainView = "editor" | "diff" | "sessions" | "settings" | "showcase";
+/**
+ * `chat` is the Assistant surface at full window width (ui-rebuild UR13.1, canvas `ch-01`).
+ *
+ * It is a `MainView` rather than only the right panel because the two are the same panel at two
+ * sizes, and the design's own note — "the surface most sessions actually start on" — is a claim
+ * about which one boots. `Shell` suppresses the right panel while this view is up, so exactly one
+ * `useChat` instance exists per Session.
+ */
+export type MainView = "chat" | "editor" | "diff" | "sessions" | "settings" | "showcase";
 export type BottomTab = "terminal" | "problems" | "output" | "tasks" | "logs" | "checkpoints";
 
 /** Selection captured at Cmd-K time, used to build the inline-edit request. */
@@ -389,6 +406,14 @@ export type AgentWorkflowItem =
 export interface AppState {
   activity: ActivityView;
   mainView: MainView;
+  /**
+   * Is the first-run wizard on screen because the user asked for it? (ui-rebuild UR3.9)
+   *
+   * Separate from the Rust-side `first_run_done` gate `App.tsx` reads at boot, and deliberately: that
+   * flag records whether setup has ever completed, and re-running setup must not claim it never did.
+   * One wizard, mounted for either reason.
+   */
+  firstRunOpen: boolean;
   bottomTab: BottomTab;
   paletteOpen: boolean;
   /** Seed text the command palette opens with (e.g. ">" for command mode,
@@ -397,6 +422,17 @@ export interface AppState {
   layout: LayoutState;
   openFiles: OpenFile[];
   activeFile: string | null;
+  /**
+   * The file shown in the Overlay_Editor, or `null` when it is closed (UR5.1).
+   *
+   * A *path*, not a buffer. The peeked file is loaded into `openFiles` like any other, so the
+   * overlay and a tab of the same file share one buffer and one `dirty` flag — UR5.2's "a second
+   * editor instance SHALL NOT be introduced" is about the source of truth as much as the bytes,
+   * and a peek that kept its own copy could be saved from either side with different contents.
+   * What the peek deliberately does *not* touch is `activeFile` and `mainView`: that is the whole
+   * of "peek without rearranging my layout".
+   */
+  peekPath: string | null;
   sessions: Session[];
   activeSessionId: string;
   /** Map of session-id → true for sessions the user has pinned. Local-only
@@ -500,6 +536,8 @@ export interface AppState {
   setWorkspaceRoot: (root: string | null) => Promise<void>;
   setActivity: (a: ActivityView) => void;
   setMainView: (v: MainView) => void;
+  /** Open or close the first-run wizard on demand (UR3.9). */
+  setFirstRunOpen: (open: boolean) => void;
   /** Open the Settings view, optionally deep-linking to a section/tab
    *  (e.g. "extensions"). Consumed once by SettingsView. */
   settingsSection: string | null;
@@ -512,6 +550,15 @@ export interface AppState {
   toggleRight: () => void;
   toggleBottom: () => void;
   openFile: (path: string) => Promise<void>;
+  /**
+   * Show a file in the Overlay_Editor without leaving the current view (UR5.1).
+   *
+   * Same load as `openFile`, minus the two lines that move the user: `activeFile` and `mainView`
+   * stay where they were. Promoting the peek to a tab is `openFile` on the same path, which is why
+   * the overlay's expand control needs no action of its own.
+   */
+  peekFile: (path: string) => Promise<void>;
+  closePeek: () => void;
   /** Open the workspace instruction file, creating it when needed. */
   openProjectInstructions: () => Promise<string | null>;
   closeFile: (path: string) => void;
@@ -536,8 +583,13 @@ export interface AppState {
   saveAllFiles: () => Promise<number>;
   /** Reload the active file from disk (or mock), discarding unsaved edits. */
   revertActiveFile: () => Promise<boolean>;
-  /** Editor view toggles (Phase 9). */
-  editorSettings: { minimap: boolean; stickyScroll: boolean; breadcrumbs: boolean };
+  /** Editor view toggles (Phase 9) plus the one editor setting that is not a toggle (UR4.8). */
+  editorSettings: {
+    minimap: boolean;
+    stickyScroll: boolean;
+    breadcrumbs: boolean;
+    fontSize: number;
+  };
   toggleEditorSetting: (key: "minimap" | "stickyScroll" | "breadcrumbs") => void;
   /** Apply the merged user/workspace settings (Phase 10) into runtime state.
    *  Pass `includeMode` at startup to also seed the default conversation mode. */
@@ -756,6 +808,8 @@ export interface AppState {
   setAutonomy: (level: AutonomyLevel) => void;
   /** Set the conversation mode (Ask = read-only, Agent = full autonomy). */
   setAgentMode: (mode: AgentMode) => void;
+  /** Stop the active local llama.cpp server and clear its connection state. */
+  disconnectLocalModel: () => Promise<void>;
   /** Wire up the llama-server status subscription. Called once at app start. */
   initLlamaCppStatus: () => Promise<void>;
   addAttachment: (a: Omit<ComposerAttachment, "id">) => void;
@@ -990,6 +1044,19 @@ function persistLayout(layout: LayoutState) {
   }
 }
 
+/**
+ * `editor.fontSize` as a number Monaco can be handed — ui-rebuild UR4.8.
+ *
+ * A narrowing site, not a validator: `effectiveSettings()` is a `Record<string, unknown>`, and
+ * `sanitizeScope` has already coerced every stored value against the spec's type and bounds, so the
+ * fallback is unreachable by any path a setting can take. It is written as a check rather than a
+ * cast because a cast would be a lie the day someone adds a fourth `ScopeStore` backend.
+ */
+function editorFontSize(effective: Record<string, unknown>): number {
+  const value = effective["editor.fontSize"];
+  return typeof value === "number" && Number.isFinite(value) ? value : 13;
+}
+
 function languageFor(path: string): string {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
   switch (ext) {
@@ -1014,6 +1081,26 @@ function languageFor(path: string): string {
     default:
       return "plaintext";
   }
+}
+
+/**
+ * Read a path into an `OpenFile`, or `null` when there is nothing to show.
+ *
+ * Shared by `openFile` and `peekFile` (UR5.1) so the two differ only in where they put the user:
+ * the mock fallback below is what makes the browser preview work, and a peek that read the file
+ * its own way would have been the first place to lose it.
+ */
+async function readOpenFile(path: string): Promise<OpenFile | null> {
+  // fsReadText has an HTTP fallback for web (non-Tauri) mode.
+  const content = (await fsReadText(path)) ?? MOCK_FILE_CONTENT[path]?.content ?? null;
+  if (content === null) return null;
+  return {
+    path,
+    name: path.split("/").pop() ?? path,
+    language: languageFor(path),
+    content,
+    dirty: false,
+  };
 }
 
 function entriesFromSession(session: Session): ChatEntry[] {
@@ -1257,7 +1344,11 @@ async function createAgentRunCheckpoint(runId: string): Promise<string> {
 
 export const useApp = create<AppState>((set, get) => ({
   activity: "files",
-  mainView: "editor",
+  // The Assistant, not the editor (UR13.1). A cold boot has no file worth showing — `openFiles` is
+  // empty until something opens one — so the editor's first frame is an empty tab strip, while the
+  // Assistant's is a composer that can start work.
+  mainView: "chat",
+  firstRunOpen: false,
   bottomTab: "terminal",
   paletteOpen: false,
   paletteSeed: "",
@@ -1281,6 +1372,7 @@ export const useApp = create<AppState>((set, get) => ({
     },
   ],
   activeFile: "/src/App.tsx",
+  peekPath: null,
   sessions: MOCK_SESSIONS,
   activeSessionId: MOCK_SESSIONS[0].id,
   pinnedSessions: loadPinnedSessions(),
@@ -1343,12 +1435,22 @@ export const useApp = create<AppState>((set, get) => ({
   setWorkspaceRoot: async (root) => {
     // A new workspace clears any prior workspace-scoped surface error.
     set({ workspaceRoot: root, agentSurfaceError: null });
-    if (isTauri()) await tauriSetWorkspaceRoot(root);
+    if (isTauri()) {
+      // UR4.4: the workspace settings scope is a file *inside* the project, and
+      // `settings_scope_set` resolves that path from Desktop_Core's current root. So drain any
+      // debounced write before re-pointing it — otherwise a setting changed moments ago lands in
+      // the project being opened. Then re-read: the cache still holds the previous project's
+      // overrides, which would otherwise keep beating the user scope here.
+      await flushSettings();
+      await tauriSetWorkspaceRoot(root);
+      if (await reloadWorkspaceScope()) get().applyEffectiveSettings();
+    }
     void get().refreshGit();
   },
 
   setActivity: (a) => set({ activity: a }),
   setMainView: (v) => set({ mainView: v }),
+  setFirstRunOpen: (open) => set({ firstRunOpen: open }),
   openSettings: (section) => set({ mainView: "settings", settingsSection: section ?? null }),
   setBottomTab: (t) => set({ bottomTab: t, layout: { ...get().layout, bottomDockOpen: true } }),
   togglePalette: (open) => set((s) => ({ paletteOpen: open ?? !s.paletteOpen })),
@@ -1371,29 +1473,29 @@ export const useApp = create<AppState>((set, get) => ({
 
   openFile: async (path) => {
     recordRecentFile(path);
-    const existing = get().openFiles.find((f) => f.path === path);
-    if (existing) {
+    if (get().openFiles.some((f) => f.path === path)) {
       set({ activeFile: path, mainView: "editor" });
       return;
     }
-    let content: string | null = null;
-    // fsReadText has HTTP fallback for web (non-Tauri) mode.
-    content = await fsReadText(path);
-    if (content === null) {
-      const f = MOCK_FILE_CONTENT[path];
-      if (!f) return;
-      content = f.content;
-    }
-    const name = path.split("/").pop() ?? path;
+    const file = await readOpenFile(path);
+    if (file === null) return;
     set((s) => ({
-      openFiles: [
-        ...s.openFiles,
-        { path, name, language: languageFor(path), content: content!, dirty: false },
-      ],
+      openFiles: [...s.openFiles, file],
       activeFile: path,
       mainView: "editor",
     }));
   },
+  peekFile: async (path) => {
+    recordRecentFile(path);
+    if (get().openFiles.some((f) => f.path === path)) {
+      set({ peekPath: path });
+      return;
+    }
+    const file = await readOpenFile(path);
+    if (file === null) return;
+    set((s) => ({ openFiles: [...s.openFiles, file], peekPath: path }));
+  },
+  closePeek: () => set({ peekPath: null }),
   openProjectInstructions: async () => {
     const root = get().workspaceRoot;
     if (!root) {
@@ -1506,6 +1608,7 @@ export const useApp = create<AppState>((set, get) => ({
     minimap: effectiveSettings()["editor.minimap"] === true,
     stickyScroll: effectiveSettings()["editor.stickyScroll"] === true,
     breadcrumbs: effectiveSettings()["editor.breadcrumbs"] !== false,
+    fontSize: editorFontSize(effectiveSettings()),
   },
   toggleEditorSetting: (key) =>
     set((s) => {
@@ -1522,6 +1625,7 @@ export const useApp = create<AppState>((set, get) => ({
         minimap: e["editor.minimap"] === true,
         stickyScroll: e["editor.stickyScroll"] === true,
         breadcrumbs: e["editor.breadcrumbs"] !== false,
+        fontSize: editorFontSize(e),
       },
       autonomy: (e["agent.autonomy"] as AutonomyLevel) ?? s.autonomy,
       ...(opts?.includeMode ? { agentMode: e["agent.defaultMode"] as AgentMode } : {}),
@@ -3713,6 +3817,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   setAgentMode: (mode) => set({ agentMode: mode }),
   setSelectedModel: (m) => {
+    const request = ++llamaLoadRequest;
     // Re-selecting a provider's model is a deliberate "use this again" — clear
     // any prior credential-invalid flag so the picker stops naming it (R4.5).
     if (m.provider) get().clearProviderInvalid(m.provider);
@@ -3729,11 +3834,12 @@ export const useApp = create<AppState>((set, get) => ({
         set((s) => ({
           llamaCppStatus: {
             running: false,
+            state: "starting",
             host: s.llamaCppStatus?.host ?? null,
             port: s.llamaCppStatus?.port ?? null,
             base_url: s.llamaCppStatus?.base_url ?? null,
-            loaded_model_id: null,
-            loaded_model_path: null,
+            loaded_model_id: local.id,
+            loaded_model_path: local.path,
             n_gpu_layers: ngl,
             n_ctx: local.n_ctx ?? null,
             n_threads: local.n_threads ?? null,
@@ -3766,12 +3872,16 @@ export const useApp = create<AppState>((set, get) => ({
           // Desktop_Shell waits the configured window for this model to load.
           readinessDeadlineSecs(local),
         )
-          .then((status) => set({ llamaCppStatus: status }))
+          .then((status) => {
+            if (request === llamaLoadRequest) set({ llamaCppStatus: status });
+          })
           .catch((err: unknown) => {
+            if (request !== llamaLoadRequest) return;
             const msg = err instanceof Error ? err.message : String(err);
             set((s) => ({
               llamaCppStatus: {
                 running: false,
+                state: "error",
                 host: s.llamaCppStatus?.host ?? null,
                 port: s.llamaCppStatus?.port ?? null,
                 base_url: s.llamaCppStatus?.base_url ?? null,
@@ -3793,6 +3903,28 @@ export const useApp = create<AppState>((set, get) => ({
           });
       }
     }
+  },
+  disconnectLocalModel: async () => {
+    llamaLoadRequest += 1;
+    const status = await llamacppUnload();
+    if (status) {
+      set({ llamaCppStatus: status });
+      return;
+    }
+    set((s) => {
+      if (!s.llamaCppStatus) return {};
+      return {
+        llamaCppStatus: {
+          ...s.llamaCppStatus,
+          running: false,
+          state: "stopped",
+          base_url: null,
+          loaded_model_id: null,
+          loaded_model_path: null,
+          last_error: null,
+        },
+      };
+    });
   },
   initLlamaCppStatus: async () => {
     if (!isTauri()) return;

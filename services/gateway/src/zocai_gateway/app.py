@@ -91,6 +91,7 @@ from zocai_gateway.memory.matrix import MemoryMatrix
 from zocai_gateway.memory.project_memory import ProjectMemoryStore
 from zocai_gateway.memory.state_wrapper import StateWrapperStore
 from zocai_gateway.mode_router import AgentRunRequest, ExecutionPath, Mode, ModeRouter
+from zocai_gateway.net_guard import offline_mode_enabled
 from zocai_gateway.permissions import build_permission_gate, config_from_mapping
 from zocai_gateway.routes.completions import (
     CompletionCache,
@@ -1458,6 +1459,7 @@ def create_app(
     start_mcp: bool = False,
     mcp_user_config_path: Path | str | None = None,
     model_health_probe: Callable[[str], bool] | None = None,
+    offline_policy: Callable[[], bool] | None = None,
 ) -> FastAPI:
     """Create and configure the gateway FastAPI application.
 
@@ -1501,12 +1503,15 @@ def create_app(
             lifespan. The production launcher enables this; tests default off.
         mcp_user_config_path: Optional user-scoped ``mcp.json`` document merged
             below the workspace definition and above bundled defaults.
+        offline_policy: Injectable live offline-policy reader. Production reads
+            ``ZOC_OFFLINE`` plus Desktop_Core's persisted setting on every call.
     """
     router = ModeRouter()
 
     # R12: the active bind/auth policy. Defaults to loopback-no-credential so a
     # bare ``create_app()`` (e.g. tests) admits loopback requests (R12.4).
     resolved_settings = settings if settings is not None else GatewaySettings()
+    resolved_offline_policy = offline_policy or offline_mode_enabled
 
     # R5.2: the run-start readiness gate probes a local llama.cpp endpoint's
     # ``/health`` before creating a run record. Injectable so tests drive the
@@ -1576,6 +1581,7 @@ def create_app(
             user_config_path=mcp_user_config_path,
             workspace_config_path=scope_workspace.root / ".zoc" / "mcp.json",
             registry=McpToolRegistry(),
+            offline_policy=resolved_offline_policy,
         )
 
     # The startup workspace's MCP host, configured against its root. Loaded by
@@ -1643,9 +1649,28 @@ def create_app(
             return None
         return scope.mcp_host if isinstance(scope.mcp_host, MCPHost) else None
 
+    async def _watch_mcp_network_policy() -> None:
+        """Stop/start MCP subprocesses when offline mode changes on disk."""
+        previous = resolved_offline_policy()
+        while True:
+            await asyncio.sleep(0.1)
+            current = resolved_offline_policy()
+            if current == previous:
+                continue
+            previous = current
+            try:
+                host = await _resolve_scope_mcp_host()
+                if host is not None:
+                    await host.sync_network_policy(start_servers=start_mcp)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("failed to apply MCP offline transition", exc_info=True)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         """Own all background worker and run-task lifecycles."""
+        mcp_policy_task: asyncio.Task[None] | None = None
         try:
             if diary_worker is not None:
                 diary_worker.start()
@@ -1656,8 +1681,12 @@ def create_app(
                     logger.info("no workspace open; MCP servers not started")
                 else:
                     await startup_mcp_host.load()
+                mcp_policy_task = asyncio.create_task(_watch_mcp_network_policy())
             yield
         finally:
+            if mcp_policy_task is not None:
+                mcp_policy_task.cancel()
+                await asyncio.gather(mcp_policy_task, return_exceptions=True)
             for task in tuple(run_tasks):
                 task.cancel()
             unsubscribe_indexer()
@@ -1727,7 +1756,7 @@ def create_app(
     # restart; ``app.state.mcp_host`` is the startup host (``None`` when no
     # workspace was open at startup).
     app.state.mcp_host = startup_mcp_host
-    app.include_router(create_mcp_router(_resolve_scope_mcp_host))
+    app.include_router(create_mcp_router(_resolve_scope_mcp_host, resolved_offline_policy))
 
     # Phase 4: the authoritative root, or None. Never "." — in a packaged build
     # that resolves to the application's install directory, which is how agent
@@ -2465,8 +2494,7 @@ def create_app(
                 detail=str(exc),
             ) from exc
         logger.info(
-            "agent run accepted run_id=%s mode=%s provider=%s model=%s "
-            "workspace_id=%s base_url=%s",
+            "agent run accepted run_id=%s mode=%s provider=%s model=%s workspace_id=%s base_url=%s",
             run.run_id,
             req.mode.value,
             req.provider,

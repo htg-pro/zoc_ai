@@ -158,6 +158,26 @@ export class RunDriver {
   }
 
   /**
+   * Say why this Run is sharing the one checkout — ui-rebuild UR9.6.
+   *
+   * An `error` part rather than a new part type: it is non-terminal (only a terminal
+   * `run-lifecycle` closes the stream), it already renders as its own row, and
+   * `retryable: false` is the truth — a directory that is not a repository will not be
+   * one on a retry. Written before `start`, so the row is above the answer it explains
+   * rather than appended after it.
+   */
+  noteIsolationUnavailable(reason: string | null): void {
+    if (this.started || this.isSettled) return;
+    this.writer.error({
+      code: "isolation_unavailable",
+      message:
+        reason ?? "This run could not be given its own worktree, so it is sharing the workspace.",
+      details: null,
+      retryable: false,
+    });
+  }
+
+  /**
    * Open the stream and pump it. Idempotent, and never rejects.
    *
    * Returns when the underlying stream has drained, which is *not* the same moment
@@ -370,6 +390,19 @@ export interface RunManagerOptions {
   readonly graceMs?: number;
   readonly now?: () => Date;
   readonly onInternalError?: (error: unknown) => void;
+  /**
+   * Give a Run its own workspace before its stream opens — ui-rebuild UR9.1, UR9.5.
+   *
+   * Structural on purpose: `agent/` does not import `tools/`, and the only thing this
+   * layer needs from an isolation is whether it happened and what to say if it did not.
+   */
+  readonly isolate?: (runId: string) => Promise<IsolationOutcome>;
+}
+
+/** What {@link RunManagerOptions.isolate} reports back (UR9.6's "say why"). */
+export interface IsolationOutcome {
+  readonly isolated: boolean;
+  readonly reason?: string | null;
 }
 
 export interface RunSubmission {
@@ -382,6 +415,8 @@ export interface RunSubmission {
   readonly permissionMode: string;
   readonly open: OpenRunStream;
   readonly parentRunId?: string | null;
+  /** The user asked for this Run to run in its own worktree (UR9.1). */
+  readonly isolated?: boolean;
 }
 
 export interface Admitted {
@@ -406,6 +441,15 @@ export class RunManager {
   private readonly graceMs: number | undefined;
   private readonly now: (() => Date) | undefined;
   private readonly onInternalError: ((error: unknown) => void) | undefined;
+  private readonly isolate: ((runId: string) => Promise<IsolationOutcome>) | undefined;
+  /**
+   * Runs that asked for a worktree and have not been given one yet.
+   *
+   * A Set rather than a flag on the driver because the flag is consumed exactly once,
+   * at admission, and a promoted Run is reached through {@link promote} with nothing but
+   * its id.
+   */
+  private readonly awaitingIsolation = new Set<string>();
 
   constructor(options: RunManagerOptions) {
     this.store = options.store;
@@ -413,6 +457,7 @@ export class RunManager {
     this.graceMs = options.graceMs;
     this.now = options.now;
     this.onInternalError = options.onInternalError;
+    this.isolate = options.isolate;
   }
 
   driver(runId: string): RunDriver | null {
@@ -464,6 +509,8 @@ export class RunManager {
       this.promote(this.slots.release(submission.runId));
     });
 
+    if (submission.isolated === true) this.awaitingIsolation.add(submission.runId);
+
     let admission;
     try {
       admission = this.slots.submit({
@@ -473,13 +520,14 @@ export class RunManager {
     } catch (error) {
       // The Slot was refused, so this Run will never stream. Drop it rather than
       // leaving a `queued` record the stream route would happily attach to.
+      this.awaitingIsolation.delete(submission.runId);
       this.drivers.delete(submission.runId);
       this.store.delete(submission.runId);
       throw error;
     }
 
     if (admission.admitted) {
-      void driver.start();
+      this.begin(submission.runId);
       return { driver, queuePosition: null };
     }
     driver.announceQueued(admission.position);
@@ -536,10 +584,53 @@ export class RunManager {
   /** Start the Runs a release promoted, and re-report the positions behind them. */
   private promote(startedRunIds: readonly string[]): void {
     for (const runId of startedRunIds) {
-      const driver = this.drivers.get(runId);
-      if (driver !== undefined) void driver.start();
+      this.begin(runId);
     }
     if (startedRunIds.length > 0) this.reannounceQueue();
+  }
+
+  /**
+   * Start a Run whose Slot has just been granted, giving it a worktree first if it
+   * asked for one.
+   *
+   * **This is the whole of UR9.5, and it is a position rather than a mechanism.**
+   * Isolation happens here — after `SlotManager` admitted the Run, before its stream is
+   * opened — so the number of worktrees being written at once is whatever the Slot budget
+   * allows and nothing else. Creating them at submit time instead would be a second
+   * admission gate with its own concurrency, and a Run sitting fourth in the queue would
+   * hold a checkout for as long as it waited.
+   *
+   * The ordering is also the only thing that makes UR9.1 true rather than likely: the
+   * bridge resolves by run id, so a worktree that appears *after* the first tool call has
+   * already written to the shared checkout.
+   *
+   * A refused isolation does not refuse the Run (UR9.6) — the reason is written to the
+   * stream and the Run proceeds against the single checkout. A Run cancelled during the
+   * round-trip needs nothing here either: `start` is a no-op once the grace has settled it.
+   */
+  private begin(runId: string): void {
+    const driver = this.drivers.get(runId);
+    if (driver === undefined) return;
+
+    const isolate = this.isolate;
+    if (isolate === undefined || !this.awaitingIsolation.delete(runId)) {
+      void driver.start();
+      return;
+    }
+
+    void isolate(runId).then(
+      (outcome) => {
+        if (!outcome.isolated) driver.noteIsolationUnavailable(outcome.reason ?? null);
+        void driver.start();
+      },
+      (error: unknown) => {
+        // Reported, never fatal: a Run that cannot be isolated is still a Run the user
+        // asked for, and refusing it here would turn a degraded worktree into a dead turn.
+        this.onInternalError?.(error);
+        driver.noteIsolationUnavailable(null);
+        void driver.start();
+      },
+    );
   }
 
   /**

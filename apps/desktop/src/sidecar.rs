@@ -266,6 +266,16 @@ async fn spawn_once<R: Runtime>(
     if let Some(root) = workspace.get() {
         cmd = cmd.env("ZOC_STUDIO_WORKSPACE", root.to_string_lossy().to_string());
     }
+    if let Some(guard) = app.try_state::<Arc<crate::net_guard::NetGuard>>() {
+        cmd = cmd.env(
+            crate::net_guard::OFFLINE_ENV,
+            if guard.status().enforced_by_env {
+                "1"
+            } else {
+                "0"
+            },
+        );
+    }
     let (mut events, child) = cmd.spawn().context("failed to spawn agent sidecar")?;
     *sup.child.lock() = Some(child);
 
@@ -989,6 +999,20 @@ async fn runtime_spawn_once<R: Runtime>(
         .map(|root| root.to_string_lossy().to_string())
         .unwrap_or_default();
     cmd = cmd.env("ZOC_STUDIO_WORKSPACE", root);
+
+    // ui-rebuild UR8: propagate only process-level enforcement here. The live
+    // user setting is read from Desktop_Core between Runs; copying it into the
+    // child environment would make a later toggle-off look permanently enforced.
+    if let Some(guard) = app.try_state::<Arc<crate::net_guard::NetGuard>>() {
+        cmd = cmd.env(
+            crate::net_guard::OFFLINE_ENV,
+            if guard.status().enforced_by_env {
+                "1"
+            } else {
+                "0"
+            },
+        );
+    }
 
     // R14.10: where the runtime fetches one provider key per Run. Absent when
     // the loopback key service could not bind, in which case the runtime falls

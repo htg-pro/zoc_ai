@@ -1,4 +1,4 @@
-name: Publish committed Linux release
+name: Build engine and publish committed Linux release
 
 on:
   push:
@@ -14,9 +14,119 @@ on:
 permissions:
   contents: write
 
+# R13.1/13.2 — the engine is built from the vendored submodule in CI so a
+# broken toolchain or upstream CMake change surfaces here, not in a user's
+# installer. This job does not publish; the publish job below stays exactly
+# the "committed packages" flow it was (this repo commits per-OS installers
+# and uploads them), and its verification now double-checks the staged engine.
 jobs:
+  engine:
+    name: Build llama-server (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+            exe: ""
+            py: python3
+            cache-dir: ~/.cache/ccache
+            toolchain: sudo apt-get update && sudo apt-get install -y cmake ninja-build build-essential ccache
+          - os: macos-latest
+            triple: aarch64-apple-darwin
+            exe: ""
+            py: python3
+            cache-dir: ~/Library/Caches/ccache
+            toolchain: brew install cmake ninja ccache
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            exe: ".exe"
+            py: python
+            cache-dir: ""
+            toolchain: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out tagged source (with submodule)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          submodules: recursive
+
+      # The gitlink SHA is the cache key and the build's own freshness stamp —
+      # read once, here, because everything downstream keys on it (12.2).
+      - name: Read the pinned llama.cpp commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin="$(git ls-files -s vendor/llama.cpp | awk '{print $2}')"
+          test -n "$pin"
+          echo "LLAMA_PIN=$pin" >> "$GITHUB_ENV"
+          echo "pinned at $pin"
+
+      # Windows needs nothing installed: hosted runners ship CMake and MSVC,
+      # and ccache cannot wrap MSVC anyway (see the cache step).
+      - name: Install C++ toolchain
+        if: matrix.toolchain != ''
+        shell: bash
+        run: ${{ matrix.toolchain }}
+
+      # 12.2 — keyed on the pinned commit, so a release with no llama.cpp bump
+      # restores a warm cache and a bump rebuilds from scratch. Windows gets no
+      # cache: ccache cannot wrap MSVC, and sccache-on-MSVC needs a whole extra
+      # action for one platform. ponytail: skip it until Windows CI time hurts.
+      - name: Cache ccache (Linux/macOS)
+        if: matrix.cache-dir != ''
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ matrix.cache-dir }}
+          key: llamacpp-${{ matrix.os }}-${{ runner.arch }}-${{ env.LLAMA_PIN }}
+          restore-keys: |
+            llamacpp-${{ matrix.os }}-${{ runner.arch }}-
+
+      - name: Configure ccache
+        if: matrix.cache-dir != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache -o max_size=2G
+          ccache -o compression=true
+          ccache -z
+
+      # `GGML_CCACHE` defaults ON upstream, so ccache is picked up with no flag
+      # of ours. The script builds portable (`GGML_NATIVE=OFF`) by default —
+      # a CI binary compiled `-march=native` would SIGILL on user hardware.
+      - name: Build llama-server from the vendored submodule
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ matrix.py }} scripts/build_llamacpp.py
+          staged="apps/desktop/binaries/llama-server-${{ matrix.triple }}${{ matrix.exe }}"
+          test -f "$staged"
+          test "$(cat "$staged.commit")" = "$LLAMA_PIN"
+
+      # Proves the build actually runs on the runner, not just that it linked.
+      - name: Smoke-test the engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          "./apps/desktop/binaries/llama-server-${{ matrix.triple }}${{ matrix.exe }}" --version
+
+      - name: ccache stats
+        if: matrix.cache-dir != ''
+        shell: bash
+        run: ccache -s
+
+      - name: Upload the engine
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: llama-server-${{ matrix.triple }}
+          path: apps/desktop/binaries/llama-server-${{ matrix.triple }}${{ matrix.exe }}
+          if-no-files-found: error
+
   publish:
     name: Verify and publish committed packages
+    # A release whose engine does not build on a supported OS is not a release.
+    needs: engine
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -38,6 +148,23 @@ jobs:
           test -f "dist/installers/zoc-studio-${version}-linux-x86_64.tar.gz"
           test -f dist/installers/SHA256SUMS
           (cd dist/installers && sha256sum --check SHA256SUMS)
+
+      # R13.3 — the committed packages must actually carry the engine. Tauri
+      # strips the target triple when it installs an externalBin, so the name
+      # inside the archive is bare `llama-server`.
+      - name: Verify the engine shipped in the committed packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tarball="dist/installers/zoc-studio-${version}-linux-x86_64.tar.gz"
+          if ! tar -tzf "$tarball" | grep -qE '(^|/)llama-server$'; then
+            echo "::error::$tarball has no llama-server — the release would ship" \
+                 "without an inference engine (R13.3). Rebuild with a llama.cpp" \
+                 "toolchain present so scripts/build_llamacpp.py stages it."
+            exit 1
+          fi
+          echo "engine present in $(basename "$tarball")"
 
       - name: Create or update GitHub Release
         shell: bash

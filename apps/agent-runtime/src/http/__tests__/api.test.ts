@@ -45,6 +45,7 @@ function deps(): ApiDeps {
     compaction: { hasActiveRun: () => false, prepare: vi.fn(async () => null) },
     permissions: { approvalsFor: () => null, auditEntries: () => [] },
     mcp: {
+      offline: vi.fn(async () => false),
       control: {
         refresh: vi.fn(async () => ({ servers: [], tools: [] })),
         updateTool: vi.fn(() => null),

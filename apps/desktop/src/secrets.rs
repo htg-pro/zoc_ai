@@ -1103,6 +1103,52 @@ mod tests {
         result
     }
 
+    /// A saved key survives an application restart — ui-rebuild UR4.11, UR4.12 (task 6.8).
+    ///
+    /// Every other test in this module injects a `KeyStore`, so nothing here touches
+    /// `SystemKeyStore`, and that is why the whole suite stayed green through 6.7's defect:
+    /// `keyring` 3 declares no `default` feature, so `keyring = "3"` compiled *no* credential
+    /// store and `keyring::default` resolved to the crate's mock — one map per handle, which
+    /// `SystemKeyStore::get`'s deliberately fresh handle can never read. Tier 1's probe reported
+    /// `Vanished` on every machine and every OS, and tier 2 went down with it, because
+    /// `resolve_master` stores the master secret through that same verified write.
+    ///
+    /// `persistence()` is the assertion rather than a live round-trip because it *is* the claim,
+    /// and it needs no running secret service: `EntryOnly` is the mock, `ProcessOnly` is a
+    /// process-lifetime store, and `UntilReboot` is `linux-native`'s session keyring — the exact
+    /// failure the probe was written for. Only `UntilDelete` means a key is still there after a
+    /// restart.
+    #[test]
+    fn the_build_has_a_credential_store_that_survives_a_restart() {
+        assert!(
+            matches!(
+                keyring::default::default_credential_builder().persistence(),
+                keyring::credential::CredentialPersistence::UntilDelete
+            ),
+            "this build's keyring resolves to a store that does not keep keys across a restart; \
+             enable a platform credential-store feature on the `keyring` dependency",
+        );
+    }
+
+    /// The live confirmation, against this machine's real secret service — task 6.7.
+    ///
+    /// `#[ignore]` rather than environment-sniffed: it writes to the user's actual keychain under
+    /// the real service name, and a test that quietly returns when `DBUS_SESSION_BUS_ADDRESS` is
+    /// unset would report "ok" on every headless box while asserting nothing. Ignored is at least
+    /// *visible* in the output. The guard above is the always-on half.
+    ///
+    /// Run it after a change to the `keyring` features, or when diagnosing a degraded banner on a
+    /// real machine: `cargo test -p zoc-studio-desktop --lib -- --ignored keychain_is_durable`.
+    #[test]
+    #[ignore = "touches the developer's real OS keychain; run explicitly"]
+    fn keychain_is_durable_on_this_machine() {
+        let store = SystemKeyStore;
+        let key = "vault.probe.manual";
+        let result = keychain_set_verified(&store, key, "zoc-durability-probe");
+        let _ = store.delete(key);
+        result.expect("this machine's keychain did not keep a verified write");
+    }
+
     #[test]
     fn session_keyring_cleared_between_launches_still_returns_keys() {
         // R14.9

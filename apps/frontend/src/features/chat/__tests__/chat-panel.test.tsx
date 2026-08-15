@@ -233,6 +233,35 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.8: the degraded-secrets strip
     renderPanel({ secretStatus: { backend: "degraded", degraded: true, reason: null } });
     expect(query("[data-zoc-degraded-secrets] button")).toBeNull();
   });
+
+  // ── ui-rebuild UR4.11, UR4.12 (task 6.8) ────────────────────────────────────────────────
+  //
+  // The cause was already there. What a user cannot do anything with is a cause alone, so the
+  // tier in use and the single step that would change it are asserted separately from it — a
+  // strip that grew a cause-only regression would still pass the three tests above.
+
+  it("names the active tier and the one action that would improve it (UR4.11)", () => {
+    renderPanel({
+      secretStatus: {
+        backend: "degraded",
+        degraded: true,
+        reason: "The system keychain is unavailable, and Zoc AI has no durable place to keep keys.",
+      },
+    });
+    expect(query("[data-zoc-secret-tier]")?.textContent).toContain("held in memory");
+    // One action, and it has to be actionable: tier 2 keeps its master secret in the same
+    // keychain, so a working keychain is the only thing that improves this.
+    expect(query("[data-zoc-secret-action]")?.textContent).toContain("system keychain");
+    expect(query("[data-zoc-secret-action]")?.textContent).toContain("restart");
+  });
+
+  it("disappears on the encrypted app-local vault, which is durable (UR4.12)", () => {
+    // Tier 2 is not tier 1 and it is *not* a degraded tier: keys written there survive a
+    // restart, so a strip here would be the furniture 6.8 exists to remove. Nothing asserted
+    // this before — the only absence case in the suite was tier 1.
+    renderPanel({ secretStatus: { backend: "vault", degraded: false, reason: "…" } });
+    expect(query("[data-zoc-degraded-secrets]")).toBeNull();
+  });
 });
 
 describe("Feature: zoc-agent-chat-rebuild, task 22.8: the runtime banner (R3.8)", () => {

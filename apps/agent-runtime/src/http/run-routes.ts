@@ -103,6 +103,14 @@ const runBodySchema = z.strictObject({
     .optional(),
   mode: z.enum(["ask", "plan", "agent"]),
   permissionMode: z.enum(["ask", "auto", "deny"]),
+  /**
+   * Run this one in its own git worktree — ui-rebuild UR9.1.
+   *
+   * Optional and defaulted false, which is UR9.6's other half: a workspace nobody has
+   * asked to isolate behaves exactly as it did before, and the flag is the user's request
+   * rather than a policy this route applies.
+   */
+  isolation: z.boolean().default(false),
   modelRef: modelRefSchema,
 });
 
@@ -170,6 +178,7 @@ export function registerRunRoutes(router: Router, deps: RunRoutesDeps): void {
         model: plan.model,
         conversationMode: body.mode,
         permissionMode: body.permissionMode,
+        isolated: body.isolation,
         open: plan.open,
       });
     } catch (error) {

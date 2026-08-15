@@ -42,6 +42,7 @@ import type { ChatTransport, UIMessageChunk } from "ai";
 import type { ConversationMode, RunLifecyclePart } from "@zoc-studio/shared-types";
 
 import type { ZocUIMessage } from "./ui-message";
+import { wireProviderId } from "@/lib/providers";
 
 /** R16.3's ceiling: at most five re-attach attempts. */
 export const MAX_REATTACH_ATTEMPTS = 5;
@@ -104,6 +105,15 @@ export interface SubmissionContext {
   readonly attachments?: readonly RunAttachmentRef[];
   /** Per-source inclusion for the next Run. Missing paths default to enabled (R30.3). */
   readonly rulesSelection?: Readonly<Record<string, boolean>>;
+  /**
+   * Run this one in its own git worktree — ui-rebuild UR9.1.
+   *
+   * Requested here rather than created by the renderer, because the run id is minted inside
+   * `POST /v1/runs`: a surface that isolated after reading the response would be creating the
+   * worktree while the Run was already streaming, and its first tool call would land in the main
+   * checkout. The runtime does it at the moment a Slot is granted instead (UR9.5).
+   */
+  readonly isolation?: boolean;
 }
 
 /** One Run the transport is following, as the surface needs to see it. */
@@ -302,8 +312,13 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
         : { rulesSelection: submission.rulesSelection }),
       mode: submission.mode,
       permissionMode: submission.permissionMode,
+      // Omitted when it is off, because the runtime's schema already defaults it to false and a
+      // `false` on the wire would claim the surface asked about isolation when it never did.
+      ...(submission.isolation === true ? { isolation: true } : {}),
       modelRef: {
-        provider: submission.modelRef.provider,
+        // The renderer's provider ids and the runtime's agree on everything but
+        // llama.cpp; `wireProviderId` is the one place that difference is spent.
+        provider: wireProviderId(submission.modelRef.provider),
         modelId: submission.modelRef.modelId,
         ...(submission.modelRef.baseUrl == null ? {} : { baseUrl: submission.modelRef.baseUrl }),
       },
@@ -376,6 +391,15 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
       requestId: string;
       decision: "approve" | "reject";
       scope?: "call" | "run" | "workspace";
+      /**
+       * What the review card accepted, when the decision came from there rather than from the dock
+       * (ui-rebuild UR2.5.8).
+       *
+       * Omitted from the body when absent rather than sent as an empty object: the runtime reads
+       * absence as "the whole call", and `{hunkIds: [], acceptedFiles: []}` would narrow the write to
+       * nothing — the difference between approving everything and approving nothing.
+       */
+      selection?: { hunkIds: readonly string[]; acceptedFiles: readonly string[] };
     },
   ): Promise<void> {
     const endpoint = await this.options.endpoint();
@@ -389,6 +413,14 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
           requestId: request.requestId,
           decision: request.decision,
           scope: request.scope ?? "call",
+          ...(request.selection === undefined
+            ? {}
+            : {
+                selection: {
+                  hunkIds: [...request.selection.hunkIds],
+                  acceptedFiles: [...request.selection.acceptedFiles],
+                },
+              }),
         }),
       },
     );

@@ -23,6 +23,8 @@ from pathlib import Path
 
 from shared_schema.agent_events import AgentEvent, ApprovalEvent, CommandEvent
 
+from zocai_gateway.net_guard import OFFLINE_ERROR, offline_mode_enabled
+
 from .mcp_config import DEFAULT_CONFIG, build_mcp_config, eligible_to_start
 from .models import (
     DEFAULT_CALL_TIMEOUT,
@@ -85,6 +87,7 @@ class MCPHost:
         discovery_timeout: float = DEFAULT_DISCOVERY_TIMEOUT,
         call_timeout: float = DEFAULT_CALL_TIMEOUT,
         now: Callable[[], str] = _now,
+        offline_policy: Callable[[], bool] = offline_mode_enabled,
     ) -> None:
         self._workspace_root = Path(workspace_root).resolve()
         self._user_config_path = user_config_path
@@ -97,6 +100,7 @@ class MCPHost:
         self._discovery_timeout = discovery_timeout
         self._call_timeout = call_timeout
         self._now = now
+        self._offline_policy = offline_policy
         self._session_factory = session_factory or self._default_session_factory
         self._states: dict[str, ServerRuntimeState] = {}
         self._config: dict[str, ServerDefinition] = {}
@@ -129,6 +133,8 @@ class MCPHost:
     async def load(self) -> None:
         """Build MCP_Config and start each eligible server independently (R1.1, R2)."""
         self.configure()
+        if self._offline():
+            return
         eligible = eligible_to_start(self._config)
         await asyncio.gather(
             *(self._start_server(definition) for definition in eligible),
@@ -159,10 +165,35 @@ class MCPHost:
         await self.load()
         return self.servers()
 
+    def _offline(self) -> bool:
+        try:
+            return bool(self._offline_policy())
+        except Exception:
+            # A broken policy reader must not silently permit subprocess egress.
+            return True
+
+    async def sync_network_policy(self, *, start_servers: bool) -> None:
+        """Apply a live offline transition to already-running MCP sessions."""
+        if self._offline():
+            await self._shutdown_sessions()
+            for server_id in list(self._states):
+                self._registry.remove_server_tools(server_id)
+            for state in self._states.values():
+                state.status = "stopped"
+                state.error_reason = None
+            return
+        if start_servers:
+            await self.reload()
+
     async def _start_server(self, definition: ServerDefinition) -> None:
         """Run startup → handshake → discovery for one server; never raises."""
         state = self._states[definition.id]
+        if self._offline():
+            return
         session = self._session_factory(definition)
+        # Track startup sessions immediately so a live offline transition can
+        # close them even while handshake/discovery is still in flight.
+        state.session = session
         try:
             await session.start()
         except SessionError as exc:
@@ -175,6 +206,9 @@ class MCPHost:
             await self._fail(state, session, "spawn", str(exc))
             return
 
+        if await self._stop_startup_if_offline(state, session):
+            return
+
         try:
             await session.initialize(self._startup_timeout)
         except SessionError as exc:
@@ -182,6 +216,9 @@ class MCPHost:
             return
         except Exception as exc:
             await self._fail(state, session, "handshake", str(exc))
+            return
+
+        if await self._stop_startup_if_offline(state, session):
             return
 
         try:
@@ -193,6 +230,9 @@ class MCPHost:
         except Exception as exc:
             self._registry.remove_server_tools(definition.id)
             await self._fail(state, session, "discovery", str(exc))
+            return
+
+        if await self._stop_startup_if_offline(state, session):
             return
 
         # Discovery success: atomically publish only this server's subset. An
@@ -208,6 +248,19 @@ class MCPHost:
             self._monitor_tasks[definition.id] = asyncio.create_task(
                 self._monitor_server_exit(definition.id, session, wait_for_exit)
             )
+
+    async def _stop_startup_if_offline(
+        self, state: ServerRuntimeState, session: SessionLike
+    ) -> bool:
+        if not self._offline():
+            return False
+        self._registry.remove_server_tools(state.definition.id)
+        with contextlib.suppress(Exception):
+            await session.aclose()
+        state.session = None
+        state.status = "stopped"
+        state.error_reason = None
+        return True
 
     async def _monitor_server_exit(
         self,
@@ -305,6 +358,8 @@ class MCPHost:
 
     def tools(self) -> list[dict[str, object]]:
         """The live discovered tool set, preserving each owning server (R26.2)."""
+        if self._offline():
+            return []
         return [
             {
                 "serverId": record.server_id,
@@ -328,6 +383,13 @@ class MCPHost:
         admitted Agent_Runtime, which owns R26.5's capability/permission decision, so this
         seam deliberately performs no second approval flow.
         """
+        if self._offline():
+            return ToolCallError(
+                server_id=None,
+                tool=namespaced_name,
+                kind=ToolCallErrorKind.UNAVAILABLE,
+                reason=OFFLINE_ERROR,
+            )
         record = self._registry.get(namespaced_name)
         if record is None:
             return ToolCallError(
@@ -403,6 +465,13 @@ class MCPHost:
     ) -> ToolCallOutcome:
         """Resolve → Trust_Gate → exactly one ``tools/call`` on the owning
         session; always returns a typed outcome (never raises, R6-R8)."""
+        if self._offline():
+            return ToolCallError(
+                server_id=None,
+                tool=namespaced_name,
+                kind=ToolCallErrorKind.UNAVAILABLE,
+                reason=OFFLINE_ERROR,
+            )
         record = self._registry.get(namespaced_name)
         if record is None:
             return ToolCallError(
@@ -509,6 +578,8 @@ class MCPHost:
             return TestValidationFailure(reason="invalid server definition")
         if definition.transport != "stdio":
             return TestUnsupported(transport=definition.transport)
+        if self._offline():
+            return TestFailure(reason=OFFLINE_ERROR)
 
         session = self._session_factory(definition)
         try:

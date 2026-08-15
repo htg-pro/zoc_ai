@@ -27,6 +27,7 @@ from typing import Any, Protocol
 from urllib.parse import quote
 
 import httpx
+from zocai_gateway.net_guard import OFFLINE_ERROR, offline_mode_enabled
 
 from ._mcp import Server, error_result
 
@@ -166,18 +167,24 @@ _PACKAGE_SCHEMA: dict[str, object] = {
 
 
 def _fetch_docs_handler(arguments: dict[str, object]) -> dict[str, object]:
+    if offline_mode_enabled():
+        return error_result(OFFLINE_ERROR)
     url = str(arguments.get("url", ""))
     with httpx.Client(timeout=_TIMEOUT_SECONDS, follow_redirects=True) as client:
         return fetch_docs(url, client)
 
 
 def _search_npm_handler(arguments: dict[str, object]) -> dict[str, object]:
+    if offline_mode_enabled():
+        return error_result(OFFLINE_ERROR)
     package = str(arguments.get("package", ""))
     with httpx.Client(timeout=_TIMEOUT_SECONDS, follow_redirects=True) as client:
         return search_npm(package, client)
 
 
 def _search_pypi_handler(arguments: dict[str, object]) -> dict[str, object]:
+    if offline_mode_enabled():
+        return error_result(OFFLINE_ERROR)
     package = str(arguments.get("package", ""))
     with httpx.Client(timeout=_TIMEOUT_SECONDS, follow_redirects=True) as client:
         return search_pypi(package, client)

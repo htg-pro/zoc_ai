@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
 import { render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MonacoView } from "@/features/editor/MonacoView";
-import type { OpenFile } from "@/lib/store";
+import { resetSetting, setSetting } from "@/lib/settings";
+import { useApp, type OpenFile } from "@/lib/store";
 
 type MockEditorProps = {
   className?: string;
@@ -41,6 +42,11 @@ describe("MonacoView", () => {
     mockEditorState.calls = [];
   });
 
+  afterEach(() => {
+    resetSetting("user", "editor.fontSize");
+    useApp.getState().applyEffectiveSettings();
+  });
+
   it("pins Monaco and its loading preview to the full editor surface", async () => {
     render(<MonacoView file={file} />);
 
@@ -66,5 +72,24 @@ describe("MonacoView", () => {
     expect(fallback).toHaveClass("h-full", "w-full", "min-w-full", "overflow-auto");
     expect(fallback).toHaveTextContent("1");
     expect(fallback).toHaveTextContent("export function App()");
+  });
+
+  /**
+   * The `editor.fontSize` registry entry, proven to reach Monaco — ui-rebuild UR4.8 (task 6.6).
+   *
+   * This setting had a control on the Settings page, a durable value, and no reader: `editorOptions`
+   * passed a literal `13`. So the assertion is deliberately end-to-end — `setSetting` through the
+   * store's `applyEffectiveSettings` to the prop Monaco is constructed with — because every hop in
+   * between existed while the feature did not.
+   */
+  it("hands Monaco the editor.fontSize setting rather than a literal (UR4.8)", async () => {
+    setSetting("user", "editor.fontSize", 21);
+    useApp.getState().applyEffectiveSettings();
+
+    render(<MonacoView file={file} />);
+    expect(await screen.findByTestId("mock-monaco-editor")).toBeInTheDocument();
+
+    // 21 is not the registry default, so a reader that resolved nothing cannot produce it.
+    expect(mockEditorState.calls.at(-1)?.options).toMatchObject({ fontSize: 21 });
   });
 });

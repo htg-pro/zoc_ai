@@ -9,7 +9,7 @@ import {
 import { useApp } from "@/lib/store";
 import { extractOutline, type OutlineSymbol } from "@/lib/outline";
 import { revealLine } from "@/lib/editor-actions";
-import { sepOf } from "@/lib/paths";
+import { workspaceRelative } from "@/lib/paths";
 import { cn } from "@/lib/utils";
 
 /**
@@ -22,14 +22,11 @@ export function Breadcrumbs({ path }: { path: string }) {
   const workspaceRoot = useApp((s) => s.workspaceRoot);
   const setActivity = useApp((s) => s.setActivity);
 
-  const segments = useMemo(() => {
-    const sep = sepOf(path);
-    const rel =
-      workspaceRoot && path.startsWith(workspaceRoot)
-        ? path.slice(workspaceRoot.length).replace(/^[\\/]/, "")
-        : path.replace(/^[\\/]/, "");
-    return rel.split(sep).filter(Boolean);
-  }, [path, workspaceRoot]);
+  // `workspaceRelative` normalises to forward slashes, so a Windows path splits here too.
+  const segments = useMemo(
+    () => workspaceRelative(path, workspaceRoot).split("/").filter(Boolean),
+    [path, workspaceRoot],
+  );
 
   const symbols = useMemo(() => (file ? extractOutline(file.content, file.language) : []), [file]);
 

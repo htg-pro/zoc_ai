@@ -30,7 +30,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import fc from "fast-check";
 
 import { ChatHeader } from "@/features/chat/header/ChatHeader";
@@ -140,15 +140,25 @@ describe("Feature: zoc-agent-chat-rebuild, Property 19: the active permission mo
     );
   });
 
-  it("marks exactly one mode active and offers all three, in every state", () => {
+  it("marks exactly one mode active and offers all three when opened", () => {
     fc.assert(
       fc.property(headerState, (state) => {
         cleanup();
         renderHeader(state);
 
-        const items = [...document.querySelectorAll("[data-zoc-approval-item]")];
+        // Closed, only the trigger carries the attribute — opening is what "offers all three" means
+        // once the row is a single button rather than a permanently expanded one.
+        const trigger = document.querySelector<HTMLElement>(
+          '[aria-haspopup="menu"][data-zoc-approval-item]',
+        );
+        expect(trigger).not.toBeNull();
+        fireEvent.click(trigger as HTMLElement);
+
+        const items = [
+          ...document.querySelectorAll('[role="menuitemradio"][data-zoc-approval-item]'),
+        ];
         expect(items).toHaveLength(PERMISSION_MODES.length);
-        expect(items.filter((item) => item.getAttribute("data-state") === "active")).toHaveLength(
+        expect(items.filter((item) => item.getAttribute("aria-checked") === "true")).toHaveLength(
           1,
         );
       }),
@@ -156,7 +166,7 @@ describe("Feature: zoc-agent-chat-rebuild, Property 19: the active permission mo
     );
   });
 
-  it("keeps the control reachable by its accessible name, which is the question it answers", () => {
+  it("keeps the control reachable by its accessible name, which names the active mode", () => {
     for (const mode of PERMISSION_MODES) {
       cleanup();
       renderHeader({
@@ -169,9 +179,11 @@ describe("Feature: zoc-agent-chat-rebuild, Property 19: the active permission mo
         tokensPerSecond: 42,
       });
 
+      // The trigger's own accessible name carries the active mode, so it is reachable by name whether
+      // or not the popover is open — a `tablist` had one fixed name; a trigger's name is the value.
       expect(
-        screen.getByRole("tablist", {
-          name: "Approval policy — what Zoc AI may do without asking",
+        screen.getByRole("button", {
+          name: new RegExp(`^${PERMISSION_MODE_LABELS[mode]}\\.`, "u"),
         }),
       ).toBeInTheDocument();
     }

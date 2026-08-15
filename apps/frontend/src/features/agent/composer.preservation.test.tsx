@@ -36,7 +36,11 @@ vi.mock("lucide-react", () => {
   };
   return {
     ArrowUp: makeIcon("ArrowUp"),
+    Bot: makeIcon("Bot"),
+    Check: makeIcon("Check"),
+    ChevronDown: makeIcon("ChevronDown"),
     ClipboardList: makeIcon("ClipboardList"),
+    MessageCircle: makeIcon("MessageCircle"),
     Paperclip: makeIcon("Paperclip"),
     ShieldCheck: makeIcon("ShieldCheck"),
     Square: makeIcon("Square"),
@@ -70,9 +74,7 @@ type AppState = Record<string, unknown>;
 const mockUseApp = useApp as unknown as ReturnType<typeof vi.fn>;
 
 function applyState(state: AppState) {
-  mockUseApp.mockImplementation((selector: (s: AppState) => unknown) =>
-    selector(state),
-  );
+  mockUseApp.mockImplementation((selector: (s: AppState) => unknown) => selector(state));
 }
 
 /** Full default state covering every field Composer selects. */
@@ -150,10 +152,9 @@ describe("Composer preservation — chrome structure and tokens", () => {
 
   it("retains the full set of controls in Agent mode", () => {
     applyState(baseState({ agentMode: "agent" }));
-    const { getByText, getByLabelText, container } = render(<Composer />);
+    const { getByLabelText, container } = render(<Composer />);
     expect(container.querySelector("textarea")).toBeInTheDocument();
-    expect(getByText("Ask")).toBeInTheDocument();
-    expect(getByText("Agent")).toBeInTheDocument();
+    expect(getByLabelText("Conversation mode: Agent")).toBeInTheDocument();
     expect(getByLabelText("Autonomy level: Medium")).toBeInTheDocument();
     expect(getByLabelText("Send")).toBeInTheDocument();
   });
@@ -175,9 +176,7 @@ describe("Composer preservation — input echo (R1.3)", () => {
   it("displays the text held in the store input", () => {
     applyState(baseState({ input: "hello world" }));
     const { container } = render(<Composer />);
-    const textarea = container.querySelector(
-      "textarea",
-    ) as HTMLTextAreaElement;
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
     expect(textarea.value).toBe("hello world");
   });
 
@@ -185,9 +184,7 @@ describe("Composer preservation — input echo (R1.3)", () => {
     const setInput = vi.fn();
     applyState(baseState({ input: "", setInput }));
     const { container } = render(<Composer />);
-    const textarea = container.querySelector(
-      "textarea",
-    ) as HTMLTextAreaElement;
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "type me" } });
     expect(setInput).toHaveBeenCalledWith("type me");
   });
@@ -195,49 +192,43 @@ describe("Composer preservation — input echo (R1.3)", () => {
   it("updates the placeholder with the active mode", () => {
     applyState(baseState({ agentMode: "ask" }));
     const ask = render(<Composer />);
-    expect(
-      ask.container.querySelector("textarea")?.getAttribute("placeholder"),
-    ).toBe("Ask about your code…");
+    expect(ask.container.querySelector("textarea")?.getAttribute("placeholder")).toBe(
+      "Ask about your code…",
+    );
     cleanup();
 
     applyState(baseState({ agentMode: "agent" }));
     const agent = render(<Composer />);
-    expect(
-      agent.container.querySelector("textarea")?.getAttribute("placeholder"),
-    ).toBe("Message the agent…");
+    expect(agent.container.querySelector("textarea")?.getAttribute("placeholder")).toBe(
+      "Message the agent…",
+    );
   });
 });
 
 describe("Composer preservation — Ask/Agent toggle indicator (R1.4)", () => {
   it("marks Ask active and shows the Read-only pill in Ask mode", () => {
     applyState(baseState({ agentMode: "ask" }));
-    const { getByText, getByLabelText } = render(<Composer />);
-    const askBtn = getByText("Ask");
-    const agentBtn = getByText("Agent");
-    expect(askBtn.className).toContain("bg-[#1A3A5C]");
-    expect(askBtn.className).toContain("text-[#60a5fa]");
-    expect(agentBtn.className).not.toContain("bg-[#2A1F4E]");
+    const { getByLabelText } = render(<Composer />);
+    expect(getByLabelText("Conversation mode: Ask").className).toContain("text-[#60a5fa]");
     expect(getByLabelText("Read-only mode")).toBeInTheDocument();
   });
 
   it("marks Agent active and shows the autonomy pill in Agent mode", () => {
     applyState(baseState({ agentMode: "agent" }));
-    const { getByText, getByLabelText } = render(<Composer />);
-    const askBtn = getByText("Ask");
-    const agentBtn = getByText("Agent");
-    expect(agentBtn.className).toContain("bg-[#2A1F4E]");
-    expect(agentBtn.className).toContain("text-[#9B6AF1]");
-    expect(askBtn.className).not.toContain("bg-[#1A3A5C]");
+    const { getByLabelText } = render(<Composer />);
+    expect(getByLabelText("Conversation mode: Agent").className).toContain("text-[#9B6AF1]");
     expect(getByLabelText("Autonomy level: Medium")).toBeInTheDocument();
   });
 
   it("switches the selected mode when a toggle option is clicked", () => {
     const setAgentMode = vi.fn();
     applyState(baseState({ agentMode: "ask", setAgentMode }));
-    const { getByText } = render(<Composer />);
-    fireEvent.click(getByText("Agent"));
+    const { getByTestId, getByRole } = render(<Composer />);
+    fireEvent.click(getByTestId("mode-switch"));
+    fireEvent.click(getByRole("menuitemradio", { name: /Agent/ }));
     expect(setAgentMode).toHaveBeenCalledWith("agent");
-    fireEvent.click(getByText("Ask"));
+    fireEvent.click(getByTestId("mode-switch"));
+    fireEvent.click(getByRole("menuitemradio", { name: /Ask/ }));
     expect(setAgentMode).toHaveBeenCalledWith("ask");
   });
 });

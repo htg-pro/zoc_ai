@@ -1,7 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, ClipboardList, Paperclip, ShieldCheck, Square } from "lucide-react";
+import {
+  ArrowUp,
+  Bot,
+  Check,
+  ChevronDown,
+  ClipboardList,
+  MessageCircle,
+  Paperclip,
+  ShieldCheck,
+  Square,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useApp } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { MAX_MESSAGE_LENGTH, validateMessage } from "@/lib/composer-validate";
@@ -29,26 +40,50 @@ import { currentViewerContext } from "./share-session";
 
 const AUTONOMY_CYCLE: AutonomyLevel[] = ["Low", "Medium", "High"];
 
+const MODE_META = {
+  ask: {
+    label: "Ask",
+    description: "Read-only answers",
+    icon: MessageCircle,
+    accent: "text-[#60a5fa]",
+    active: "bg-[#1A3A5C] text-[#60a5fa]",
+  },
+  plan: {
+    label: "Plan",
+    description: "Review the plan before edits",
+    icon: ClipboardList,
+    accent: "text-[#fbbf24]",
+    active: "bg-[#3A2F0F] text-[#fbbf24]",
+  },
+  agent: {
+    label: "Agent",
+    description: "Autonomous workspace changes",
+    icon: Bot,
+    accent: "text-[#9B6AF1]",
+    active: "bg-[#2A1F4E] text-[#9B6AF1]",
+  },
+} as const;
+
 export function Composer() {
-  const value        = useApp((s) => s.input);
-  const setValue     = useApp((s) => s.setInput);
+  const value = useApp((s) => s.input);
+  const setValue = useApp((s) => s.setInput);
   const composerSubmitSignal = useApp((s) => s.composerSubmitSignal);
   const [composing, setComposing] = useState(false);
-  const send         = useApp((s) => s.sendUserMessage);
+  const send = useApp((s) => s.sendUserMessage);
   const queueMessage = useApp((s) => s.queueUserMessage);
   const messageQueue = useApp((s) => s.messageQueue);
-  const stopAndSend  = useApp((s) => s.stopAndSend);
-  const streaming    = useApp((s) => s.streaming);
-  const addAttachment   = useApp((s) => s.addAttachment);
+  const stopAndSend = useApp((s) => s.stopAndSend);
+  const streaming = useApp((s) => s.streaming);
+  const addAttachment = useApp((s) => s.addAttachment);
   const clearAttachments = useApp((s) => s.clearAttachments);
   const cancelStream = useApp((s) => s.cancelStream);
-  const activeFile   = useApp((s) => s.activeFile);
-  const isRunning    = useApp((s) => s.isRunning);
-  const autonomy     = useApp((s) => s.autonomy);
-  const setAutonomy  = useApp((s) => s.setAutonomy);
+  const activeFile = useApp((s) => s.activeFile);
+  const isRunning = useApp((s) => s.isRunning);
+  const autonomy = useApp((s) => s.autonomy);
+  const setAutonomy = useApp((s) => s.setAutonomy);
   const reviewRunning = useApp((s) => s.reviewRunning);
-  const testRunning  = useApp((s) => s.testGenRunning || s.testRunRunning);
-  const agentMode    = useApp((s) => s.agentMode);
+  const testRunning = useApp((s) => s.testGenRunning || s.testRunRunning);
+  const agentMode = useApp((s) => s.agentMode);
   const setAgentMode = useApp((s) => s.setAgentMode);
   const projectRules = useApp((s) => s.projectRules);
   const trackedRuns = useApp((s) => s.trackedRuns ?? []);
@@ -59,24 +94,24 @@ export function Composer() {
   const activeRunMode = useApp((s) => s.activeRunMode ?? null);
   const viewer = useMemo(currentViewerContext, []);
   const [effort, setEffort] = useState<ReasoningEffort>(() => getReasoningEffort());
+  const [modePickerOpen, setModePickerOpen] = useState(false);
 
   const ref = useRef<HTMLTextAreaElement>(null);
   const submitRef = useRef<() => void>(() => {});
   const lastSubmitSignal = useRef(composerSubmitSignal);
-  const [submitting, setSubmitting]         = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [caretPos, setCaret]                = useState(0);
+  const [caretPos, setCaret] = useState(0);
 
-  const mention  = caretPos >= 0 && !value.startsWith("/") ? detectMentionQuery(value, caretPos) : null;
+  const mention =
+    caretPos >= 0 && !value.startsWith("/") ? detectMentionQuery(value, caretPos) : null;
   const activeCount = activeRuns(trackedRuns).length;
   const legacyStreaming = trackedRuns.length === 0 && (streaming || isRunning);
   const atCapacity = legacyStreaming || activeCount >= Math.max(1, maxConcurrentRuns);
   const runBusy = activeCount > 0 || legacyStreaming;
   const blocked = reviewRunning || testRunning || submitting;
-  const isAsk    = agentMode === "ask";
-  const isPlan   = agentMode === "plan";
-  const isAgent  = agentMode === "agent";
-  const hasText  = !!value.trim();
+  const isAsk = agentMode === "ask";
+  const hasText = !!value.trim();
 
   // Single run-start gate + one control projection (R5.1/R16.x/R17.x): the send
   // control and its disabled reason, the mode toggle's locked state, and the
@@ -109,6 +144,9 @@ export function Composer() {
     readOnly: viewer.readOnly,
     gate: runGate,
   });
+  const currentMode = controls.mode.value;
+  const modeMeta = MODE_META[currentMode];
+  const ModeIcon = modeMeta.icon;
   // The send control is enabled exactly when the gate admits the run and no
   // review/test/submit is holding the composer. At capacity `canSend` stays
   // true so the click queues (see `submit`).
@@ -311,52 +349,77 @@ export function Composer() {
 
         {/* Bottom toolbar */}
         <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2 pt-1">
-          {/* Mode toggle */}
-          <div className="flex items-center rounded-lg border border-[#1E1E23] bg-[#0F0F14] p-0.5">
-            <button
-              type="button"
-              onClick={() => setAgentMode("ask")}
-              disabled={controls.mode.disabled}
-              className={cn(
-                "px-2.5 py-1 text-[11px] rounded-md font-medium transition-all",
-                isAsk
-                  ? "bg-[#1A3A5C] text-[#60a5fa] shadow-sm"
-                  : "text-[#52525B] hover:text-[#A1A1AA]",
-              )}
-              title="Ask: read-only Q&A"
+          {/* One mode switch keeps the toolbar compact; the popup preserves
+              the three explicit modes and their safety descriptions. */}
+          <Popover open={modePickerOpen} onOpenChange={setModePickerOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                disabled={controls.mode.disabled}
+                aria-haspopup="menu"
+                aria-expanded={modePickerOpen}
+                aria-label={`Conversation mode: ${modeMeta.label}`}
+                data-testid="mode-switch"
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-lg border border-[#1E1E23] bg-[#0F0F14] px-2.5 py-1 text-[11px] font-medium transition-colors",
+                  modeMeta.accent,
+                  controls.mode.disabled
+                    ? "cursor-not-allowed opacity-50"
+                    : "hover:border-[#3F3F46] hover:bg-[#15151A]",
+                )}
+                title={
+                  controls.mode.disabled
+                    ? "Mode is locked while a run is active"
+                    : "Change conversation mode"
+                }
+              >
+                <ModeIcon className="h-3 w-3" />
+                <span>{modeMeta.label}</span>
+                <ChevronDown className="h-3 w-3 opacity-60" />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="start"
+              side="top"
+              className="w-[240px] border-[#26262B] bg-[#111116] p-1.5"
             >
-              Ask
-            </button>
-            <button
-              type="button"
-              onClick={() => setAgentMode("plan")}
-              disabled={controls.mode.disabled}
-              className={cn(
-                "flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-md font-medium transition-all",
-                isPlan
-                  ? "bg-[#3A2F0F] text-[#fbbf24] shadow-sm"
-                  : "text-[#52525B] hover:text-[#A1A1AA]",
-              )}
-              title="Plan: show the full plan and wait for approval before editing"
-            >
-              <ClipboardList className="h-3 w-3" />
-              Plan
-            </button>
-            <button
-              type="button"
-              onClick={() => setAgentMode("agent")}
-              disabled={controls.mode.disabled}
-              className={cn(
-                "px-2.5 py-1 text-[11px] rounded-md font-medium transition-all",
-                isAgent
-                  ? "bg-[#2A1F4E] text-[#9B6AF1] shadow-sm"
-                  : "text-[#52525B] hover:text-[#A1A1AA]",
-              )}
-              title="Agent: full autonomy"
-            >
-              Agent
-            </button>
-          </div>
+              <div className="px-2 pb-1.5 pt-1 text-[10px] uppercase tracking-wider text-[#52525B]">
+                Conversation mode
+              </div>
+              <div role="menu" aria-label="Conversation mode options" className="space-y-0.5">
+                {controls.mode.options.map((mode) => {
+                  const option = MODE_META[mode];
+                  const OptionIcon = option.icon;
+                  const selected = mode === currentMode;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={cn(
+                        "flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors",
+                        selected ? option.active : "text-[#A1A1AA] hover:bg-[#1A1A20]",
+                      )}
+                      onClick={() => {
+                        setAgentMode(mode);
+                        setModePickerOpen(false);
+                      }}
+                    >
+                      <OptionIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-[11px] font-medium">{option.label}</span>
+                        <span className="block truncate text-[10px] opacity-70">
+                          {option.description}
+                        </span>
+                      </span>
+                      {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </PopoverContent>
+          </Popover>
 
           {/* Autonomy / read-only indicator */}
           {isAsk ? (
@@ -378,7 +441,11 @@ export function Composer() {
               <span
                 className={cn(
                   "h-1.5 w-1.5 rounded-full",
-                  autonomy === "High" ? "bg-[#fb923c]" : autonomy === "Medium" ? "bg-[#9B6AF1]" : "bg-[#4ade80]",
+                  autonomy === "High"
+                    ? "bg-[#fb923c]"
+                    : autonomy === "Medium"
+                      ? "bg-[#9B6AF1]"
+                      : "bg-[#4ade80]",
                 )}
               />
               {autonomy}
@@ -404,9 +471,7 @@ export function Composer() {
                 : "This model has no reasoning-effort setting"
             }
           >
-            <span className="px-1 text-[9px] uppercase tracking-wider text-[#52525B]">
-              Effort
-            </span>
+            <span className="px-1 text-[9px] uppercase tracking-wider text-[#52525B]">Effort</span>
             {controls.effort.options.map((level) => (
               <button
                 key={level}
@@ -515,9 +580,13 @@ export function Composer() {
       {/* Footer hint */}
       <div className="mt-1.5 px-1 text-[10.5px] text-[#3F3F46] leading-snug">
         {validationError ? (
-          <span className="text-[var(--zoc-error)]" role="alert">{validationError}</span>
+          <span className="text-[var(--zoc-error)]" role="alert">
+            {validationError}
+          </span>
         ) : sendBlockedReason ? (
-          <span className="text-[#fbbf24]" role="status">{sendBlockedReason}</span>
+          <span className="text-[#fbbf24]" role="status">
+            {sendBlockedReason}
+          </span>
         ) : isAsk ? (
           "Ask mode is read-only — no files change."
         ) : (

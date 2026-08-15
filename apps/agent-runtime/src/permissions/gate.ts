@@ -29,6 +29,7 @@
 
 import type { Capability, ToolKind } from "@zoc-studio/shared-types";
 
+import { ErrorCode } from "../http/errors.ts";
 import { capabilityOf, checkCapability, type CapabilityDecision } from "./capability-policy.ts";
 import { detectDestructiveIntent } from "./destructive-intent.ts";
 import {
@@ -52,6 +53,22 @@ export type ApprovalReason = "mode-ask" | ForcedReason;
 export interface ApprovalOutcome {
   readonly decision: "approve" | "reject" | "timeout";
   readonly scope: GrantScope;
+  /**
+   * The subset of the call the user actually accepted (ui-rebuild UR2.5.8).
+   *
+   * Absent means "all of it", which is what the approval dock's plain Approve sends and what every
+   * caller before per-hunk review sent. Present means the review card was used and the write must be
+   * narrowed to exactly this — a decision that carries a selection and applies more than it is a
+   * silent widening of what the user agreed to.
+   */
+  readonly selection?: ApprovalSelection;
+}
+
+/** What a narrowed approval accepted: hunks by id, and whole files that have no hunks to tick. */
+export interface ApprovalSelection {
+  readonly hunkIds: readonly string[];
+  /** Paths accepted at the file level — a hunkless rename, and nothing else today. */
+  readonly acceptedFiles: readonly string[];
 }
 
 /** What the gate needs to emit. Supplied by the stream writer (task 9.1). */
@@ -121,6 +138,8 @@ export interface GateContext {
   readonly broker: ApprovalBroker;
   readonly grants: GrantLedger;
   readonly audit: AuditLog;
+  /** Desktop_Core's effective policy at Run binding time. */
+  readonly offline?: boolean;
   /** Injected so the timeout is testable without waiting ten minutes. */
   readonly approvalTimeoutMs?: number;
   readonly now?: () => Date;
@@ -274,6 +293,12 @@ export async function authorizeProviderExecutedTool(
     ...describeAction(input.kind, input.toolName, {}),
     readOnly: capability === "read",
   };
+  if (ctx.offline === true) {
+    const reason = "Web search is unavailable while enforced offline mode is on.";
+    (ctx.writer.providerToolRefusal ?? ctx.writer.toolRefusal)(input.toolName, reason);
+    ctx.audit.record(request, { effect: "deny", reason: ErrorCode.OFFLINE }, ctx.runId);
+    return false;
+  }
   const verdict = checkCapability(ctx.mode, ctx.planApproval.approved, capability);
   if (!verdict.permitted) {
     const code = verdict.code as string;
@@ -352,9 +377,25 @@ export function createGate(ctx: GateContext) {
     toolName: string,
     kind: ToolKind,
     execute: (args: A) => Promise<R>,
-    declared?: { userDeclaredCapability?: Capability; providerExecuted?: boolean },
+    declared?: {
+      userDeclaredCapability?: Capability;
+      providerExecuted?: boolean;
+      /**
+       * Narrow the call to what the user accepted, before it runs (ui-rebuild UR2.5.8).
+       *
+       * Opt-in and used by exactly one tool: `workspace_apply_hunks`, whose review surface lets the
+       * user tick individual hunks. It lives here rather than in the tool because the selection
+       * arrives with the *decision*, and the decision is the gate's to receive — a tool reading it
+       * would need the request id the gate mints.
+       *
+       * Returning `null` refuses the call. That is the important arm: a selection that matches
+       * nothing must not fall through to writing everything.
+       */
+      narrow?: (args: A, selection: ApprovalSelection) => A | null;
+    },
   ): (args: A) => Promise<R> {
-    return async function gatedExecute(args: A): Promise<R> {
+    return async function gatedExecute(argsIn: A): Promise<R> {
+      let args = argsIn;
       // ── Gate 1: Capability_Policy (R11.11, R32.12) ────────────────────
       const capability = capabilityOf(kind, declared);
       // `mcp` is a transport kind, not an effect. A user-declared read-only MCP
@@ -440,6 +481,20 @@ export function createGate(ctx: GateContext) {
         }
         // R11.7: record the grant at exactly the scope the user chose.
         ctx.grants.record(request, outcome.scope);
+
+        // A narrowed approval applies to less than was asked for (UR2.5.8). Applied here, after the
+        // grant and before `execute`, so the write itself never sees the hunks the user untinked.
+        if (outcome.selection !== undefined && declared?.narrow !== undefined) {
+          const narrowed = declared.narrow(args, outcome.selection);
+          if (narrowed === null) {
+            const message =
+              "Nothing in that selection could be applied — the hunks it named are not in this call.";
+            ctx.writer.toolRefusal(toolName, message);
+            ctx.audit.record(request, { effect: "deny", reason: message }, ctx.runId);
+            return refusal(toolName, "empty_selection", message) as unknown as R;
+          }
+          args = narrowed;
+        }
       }
 
       ctx.audit.record(request, decision, ctx.runId);

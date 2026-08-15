@@ -47,6 +47,20 @@ export function isWithin(base: string, path: string): boolean {
   return path.startsWith(prefix);
 }
 
+/**
+ * `path` expressed relative to `root`, with forward slashes.
+ *
+ * The Rust side refuses anything but a workspace-relative path (`provenance.rs`'s `safe_relative`,
+ * and the same rule in `workspace.rs`), while the editor holds absolute paths. A path already
+ * relative, or one outside `root`, is returned with its leading separator stripped and nothing
+ * else changed — the callee is the thing entitled to refuse it.
+ */
+export function workspaceRelative(path: string, root: string | null): string {
+  const inside = root !== null && root.length > 0 && isWithin(root, path);
+  const trimmed = inside ? path.slice(root.length) : path;
+  return trimmed.replace(/^[\\/]+/, "").replaceAll("\\", "/");
+}
+
 /** Remap a path after `from` was renamed/moved to `to`. Handles both the exact
  *  path and any descendant (when `from` was a directory). Returns the input
  *  unchanged when it isn't affected. */

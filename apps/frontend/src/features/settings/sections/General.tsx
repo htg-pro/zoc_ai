@@ -35,6 +35,7 @@ export function GeneralSection({ query = "" }: { query?: string }) {
   const [scope, setScope] = useState<SettingScope>("user");
   const [, setTick] = useState(0);
   const applyEffectiveSettings = useApp((s) => s.applyEffectiveSettings);
+  const setFirstRunOpen = useApp((s) => s.setFirstRunOpen);
 
   useEffect(() => subscribeSettings(() => setTick((n) => n + 1)), []);
 
@@ -97,6 +98,34 @@ export function GeneralSection({ query = "" }: { query?: string }) {
           </CardContent>
         </Card>
       ))}
+
+      {/*
+        UR3.9. Hidden while a search is active: it is not a setting, and it would be a surprising
+        result for a query about one.
+      */}
+      {query.trim().length === 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>First-time setup</CardTitle>
+          </CardHeader>
+          <CardContent className="flex items-start justify-between gap-4">
+            <p className="text-xs text-muted-foreground">
+              Walk the setup steps again — workspace, model, hardware check and privacy. Nothing
+              changes until you change it on a step, and each step shows what you chose last time.
+            </p>
+            <Button
+              variant="secondary"
+              className="shrink-0"
+              data-testid="rerun-first-run"
+              onClick={() => {
+                setFirstRunOpen(true);
+              }}
+            >
+              Run setup again
+            </Button>
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

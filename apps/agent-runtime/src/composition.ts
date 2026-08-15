@@ -45,6 +45,8 @@
  * restarting sidecar refused a write, would lose something the user already read.
  */
 
+import { createHash } from "node:crypto";
+
 import {
   streamRun,
   type RunBinding,
@@ -67,6 +69,7 @@ import {
   historyFrom,
 } from "./agent/transcript-history.ts";
 import { registerApiRoutes, type ApiDeps } from "./http/api.ts";
+import { ErrorCode, HttpError } from "./http/errors.ts";
 import { buildRoutes } from "./http/routes.ts";
 import type { RunRequest } from "./http/run-routes.ts";
 import { McpControl } from "./mcp/control.ts";
@@ -83,6 +86,7 @@ import { resolveKey, secretSourceFromEnv } from "./providers/keys.ts";
 import { contextWindowFor } from "./providers/models.ts";
 import {
   modelRefKey,
+  isLocalProvider,
   resolveModel,
   routingChainFor,
   type ModelRoutingPolicy,
@@ -112,6 +116,8 @@ export type LoadTranscript = (sessionId: string) => Promise<readonly unknown[]>;
 
 export interface RuntimeDeps {
   readonly env: RuntimeEnv;
+  /** Injectable policy/workspace transport for integration tests. */
+  readonly workspace?: WorkspaceClient;
   /**
    * Prior turns. Defaults to the Workspace_Services transcript store; a test
    * supplies its own so a Run can be driven with history and without a sidecar.
@@ -119,6 +125,8 @@ export interface RuntimeDeps {
   readonly loadTranscript?: LoadTranscript;
   /** Injectable for tests. */
   readonly fetchImpl?: typeof fetch;
+  /** Provider transport below Desktop_Core's destination check; injectable for enforcement tests. */
+  readonly providerFetchImpl?: typeof fetch;
   readonly slots?: SlotManager;
   readonly now?: () => Date;
   /** Process-level routing order; absent means the user's selected model only. */
@@ -130,6 +138,100 @@ interface RunScope {
   readonly approvals: ApprovalRegistry;
   readonly descriptors: readonly ToolDescriptor[];
   readonly providerTools: NonNullable<RunBinding["providerTools"]>;
+}
+
+function envForcesOffline(value: string | undefined): boolean {
+  return (
+    value !== undefined &&
+    ["1", "true", "yes", "on", "offline"].includes(value.trim().toLowerCase())
+  );
+}
+
+/**
+ * The live offline decision for one egress-sensitive moment.
+ *
+ * Exported for the UR8 gate test (task 10.4), which drives the real function against a stand-in
+ * Desktop_Core rather than a boolean: the fallback below is the half that a stub cannot check, and
+ * it is the half that fails open if it is wrong.
+ *
+ * A bridge that cannot answer falls back to `ZOC_OFFLINE`, not to "online". The renderer's toggle
+ * lives in Desktop_Core and an unreachable bridge means the supervisor is restarting, which is
+ * exactly when a fail-open would perform the egress the user switched off.
+ */
+export async function effectiveOffline(workspace: WorkspaceClient): Promise<boolean> {
+  const status = await workspace.offlineStatus();
+  return status.ok ? status.value.enabled : envForcesOffline(process.env.ZOC_OFFLINE);
+}
+
+function requestUrl(input: Parameters<typeof fetch>[0]): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
+/**
+ * `net_guard.rs`'s allow-list, for the one moment that gate cannot be consulted.
+ *
+ * Not a second policy: the Rust side is still the only thing that decides while it is reachable.
+ * This is the fallback below, and a fallback has to be local by construction.
+ */
+function loopbackUrl(raw: string): boolean {
+  try {
+    // Bracketed IPv6 and a fully-qualified trailing dot, both normalised the way
+    // `loopback_host` does — `localhost.evil.example` is not loopback either way.
+    const host = new URL(raw).hostname
+      .replace(/^\[|]$/g, "")
+      .replace(/\.$/, "")
+      .toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function offlineRefusal(code: string, message: string): Error & { code: string } {
+  const error = new Error(message) as Error & { code: string };
+  error.code = code;
+  return error;
+}
+
+/**
+ * Every provider request asks Desktop_Core about its exact destination immediately before fetch.
+ *
+ * ## An unreachable bridge is not a refusal
+ *
+ * `checkNetwork` returns one shape for two different facts. `offline` is the gate having decided,
+ * and that is final. Anything else — `workspace_unavailable` — means the bridge could not answer,
+ * which happens at boot before the handshake and for the moment a supervisor takes to restart.
+ * Treating that as a refusal took every **local** model down with the bridge: a loopback
+ * completion that needs no network at all failed because the policy service was still starting.
+ * That is what `composition.integration.test.ts`'s Slot admission case caught — four Runs against
+ * `127.0.0.1:8080` all died on their first token, so no Slot was ever held long enough to queue
+ * the fourth.
+ *
+ * So the fallback is the same one {@link effectiveOffline} uses, applied here: the environment,
+ * and loopback regardless. That keeps UR8.7's guarantee — a process launched with `ZOC_OFFLINE`
+ * cannot reach a cloud provider even with the bridge down — without inventing a second policy for
+ * the case the gate is merely late.
+ */
+export function providerFetchThrough(
+  workspace: WorkspaceClient,
+  fetchImpl: typeof fetch = fetch,
+): typeof fetch {
+  return async (input, init) => {
+    const url = requestUrl(input);
+    const verdict = await workspace.checkNetwork(url);
+    if (!verdict.ok) {
+      if (verdict.code === ErrorCode.OFFLINE) throw offlineRefusal(verdict.code, verdict.message);
+      if (envForcesOffline(process.env.ZOC_OFFLINE) && !loopbackUrl(url)) {
+        throw offlineRefusal(
+          ErrorCode.OFFLINE,
+          `Offline mode is enforced by ZOC_OFFLINE for this process, so ${url} is unavailable.`,
+        );
+      }
+    }
+    return fetchImpl(input, init);
+  };
 }
 
 /**
@@ -148,6 +250,9 @@ function bindRun(
   writer: RunWriter,
   options: {
     readonly runId: string;
+    readonly modelId: string;
+    readonly promptHash: string;
+    readonly submittedAt: string;
     readonly sessionId: string;
     readonly mode: RunRequest["mode"];
     readonly permissionMode: RunRequest["permissionMode"];
@@ -155,6 +260,7 @@ function bindRun(
     readonly workspaceRoot: string;
     readonly audit: ReturnType<typeof createAuditLog>;
     readonly mcpTools: Parameters<typeof buildToolDescriptors>[0]["mcpTools"];
+    readonly offline: boolean;
   },
 ): RunScope {
   const approvals = createApprovalRegistry({ runId: options.runId });
@@ -237,6 +343,7 @@ function bindRun(
     broker: approvals,
     grants: createGrantLedger(),
     audit: options.audit,
+    offline: options.offline,
   };
 
   const planGated = createPlanGate({ ...gateContext, planBroker: approvals });
@@ -245,6 +352,9 @@ function bindRun(
     workspace: options.workspace,
     sessionId: options.sessionId,
     runId: options.runId,
+    modelId: options.modelId,
+    promptHash: options.promptHash,
+    submittedAt: options.submittedAt,
     mode: options.mode,
     gated: createGate(gateContext),
     proposePlan: createProposePlanTool({
@@ -256,6 +366,13 @@ function bindRun(
         for (const path of paths) planPaths.add(path);
       },
     }),
+    // UR2.5: the review path's missing producer. `writer.diff` had no callers, so every review
+    // rendered "0 of 0" and Apply was permanently disabled. The mutation tool emits through this
+    // before its gate, which is the only moment the diff text exists and the last moment it can
+    // still inform the decision.
+    writeDiff: (part) => {
+      writer.diff(part);
+    },
     mcpTools: options.mcpTools,
   } satisfies Parameters<typeof buildToolDescriptors>[0];
 
@@ -296,7 +413,9 @@ export function buildRuntimeRoutes(
   // The client reads two *environment* variables, not `RuntimeEnv`'s three fields: the
   // Desktop_Core bridge URL is optional and never validated at startup, because a runtime
   // launched without it still serves catalogues and still fails workspace tools cleanly.
-  const workspace = workspaceClientFromEnv(process.env, env.token, deps.fetchImpl);
+  const workspace =
+    deps.workspace ?? workspaceClientFromEnv(process.env, env.token, deps.fetchImpl);
+  const providerFetch = providerFetchThrough(workspace, deps.providerFetchImpl);
   const mcp = new McpControl(workspace);
   // ── Transcript history (R15.6, R34.6) ───────────────────────────────
   //
@@ -328,7 +447,18 @@ export function buildRuntimeRoutes(
   const secrets = secretSourceFromEnv({ ...process.env, ZOC_RUNTIME_TOKEN: env.token });
   const store = new RunStore();
   const slots = deps.slots ?? new SlotManager();
-  const manager = new RunManager({ store, slots, now });
+  const manager = new RunManager({
+    store,
+    slots,
+    now,
+    // ui-rebuild UR9.1: the port is the bridge, and the *call site* is `RunManager.begin`
+    // — see the comment there for why the moment matters. An unreachable Desktop_Core
+    // reports a degradation rather than throwing, so the Run still streams.
+    isolate: async (runId) => {
+      const outcome = await workspace.isolateRun(runId);
+      return outcome.ok ? outcome.value : { isolated: false, reason: outcome.message };
+    },
+  });
   const audit = createAuditLog();
   const completions = new CompletionCache();
   const discoverRules = discoverRulesVia(workspace);
@@ -343,9 +473,29 @@ export function buildRuntimeRoutes(
         // Resolution happens here, before admission, because a missing key or an unknown
         // provider is something the caller must be told *now* — whereas reading history
         // and dispatching belong inside `open`, which a queued Run does not reach.
-        const chain = routingChainFor(request.modelRef, deps.routingPolicy).filter(
+        const offlineEnabled = await effectiveOffline(workspace);
+        if (offlineEnabled && !isLocalProvider(request.modelRef.provider)) {
+          throw HttpError.conflict(
+            ErrorCode.OFFLINE,
+            "Offline mode is on, so cloud model requests are unavailable.",
+          );
+        }
+
+        const configuredChain = routingChainFor(request.modelRef, deps.routingPolicy).filter(
           (candidate) => deps.routingPolicy?.available?.[modelRefKey(candidate)] !== false,
         );
+        const localChain = configuredChain.filter((candidate) =>
+          isLocalProvider(candidate.provider),
+        );
+        const chain = offlineEnabled
+          ? localChain.length > 0
+            ? localChain
+            : [request.modelRef]
+          : configuredChain;
+        const routingPolicy =
+          deps.routingPolicy === undefined || deps.routingPolicy === null
+            ? null
+            : { ...deps.routingPolicy, chain };
         const providers = [...new Set(chain.map((candidate) => candidate.provider))];
         const apiKeys = Object.fromEntries(
           await Promise.all(
@@ -357,8 +507,9 @@ export function buildRuntimeRoutes(
         const resolved = resolveModel({
           model: request.modelRef,
           apiKey: apiKeys[request.modelRef.provider] ?? null,
-          policy: deps.routingPolicy,
+          policy: routingPolicy,
           apiKeys,
+          fetch: providerFetch,
         });
         const selectedKey = modelRefKey({ provider: resolved.spec.id, modelId: resolved.modelId });
         const selectedIndex = chain.findIndex(
@@ -370,6 +521,7 @@ export function buildRuntimeRoutes(
             const fallback = resolveModel({
               model: candidate,
               apiKey: apiKeys[candidate.provider] ?? null,
+              fetch: providerFetch,
             });
             fallbackModels.push(candidateFor(fallback));
           } catch {
@@ -428,7 +580,7 @@ export function buildRuntimeRoutes(
       // recent n", and the log is append-ordered.
       auditEntries: (limit) => audit.entries().slice(-limit),
     },
-    mcp: { control: mcp },
+    mcp: { control: mcp, offline: () => effectiveOffline(workspace) },
   };
 
   return buildRoutes(env, (router) => registerApiRoutes(router, apiDeps));
@@ -446,11 +598,23 @@ export function buildRuntimeRoutes(
     fallbackModels: readonly RunModelCandidate[],
   ): OpenRunStream {
     return async (binding) => {
+      const submittedAt = now().toISOString();
+      const promptHash = `sha256:${createHash("sha256").update(request.prompt, "utf8").digest("hex")}`;
+      const offlineEnabled = await effectiveOffline(workspace);
+      if (offlineEnabled && !isLocalProvider(resolved.spec.id)) {
+        throw HttpError.conflict(
+          ErrorCode.OFFLINE,
+          "Offline mode is on, so this Run must use a local model.",
+        );
+      }
+      const effectiveFallbackModels = offlineEnabled
+        ? fallbackModels.filter((candidate) => isLocalProvider(candidate.provider))
+        : fallbackModels;
       // Discovery belongs inside the Slot-held thunk: queued Runs do not touch MCP
       // processes, and every admitted Run receives one consistent enabled-tool snapshot.
       // Workspace_Services isolates failed servers, so a broken peer contributes an
       // error status and no tools while healthy peers remain available (R26.6).
-      const mcpSnapshot = await mcp.refresh();
+      const mcpSnapshot = offlineEnabled ? { servers: [], tools: [] } : await mcp.refresh();
       const instructions = await assembleInstructions({
         sessionId: request.sessionId,
         discoverRules,
@@ -519,7 +683,7 @@ export function buildRuntimeRoutes(
         provider: resolved.spec.id,
         model: resolved.modelId,
         languageModel: resolved.model,
-        fallbackModels,
+        fallbackModels: effectiveFallbackModels,
         conversationMode: request.mode,
         permissionMode: request.permissionMode,
         instructions,
@@ -527,13 +691,17 @@ export function buildRuntimeRoutes(
         bind: (writer) => {
           scope = bindRun(writer, {
             runId: binding.runId,
+            modelId: resolved.modelId,
+            promptHash,
+            submittedAt,
             sessionId: binding.sessionId,
             mode: request.mode,
             permissionMode: request.permissionMode,
             workspace,
             workspaceRoot: env.workspaceRoot,
             audit,
-            mcpTools: mcpSnapshot.tools,
+            mcpTools: offlineEnabled ? [] : mcpSnapshot.tools,
+            offline: offlineEnabled,
           });
           approvalsByRun.set(binding.runId, scope.approvals);
           return { descriptors: scope.descriptors, providerTools: scope.providerTools };

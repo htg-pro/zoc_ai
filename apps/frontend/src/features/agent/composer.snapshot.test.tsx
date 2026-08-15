@@ -5,9 +5,9 @@
  *
  * This file pins the preserved "green" Composer chrome of `Composer.tsx` with a
  * small structural inline snapshot of the control bar (the row holding the
- * Ask/Agent toggle, the autonomy/priority pill, and the send button) plus
+ * mode switch, the autonomy/priority pill, and the send button) plus
  * explicit class-list / token assertions on each preserved control. It also
- * verifies the input echo (R1.3) and the Ask/Agent toggle indicator behavior
+ * verifies the input echo (R1.3) and the mode switch indicator behavior
  * (R1.4). Explicit assertions are preferred over a giant brittle DOM snapshot,
  * with one inline snapshot scoped to the control bar only.
  *
@@ -39,7 +39,11 @@ vi.mock("lucide-react", () => {
   return {
     __esModule: true,
     ArrowUp: icon("ArrowUp"),
+    Bot: icon("Bot"),
+    Check: icon("Check"),
+    ChevronDown: icon("ChevronDown"),
     ClipboardList: icon("ClipboardList"),
+    MessageCircle: icon("MessageCircle"),
     Paperclip: icon("Paperclip"),
     ShieldCheck: icon("ShieldCheck"),
     Square: icon("Square"),
@@ -73,9 +77,7 @@ type AppState = Record<string, unknown>;
 const mockUseApp = useApp as unknown as ReturnType<typeof vi.fn>;
 
 function applyState(state: AppState) {
-  mockUseApp.mockImplementation((selector: (s: AppState) => unknown) =>
-    selector(state),
-  );
+  mockUseApp.mockImplementation((selector: (s: AppState) => unknown) => selector(state));
 }
 
 /** Full default state covering every field Composer selects. */
@@ -119,15 +121,15 @@ function composerRoot(container: HTMLElement): HTMLElement {
   return container.firstElementChild as HTMLElement;
 }
 
-/** The control bar row: Ask/Agent toggle + pill + send/stop. */
+/** The control bar row: mode switch + pill + send/stop. */
 function controlBar(container: HTMLElement): HTMLElement {
-  const ask = Array.from(
-    composerRoot(container).querySelectorAll<HTMLButtonElement>("button"),
-  ).find((button) => button.textContent === "Ask");
-  if (!ask?.parentElement?.parentElement) {
+  const modeSwitch = composerRoot(container).querySelector<HTMLElement>(
+    '[data-testid="mode-switch"]',
+  );
+  if (!modeSwitch?.parentElement) {
     throw new Error("Composer control bar not found");
   }
-  return ask.parentElement.parentElement;
+  return modeSwitch.parentElement;
 }
 
 afterEach(() => {
@@ -143,35 +145,29 @@ describe("Composer snapshot — control-bar structure (R1.2, R1.5, R1.6)", () =>
       <div
         class="flex flex-wrap items-center gap-1.5 px-2 pb-2 pt-1"
       >
-        <div
-          class="flex items-center rounded-lg border border-[#1E1E23] bg-[#0F0F14] p-0.5"
+        <button
+          aria-controls="radix-:r0:"
+          aria-expanded="false"
+          aria-haspopup="menu"
+          aria-label="Conversation mode: Agent"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-[#1E1E23] bg-[#0F0F14] px-2.5 py-1 text-[11px] font-medium transition-colors text-[#9B6AF1] hover:border-[#3F3F46] hover:bg-[#15151A]"
+          data-state="closed"
+          data-testid="mode-switch"
+          title="Change conversation mode"
+          type="button"
         >
-          <button
-            class="px-2.5 py-1 text-[11px] rounded-md font-medium transition-all text-[#52525B] hover:text-[#A1A1AA]"
-            title="Ask: read-only Q&A"
-            type="button"
-          >
-            Ask
-          </button>
-          <button
-            class="flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-md font-medium transition-all text-[#52525B] hover:text-[#A1A1AA]"
-            title="Plan: show the full plan and wait for approval before editing"
-            type="button"
-          >
-            <span
-              class="h-3 w-3"
-              data-icon="ClipboardList"
-            />
-            Plan
-          </button>
-          <button
-            class="px-2.5 py-1 text-[11px] rounded-md font-medium transition-all bg-[#2A1F4E] text-[#9B6AF1] shadow-sm"
-            title="Agent: full autonomy"
-            type="button"
-          >
+          <span
+            class="h-3 w-3"
+            data-icon="Bot"
+          />
+          <span>
             Agent
-          </button>
-        </div>
+          </span>
+          <span
+            class="h-3 w-3 opacity-60"
+            data-icon="ChevronDown"
+          />
+        </button>
         <button
           aria-label="Autonomy level: Medium"
           class="flex items-center gap-1.5 rounded-md border border-[#1E1E23] bg-[#0F0F14] px-2 py-0.5 text-[10.5px] text-[#71717A] transition-colors hover:bg-[#141419]"
@@ -255,35 +251,29 @@ describe("Composer snapshot — control-bar structure (R1.2, R1.5, R1.6)", () =>
       <div
         class="flex flex-wrap items-center gap-1.5 px-2 pb-2 pt-1"
       >
-        <div
-          class="flex items-center rounded-lg border border-[#1E1E23] bg-[#0F0F14] p-0.5"
+        <button
+          aria-controls="radix-:r1:"
+          aria-expanded="false"
+          aria-haspopup="menu"
+          aria-label="Conversation mode: Ask"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-[#1E1E23] bg-[#0F0F14] px-2.5 py-1 text-[11px] font-medium transition-colors text-[#60a5fa] hover:border-[#3F3F46] hover:bg-[#15151A]"
+          data-state="closed"
+          data-testid="mode-switch"
+          title="Change conversation mode"
+          type="button"
         >
-          <button
-            class="px-2.5 py-1 text-[11px] rounded-md font-medium transition-all bg-[#1A3A5C] text-[#60a5fa] shadow-sm"
-            title="Ask: read-only Q&A"
-            type="button"
-          >
+          <span
+            class="h-3 w-3"
+            data-icon="MessageCircle"
+          />
+          <span>
             Ask
-          </button>
-          <button
-            class="flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-md font-medium transition-all text-[#52525B] hover:text-[#A1A1AA]"
-            title="Plan: show the full plan and wait for approval before editing"
-            type="button"
-          >
-            <span
-              class="h-3 w-3"
-              data-icon="ClipboardList"
-            />
-            Plan
-          </button>
-          <button
-            class="px-2.5 py-1 text-[11px] rounded-md font-medium transition-all text-[#52525B] hover:text-[#A1A1AA]"
-            title="Agent: full autonomy"
-            type="button"
-          >
-            Agent
-          </button>
-        </div>
+          </span>
+          <span
+            class="h-3 w-3 opacity-60"
+            data-icon="ChevronDown"
+          />
+        </button>
         <span
           aria-label="Read-only mode"
           class="flex items-center gap-1 rounded-md border border-[#60a5fa]/20 bg-[#60a5fa]/8 px-2 py-0.5 text-[10.5px] text-[#60a5fa]"
@@ -360,10 +350,9 @@ describe("Composer snapshot — control-bar structure (R1.2, R1.5, R1.6)", () =>
 describe("Composer snapshot — preserved controls and tokens (R1.2, R1.5, R1.6)", () => {
   it("retains the full set of controls in Agent mode", () => {
     applyState(baseState({ agentMode: "agent" }));
-    const { getByText, getByLabelText, container } = render(<Composer />);
+    const { getByLabelText, container } = render(<Composer />);
     expect(container.querySelector("textarea")).toBeInTheDocument();
-    expect(getByText("Ask")).toBeInTheDocument();
-    expect(getByText("Agent")).toBeInTheDocument();
+    expect(getByLabelText("Conversation mode: Agent")).toBeInTheDocument();
     expect(getByLabelText("Autonomy level: Medium")).toBeInTheDocument();
     expect(getByLabelText("Send")).toBeInTheDocument();
   });
@@ -384,8 +373,8 @@ describe("Composer snapshot — preserved controls and tokens (R1.2, R1.5, R1.6)
 
   it("preserves the toggle container tokens", () => {
     applyState(baseState({ agentMode: "agent" }));
-    const { getByText } = render(<Composer />);
-    const toggle = getByText("Ask").parentElement as HTMLElement;
+    const { getByTestId } = render(<Composer />);
+    const toggle = getByTestId("mode-switch") as HTMLElement;
     expect(toggle.className).toContain("bg-[#0F0F14]");
     expect(toggle.className).toContain("rounded-lg");
     expect(toggle.className).toContain("border-[#1E1E23]");
@@ -407,9 +396,7 @@ describe("Composer snapshot — input echo (R1.3)", () => {
   it("displays the text held in the store input", () => {
     applyState(baseState({ input: "hello world" }));
     const { container } = render(<Composer />);
-    const textarea = container.querySelector(
-      "textarea",
-    ) as HTMLTextAreaElement;
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
     expect(textarea.value).toBe("hello world");
   });
 
@@ -417,38 +404,39 @@ describe("Composer snapshot — input echo (R1.3)", () => {
     const setInput = vi.fn();
     applyState(baseState({ input: "", setInput }));
     const { container } = render(<Composer />);
-    const textarea = container.querySelector(
-      "textarea",
-    ) as HTMLTextAreaElement;
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "type me" } });
     expect(setInput).toHaveBeenCalledWith("type me");
   });
 });
 
-describe("Composer snapshot — Ask/Agent toggle indicator (R1.4)", () => {
+describe("Composer snapshot — mode switch indicator (R1.4)", () => {
   it("marks Ask active and shows the Read-only pill in Ask mode", () => {
     applyState(baseState({ agentMode: "ask" }));
-    const { getByText, getByLabelText } = render(<Composer />);
-    expect(getByText("Ask").className).toContain("bg-[#1A3A5C]");
-    expect(getByText("Agent").className).not.toContain("bg-[#2A1F4E]");
+    const { getByLabelText } = render(<Composer />);
+    expect(getByLabelText("Conversation mode: Ask").className).toContain("text-[#60a5fa]");
     expect(getByLabelText("Read-only mode")).toBeInTheDocument();
   });
 
   it("marks Agent active and shows the autonomy pill in Agent mode", () => {
     applyState(baseState({ agentMode: "agent" }));
-    const { getByText, getByLabelText } = render(<Composer />);
-    expect(getByText("Agent").className).toContain("bg-[#2A1F4E]");
-    expect(getByText("Ask").className).not.toContain("bg-[#1A3A5C]");
+    const { getByLabelText } = render(<Composer />);
+    expect(getByLabelText("Conversation mode: Agent").className).toContain("text-[#9B6AF1]");
     expect(getByLabelText("Autonomy level: Medium")).toBeInTheDocument();
   });
 
-  it("switches the selected mode when a toggle option is clicked", () => {
+  it("switches the selected mode from the popup", () => {
     const setAgentMode = vi.fn();
     applyState(baseState({ agentMode: "ask", setAgentMode }));
-    const { getByText } = render(<Composer />);
-    fireEvent.click(getByText("Agent"));
+    const { getByTestId, getByRole } = render(<Composer />);
+    fireEvent.click(getByTestId("mode-switch"));
+    fireEvent.click(getByRole("menuitemradio", { name: /Agent/ }));
     expect(setAgentMode).toHaveBeenCalledWith("agent");
-    fireEvent.click(getByText("Ask"));
+    fireEvent.click(getByTestId("mode-switch"));
+    fireEvent.click(getByRole("menuitemradio", { name: /Plan/ }));
+    expect(setAgentMode).toHaveBeenCalledWith("plan");
+    fireEvent.click(getByTestId("mode-switch"));
+    fireEvent.click(getByRole("menuitemradio", { name: /Ask/ }));
     expect(setAgentMode).toHaveBeenCalledWith("ask");
   });
 });

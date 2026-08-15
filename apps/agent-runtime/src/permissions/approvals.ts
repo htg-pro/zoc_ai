@@ -27,7 +27,7 @@ import {
   type PlanApprovalOutcome,
   type PlanDecision,
 } from "./plan-gate.ts";
-import type { ApprovalBroker, ApprovalOutcome, GrantScope } from "./gate.ts";
+import type { ApprovalBroker, ApprovalOutcome, ApprovalSelection, GrantScope } from "./gate.ts";
 
 export type DecisionResult = "resolved" | "already-decided" | "expired" | "unknown";
 
@@ -48,8 +48,20 @@ interface Entry {
 }
 
 export interface ApprovalRegistry extends ApprovalBroker, PlanApprovalBroker {
-  /** Resolve a per-tool approval. */
-  decideTool(requestId: string, decision: "approve" | "reject", scope: GrantScope): DecisionResult;
+  /**
+   * Resolve a per-tool approval.
+   *
+   * `selection` is optional and carries what the user actually accepted (ui-rebuild UR2.5.8). Absent
+   * means the whole call, which is what the dock's plain Approve sends; present narrows the write and
+   * is passed through to the gate untouched — this module stores decisions, it does not interpret
+   * hunk ids.
+   */
+  decideTool(
+    requestId: string,
+    decision: "approve" | "reject",
+    scope: GrantScope,
+    selection?: ApprovalSelection,
+  ): DecisionResult;
   /** Resolve a Plan_Approval. */
   decidePlan(runId: string, planId: string, decision: PlanDecision): DecisionResult;
   /** Everything currently blocking, for the dock and for diagnostics. */
@@ -94,7 +106,7 @@ export function createApprovalRegistry(options: { runId: string }): ApprovalRegi
       }
     },
 
-    decideTool(requestId, decision, scope) {
+    decideTool(requestId, decision, scope, selection) {
       const entry = tools.get(requestId);
       if (entry === undefined) {
         // Ordering matters: an expired request must read as 410, not 409, and
@@ -111,7 +123,13 @@ export function createApprovalRegistry(options: { runId: string }): ApprovalRegi
       // and failing the call would leave the Run blocked on a client bug.
       const honoured = entry.pending.offeredScopes.includes(scope) ? scope : "call";
       decidedTools.add(requestId);
-      entry.deferred.resolve({ decision, scope: honoured });
+      // A selection on a *reject* is dropped rather than carried: rejecting part of a call is not a
+      // thing this protocol expresses, and passing it on would let the gate narrow a refusal.
+      entry.deferred.resolve({
+        decision,
+        scope: honoured,
+        ...(selection === undefined || decision === "reject" ? {} : { selection }),
+      });
       return "resolved";
     },
 

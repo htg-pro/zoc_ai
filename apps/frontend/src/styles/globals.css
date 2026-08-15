@@ -92,6 +92,11 @@
   --zoc-node-size: 8px;
   --zoc-gutter: 16px; /* panel horizontal padding */
 
+  /* The conversation column (ui-rebuild UR13.2, canvas ch-01). One measure, so
+   * the panel reads the same in the right rail and at full window width — a
+   * transcript allowed to fill 1440px is unreadable at any type size. */
+  --zoc-measure: 768px;
+
   /* Type scale. Replaces the ad-hoc text-[12px] / text-[12.5px] literals that
    * made an answer typographically identical to a read_file breadcrumb. */
   --zoc-text-answer: 14px;
@@ -102,6 +107,15 @@
   --zoc-leading-meta: 1.4;
   --zoc-text-label: 11px;
   --zoc-tracking-label: 0.04em;
+
+  /* Display type (ui-rebuild UR13.3, canvas st-05's "Display / board titles").
+   * The one serif in the product, and it earns its place by being reserved for
+   * a surface with a single headline — the greeting on the Assistant's home and
+   * the first-run steps. Anything with a second heading uses the body stack, or
+   * the serif stops meaning "this is the one thing here". */
+  --zoc-font-display: "Iowan Old Style", Charter, Georgia, "Times New Roman", ui-serif, serif;
+  --zoc-text-display: 30px;
+  --zoc-leading-display: 1.15;
 
   /* Radii, derived from the existing --radius so the panel matches the app
    * instead of declaring its own corner language. */
@@ -526,6 +540,142 @@
  * a lost signal. Inject it into the last text node via a rehype plugin if that ever matters. */
 [data-zoc-row="answer"][data-streaming] .zoc-markdown > p:last-child {
   display: inline;
+}
+
+/* Markdown block typography.
+ *
+ * `@tailwind base` (Preflight) resets headings to `font-size: inherit; margin: 0`,
+ * strips `list-style` and padding from ul/ol, and unstyles table borders. MarkdownBody
+ * emits bare h1/ul/table/blockquote, so without this block a heading, a list item and a
+ * paragraph all render as identical body text — the parse is correct and the page still
+ * reads as undifferentiated prose.
+ *
+ * Only block-level structure lives here. Colour, size and leading for the body come from
+ * the inline style on the container, and inline `code`/`a`/`img` are styled in the
+ * component's `components` map — this restores what Preflight took, and nothing else.
+ *
+ * The `display` property is deliberately absent below: the streaming caret rule above
+ * inlines a trailing paragraph, and a `display` here would outrank it at equal specificity
+ * by source order and drop the caret to its own line. */
+.zoc-markdown > :first-child {
+  margin-top: 0;
+}
+
+.zoc-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.zoc-markdown p {
+  margin: 0 0 0.75em;
+}
+
+/* Headings ramp down to the body size rather than starting at Preflight's browser
+ * defaults: an h1 in a chat answer is a section label inside a 14px column, not a page
+ * title. Top margin exceeds bottom so a heading binds to the text it introduces. */
+.zoc-markdown h1,
+.zoc-markdown h2,
+.zoc-markdown h3,
+.zoc-markdown h4,
+.zoc-markdown h5,
+.zoc-markdown h6 {
+  margin: 1.5em 0 0.5em;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--zoc-text);
+}
+
+.zoc-markdown h1 {
+  font-size: 1.4em;
+}
+
+.zoc-markdown h2 {
+  font-size: 1.25em;
+}
+
+.zoc-markdown h3 {
+  font-size: 1.1em;
+}
+
+.zoc-markdown h4,
+.zoc-markdown h5,
+.zoc-markdown h6 {
+  font-size: 1em;
+}
+
+.zoc-markdown ul,
+.zoc-markdown ol {
+  margin: 0 0 0.75em;
+  padding-inline-start: 1.5em;
+}
+
+.zoc-markdown ul {
+  list-style: disc;
+}
+
+.zoc-markdown ol {
+  list-style: decimal;
+}
+
+.zoc-markdown li {
+  margin: 0.25em 0;
+}
+
+/* A nested list is a sub-point of its parent item, not a new block: the outer `li` already
+ * paid the vertical margin. */
+.zoc-markdown li > ul,
+.zoc-markdown li > ol {
+  margin: 0.25em 0 0;
+}
+
+.zoc-markdown li::marker {
+  color: var(--zoc-text-faint);
+}
+
+.zoc-markdown blockquote {
+  margin: 0 0 0.75em;
+  padding: 0.25em 0 0.25em 0.875em;
+  border-inline-start: 2px solid var(--zoc-agent);
+  color: var(--zoc-text-secondary);
+}
+
+.zoc-markdown table {
+  margin: 0 0 0.75em;
+  border-collapse: collapse;
+  width: 100%;
+  font-size: var(--zoc-text-body);
+}
+
+.zoc-markdown th,
+.zoc-markdown td {
+  padding: 0.375em 0.625em;
+  border: 1px solid var(--zoc-border);
+  text-align: start;
+  vertical-align: top;
+}
+
+.zoc-markdown th {
+  background: var(--zoc-row-bg);
+  font-weight: 600;
+}
+
+.zoc-markdown hr {
+  margin: 1.25em 0;
+  border: 0;
+  border-top: 1px solid var(--zoc-border);
+}
+
+.zoc-markdown a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.zoc-markdown strong {
+  font-weight: 600;
+  color: var(--zoc-text);
+}
+
+.zoc-markdown em {
+  font-style: italic;
 }
 
 .zoc-transition-row-enter {

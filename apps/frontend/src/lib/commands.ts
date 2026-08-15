@@ -31,7 +31,9 @@ export type CommandCategory =
   | "View"
   | "File"
   | "Editor"
-  | "Plugin"
+  // The palette's category chip is read by the user, and Settings calls this concept an
+  // extension (UR6.9, task 8.6). `lib/plugins.ts` keeps its wire names.
+  | "Extension"
   | "Agent"
   | "Terminal"
   | "Tasks"
@@ -184,6 +186,19 @@ registry = [
     run: () => app().openPalette("@"),
   },
   // ── Views ─────────────────────────────────────────────────────────────
+  {
+    // ui-rebuild UR13.1. Registered here rather than as a bare keydown so the palette lists it and
+    // `keybinding-overrides.ts` can rebind it, like every other view.
+    id: "workbench.view.assistant",
+    title: "View: Show Assistant",
+    category: "View",
+    keybinding: "mod+0",
+    aliases: ["chat", "assistant", "agent"],
+    icon: "Sparkles",
+    run: () => {
+      app().setMainView("chat");
+    },
+  },
   {
     id: "workbench.view.explorer",
     title: "View: Show Explorer",

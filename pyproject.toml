@@ -10,7 +10,9 @@ members = ["services/gateway", "packages/shared-types/python", "python/zocai_evo
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["legacy", "testsprite_tests"]
+# `vendor` holds the pinned llama.cpp submodule (R9.2) — 208 upstream Python
+# files that are not ours to lint or reformat.
+extend-exclude = ["legacy", "testsprite_tests", "vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]

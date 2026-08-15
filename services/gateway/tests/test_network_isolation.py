@@ -264,6 +264,29 @@ def test_full_toolset_enforces_configured_empty_allowlist(tmp_path: Path) -> Non
     assert result.needs_approval is True
 
 
+def test_offline_fetch_refuses_before_dns_or_urlopen(tmp_path: Path, monkeypatch) -> None:
+    contacted = False
+
+    def unexpected_urlopen(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal contacted
+        contacted = True
+        raise AssertionError("urlopen must not run while offline")
+
+    monkeypatch.setenv("ZOC_OFFLINE", "1")
+    monkeypatch.setattr("zocai_gateway.toolsets.urlopen", unexpected_urlopen)
+    monkeypatch.setattr(
+        "zocai_gateway.net_guard._resolve",
+        lambda _host: (_ for _ in ()).throw(AssertionError("DNS must not run while offline")),
+    )
+
+    result = FullToolset(tmp_path).fetch_url("https://example.com/")
+
+    assert result.ok is False
+    assert result.needs_approval is False
+    assert "offline" in result.error.lower()
+    assert contacted is False
+
+
 def test_react_exposes_fetch_url_as_the_only_native_network_tool() -> None:
     names = {spec.name for spec in TOOL_SPECS}
     assert "fetch_url" in names

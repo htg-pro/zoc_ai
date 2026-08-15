@@ -57,6 +57,10 @@ export interface ReviewSurface {
   onDiscard?: (planId: string) => void;
   onRegenerate?: (planId: string, path: string) => void;
   onRollback?: (checkpointId: string) => void;
+  /** Writes a local Markdown report. Absent when the Desktop_Core bridge does not back it. */
+  onExportProvenance?: (path?: string) => Promise<{ path: string; records: number }>;
+  /** Copies an optional trailer. Absent when the Desktop_Core bridge does not back it. */
+  onCopyCommitTrailer?: (runId: string) => Promise<void>;
 }
 
 export const ReviewSurfaceContext = createContext<ReviewSurface>({});

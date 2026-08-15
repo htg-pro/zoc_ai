@@ -1,13 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import {
-  AlertTriangle,
-  Blocks,
-  ChevronRight,
-  Command as CommandIcon,
-  LayoutPanelLeft,
-  Plus,
-  Trash2,
-} from "lucide-react";
+import { useEffect, useState } from "react";
+import { AlertTriangle, Blocks, Plus, Trash2 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -16,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import {
   clearPluginLogs,
+  contributionStatuses,
   getPluginLogs,
   getPlugins,
   installPlugin,
@@ -30,7 +23,7 @@ const EXAMPLE = `{
   "id": "hello-world",
   "name": "Hello World",
   "version": "1.0.0",
-  "description": "A sample plugin.",
+  "description": "A sample extension.",
   "activationEvents": ["onStartup"],
   "contributes": {
     "commands": [{ "id": "hello.say", "title": "Hello: Say Hi" }],
@@ -39,9 +32,61 @@ const EXAMPLE = `{
 }`;
 
 /**
- * Extensions / plugins. Paste a manifest for metadata-only contributions,
- * toggle enablement, and inspect host logs. Executable zip artifacts are
- * installed through the Marketplace and run in dedicated workers.
+ * The name the pasted manifest gives itself, for the install button's label — UR6.8 (task 8.5).
+ *
+ * `JSON.parse` rather than the host's validator, because the label has to survive a half-typed
+ * paste: `installPlugin` answers with errors, not with a name, and the button is live as soon as the
+ * box is non-empty. Returns `null` on anything that is not an object with a non-empty string `name`,
+ * and the button falls back to the bare verb — the manifest is on screen, so there is nothing to
+ * state yet.
+ *
+ * A *count* of contributions is the other magnitude UR6.8 would accept, and it is deliberately not
+ * used: 7.5 deleted exactly that badge ("1 commands 1 views") because a declared command is live
+ * only once a worker registers a handler, and the label would make the same claim on the way in.
+ */
+function manifestName(text: string): string | null {
+  try {
+    const name = (JSON.parse(text) as { name?: unknown }).name;
+    return typeof name === "string" && name.trim().length > 0 ? name.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extensions — ui-rebuild UR5.5 (task 7.4).
+ *
+ * The host is not the gap. `lib/plugins.ts` already installs a manifest, persists it, enables and
+ * disables, uninstalls, and keeps a 200-entry log, and `lib/__tests__/plugins.test.ts` covers all of
+ * it. UR5.5 asks that this surface *present* those four operations — so what 7.4 changed is
+ * presentation, and each change is something the surface got wrong about work the host does right:
+ *
+ * * **The log showed the oldest lines.** Entries are appended and the scroller holds about fourteen
+ *   rows, so after any activity the user was reading the *first* fourteen of up to two hundred —
+ *   never the line describing what just happened. Newest first, over a copy: `getPluginLogs()`
+ *   returns the host's live array, so reversing in place would reverse the host's own log on every
+ *   render.
+ * * **Uninstall could not be undone.** For a pasted manifest the only copy is the record being
+ *   removed, so one click on a trash icon was unrecoverable. It is reversible from the notice now —
+ *   `installPlugin` takes the manifest object straight back, and the enablement it was removed with
+ *   is restored with it, because a fresh install defaults to enabled.
+ * * **A disabled plugin was drawn at 60% opacity,** which dims every string on the card below the
+ *   contrast its tokens are audited at (UR5.7). The switch already says "off"; a chip says it in
+ *   words, and the text stays legible.
+ *
+ * Executable zip artifacts are installed through the Marketplace and run in dedicated workers. A
+ * manifest pasted here is metadata-only, which is what the strip under the header says.
+ *
+ * ## Per-contribution-point activation (UR5.6, task 7.5)
+ *
+ * Each card lists every contribution its manifest declares with an Active or Inactive chip and the
+ * reason, from `contributionStatuses`. It replaced a count badge ("1 commands 1 views") and a
+ * comma-separated list of titles — an inventory that read as a list of working features, when a
+ * command is live only if a worker registered a handler for it and the other five points have no
+ * consumer in the app at all. The strip under the header said "views remain available", which was
+ * the same claim and equally untrue: nothing calls `activeContributedViews()`.
+ *
+ * Guarded by `features/settings/__tests__/extensions-presentation.test.tsx`.
  */
 export function ExtensionsSection() {
   const [, setTick] = useState(0);
@@ -53,6 +98,8 @@ export function ExtensionsSection() {
 
   const plugins = getPlugins();
   const logs = getPluginLogs();
+  /** What the commit button will install, by name, while the box is being filled (UR6.8). */
+  const installName = manifestName(manifestText);
 
   const doInstall = () => {
     const errs = installPlugin(manifestText, "folder");
@@ -60,7 +107,7 @@ export function ExtensionsSection() {
     if (errs.length === 0) {
       setManifestText("");
       setInstallOpen(false);
-      toast.success("Plugin installed");
+      toast.success("Extension installed");
     } else {
       toast.error("Install failed", { description: errs[0] });
     }
@@ -72,7 +119,10 @@ export function ExtensionsSection() {
         <div>
           <h1 className="text-lg font-semibold tracking-tight">Extensions</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Internal plugins that contribute commands, views, tasks, and more.
+            {/* "Extension" everywhere the user reads it (UR6.9, task 8.6). The nav entry, the
+                heading and the command palette all say Extensions; `lib/plugins.ts` and the
+                `pluginId` on a log line are wire names and stay as they are. */}
+            Internal extensions that contribute commands, views, tasks, and more.
           </p>
         </div>
         <Button size="sm" onClick={() => setInstallOpen((v) => !v)}>
@@ -85,8 +135,9 @@ export function ExtensionsSection() {
         <Blocks className="mt-0.5 h-3.5 w-3.5 shrink-0" />
         <span>
           Marketplace zip artifacts run in dedicated worker sandboxes. A manifest pasted here is
-          metadata-only: views remain available, but commands stay inactive without registered
-          worker handlers.
+          metadata-only: its commands stay inactive until a worker registers a handler, and the
+          remaining contribution points have no consumer in the app yet. Each card says which of its
+          own contributions is live.
         </span>
       </div>
 
@@ -94,7 +145,7 @@ export function ExtensionsSection() {
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm">Install from manifest</CardTitle>
-            <CardDescription>Paste a plugin manifest (package.json-style).</CardDescription>
+            <CardDescription>Paste an extension manifest (package.json-style).</CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             <Textarea
@@ -117,7 +168,7 @@ export function ExtensionsSection() {
                 Use example
               </Button>
               <Button size="sm" disabled={!manifestText.trim()} onClick={doInstall}>
-                Install
+                {installName === null ? "Install" : `Install ${installName}`}
               </Button>
             </div>
           </CardContent>
@@ -127,7 +178,7 @@ export function ExtensionsSection() {
       {plugins.length === 0 ? (
         <Card>
           <CardHeader>
-            <CardTitle className="text-sm">No plugins installed</CardTitle>
+            <CardTitle className="text-sm">No extensions installed</CardTitle>
             <CardDescription>Install a manifest to add commands and views.</CardDescription>
           </CardHeader>
         </Card>
@@ -141,7 +192,7 @@ export function ExtensionsSection() {
 
       <Card>
         <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-          <CardTitle className="text-sm">Plugin Host Log</CardTitle>
+          <CardTitle className="text-sm">Extension Host Log</CardTitle>
           {logs.length > 0 && (
             <Button size="sm" variant="ghost" onClick={() => clearPluginLogs()}>
               Clear
@@ -152,8 +203,12 @@ export function ExtensionsSection() {
           {logs.length === 0 ? (
             <p className="text-xs text-muted-foreground">No host activity yet.</p>
           ) : (
-            <ul className="max-h-48 space-y-0.5 overflow-y-auto font-mono text-[11px]">
-              {logs.map((l, i) => (
+            <ul
+              data-zoc-plugin-log=""
+              className="max-h-48 space-y-0.5 overflow-y-auto font-mono text-[length:var(--zoc-text-label)]"
+            >
+              {/* A copy, reversed: `logs` is the host's live array (see the header). */}
+              {[...logs].reverse().map((l, i) => (
                 <li
                   key={i}
                   className={cn(
@@ -176,30 +231,54 @@ export function ExtensionsSection() {
 
 function PluginCard({ plugin }: { plugin: InstalledPlugin }) {
   const { manifest, enabled, errored, error } = plugin;
-  const contributes = manifest.contributes;
-  const counts = useMemo(
-    () =>
-      [
-        { label: "commands", n: contributes.commands.length, Icon: CommandIcon },
-        { label: "views", n: contributes.views.length, Icon: LayoutPanelLeft },
-        { label: "tasks", n: contributes.tasks.length, Icon: ChevronRight },
-        { label: "themes", n: contributes.themes.length, Icon: ChevronRight },
-        { label: "languages", n: contributes.languages.length, Icon: ChevronRight },
-        { label: "snippets", n: contributes.snippets.length, Icon: ChevronRight },
-      ].filter((c) => c.n > 0),
-    [contributes],
-  );
+  // Read on every render, not memoised: worker registrations are not part of the plugin record, so
+  // there is no dependency that changes when a handler appears or a worker stops.
+  const contributions = contributionStatuses(manifest.id);
+
+  /**
+   * Uninstall, recoverably. A pasted manifest exists nowhere else — the record being removed *is*
+   * the copy — so the destructive click offers the manifest back. A fresh install defaults to
+   * enabled, so a plugin removed while switched off is switched off again on the way back in.
+   */
+  const remove = () => {
+    uninstallPlugin(manifest.id);
+    toast.success(`${manifest.name} uninstalled`, {
+      action: {
+        label: "Undo",
+        onClick: () => {
+          installPlugin(manifest, plugin.source, plugin.code);
+          if (!enabled) setPluginEnabled(manifest.id, false);
+        },
+      },
+    });
+  };
 
   return (
-    <Card className={cn(!enabled && "opacity-60", errored && "border-destructive/50")}>
+    <Card className={cn(errored && "border-destructive/50")} data-zoc-plugin={manifest.id}>
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center justify-between text-sm">
           <span className="flex items-center gap-2">
             <Blocks className="h-3.5 w-3.5 text-muted-foreground" />
             {manifest.name}
-            <span className="font-mono text-[10px] text-muted-foreground">v{manifest.version}</span>
+            <Badge
+              variant="outline"
+              data-zoc-plugin-version=""
+              className="font-mono text-[length:var(--zoc-text-label)]"
+            >
+              v{manifest.version}
+            </Badge>
+            {!enabled && (
+              // The switch beside it carries the same fact; this says it in words, and it is where
+              // 7.5's per-contribution-point chips will sit.
+              <Badge variant="muted" className="text-[length:var(--zoc-text-label)] uppercase">
+                Disabled
+              </Badge>
+            )}
             {errored && (
-              <Badge variant="destructive" className="text-[9px] uppercase">
+              <Badge
+                variant="destructive"
+                className="text-[length:var(--zoc-text-label)] uppercase"
+              >
                 <AlertTriangle className="mr-0.5 h-2.5 w-2.5" />
                 Error
               </Badge>
@@ -216,7 +295,7 @@ function PluginCard({ plugin }: { plugin: InstalledPlugin }) {
               variant="ghost"
               className="h-7 w-7 text-muted-foreground hover:text-destructive"
               aria-label={`Uninstall ${manifest.name}`}
-              onClick={() => uninstallPlugin(manifest.id)}
+              onClick={remove}
             >
               <Trash2 className="h-3.5 w-3.5" />
             </Button>
@@ -229,22 +308,34 @@ function PluginCard({ plugin }: { plugin: InstalledPlugin }) {
         )}
         {errored && error && <p className="text-xs text-destructive">{error}</p>}
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-mono text-[10px] text-muted-foreground">{manifest.id}</span>
-          {counts.map((c) => (
-            <Badge key={c.label} variant="secondary" className="text-[9px]">
-              {c.n} {c.label}
-            </Badge>
-          ))}
+          <span className="font-mono text-[length:var(--zoc-text-label)] text-muted-foreground">
+            {manifest.id}
+          </span>
         </div>
-        {contributes.commands.length > 0 && (
-          <div className="text-[11px] text-muted-foreground">
-            Commands: {contributes.commands.map((c) => c.title).join(", ")}
-          </div>
-        )}
-        {contributes.views.length > 0 && (
-          <div className="text-[11px] text-muted-foreground">
-            Views: {contributes.views.map((v) => v.name).join(", ")}
-          </div>
+        {contributions.length > 0 && (
+          // One row per declared contribution, each carrying whether the host activated it and why
+          // (UR5.6). This replaced a "1 commands 1 views" count badge and a comma-separated list of
+          // titles, both of which read as an inventory of working features.
+          <ul className="space-y-1" data-zoc-contributions="">
+            {contributions.map((c) => (
+              <li
+                key={`${c.point}:${c.id}`}
+                data-zoc-contribution={c.id}
+                data-zoc-contribution-active={String(c.active)}
+                className="flex items-center gap-2 text-[length:var(--zoc-text-label)]"
+              >
+                <Badge
+                  variant={c.active ? "success" : "muted"}
+                  className="shrink-0 text-[length:var(--zoc-text-label)] uppercase"
+                >
+                  {c.active ? "Active" : "Inactive"}
+                </Badge>
+                <span className="shrink-0 text-muted-foreground">{c.point}</span>
+                <span className="min-w-0 shrink-0 truncate">{c.label}</span>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground">{c.detail}</span>
+              </li>
+            ))}
+          </ul>
         )}
       </CardContent>
     </Card>

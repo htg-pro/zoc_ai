@@ -8,6 +8,14 @@
  * role — because that is the fact R17.6 constrains and CSS cannot state. A contrast
  * threshold applies to a pair, and a stylesheet only ever declares one side of one.
  *
+ * **It is the app's pair table now, not the Chat_Surface's** (ui-rebuild UR5.7, task 7.6). The chat
+ * surface was simply the first to be rebuilt against these tokens; first run, the settings sections
+ * and the peek draw the same palette on backgrounds the chat surface never used — `--zoc-elev-1`
+ * with text on it, `--zoc-panel` with three text tiers on it — and those pairings are facts of the
+ * same kind. The file stays here because the property that measures it does, and moving both would
+ * be a rename for its own sake. `src/__tests__/surface-contrast.test.ts` is what stops the table
+ * from quietly omitting a token one of those surfaces has started to draw.
+ *
  * **Why the values are mirrored here at all.** The property test needs numbers, and a
  * jsdom environment resolves a custom property to the empty string unless the whole
  * cascade is loaded — so a test that read `getComputedStyle` would assert 4.5:1 against
@@ -134,6 +142,56 @@ const DARK_PAIRS: readonly TokenPair[] = [
     role: "body-text",
     usage: "nested-row metadata",
   },
+
+  // ── Body text the rebuilt surfaces added (task 7.6, UR5.7) ──────────
+  // Two backgrounds the Chat_Surface never put text on: `--zoc-elev-1` (the peek, and the
+  // suggestion cards on the chat home) and `--zoc-panel` (the first-run aside and the session
+  // rail, which carry three text tiers each). Same tokens, pairings nobody had measured.
+  {
+    foreground: "--zoc-text",
+    background: "--zoc-elev-1",
+    role: "body-text",
+    usage: "peek title bar, suggestion label on the chat home",
+  },
+  {
+    foreground: "--zoc-text",
+    background: "--zoc-row-bg",
+    role: "body-text",
+    usage: "the active first-run step, a hovered suggestion label",
+  },
+  {
+    foreground: "--zoc-text-secondary",
+    background: "--zoc-panel",
+    role: "body-text",
+    usage: "session-rail controls, first-run aside settled values",
+  },
+  {
+    foreground: "--zoc-text-muted",
+    background: "--zoc-panel",
+    role: "body-text",
+    usage: "first-run aside step labels, machine summary and footer note",
+  },
+  {
+    foreground: "--zoc-text-muted",
+    background: "--zoc-elev-1",
+    role: "body-text",
+    usage: "peek directory path, suggestion detail",
+  },
+  {
+    foreground: "--zoc-text-muted",
+    background: "--zoc-elev-2",
+    role: "body-text",
+    usage: "peek title-bar controls under the cursor",
+  },
+  {
+    foreground: "--zoc-ember",
+    background: "--zoc-bg",
+    role: "body-text",
+    // The strip's own background is a 10% tint of this same token over `--zoc-bg`, which is
+    // lighter than the base and therefore the tighter pair. Pinned separately, in
+    // `surface-contrast.test.ts`, because a composite is not a token and this table holds tokens.
+    usage: "browser-preview warning strip, a model that will not fit the machine",
+  },
   // `--zoc-text-faint` is deliberately absent from the body-text set. It measures below
   // 4.5:1 on every surface here, which is why design.md:3074 restricts it to non-text uses
   // and to ≥ 11 px semibold section labels — and why any faint text carrying meaning is
@@ -153,16 +211,40 @@ const DARK_PAIRS: readonly TokenPair[] = [
     usage: "brand mark, running-state indicator, agent-authored accent",
   },
   {
+    foreground: "--zoc-agent",
+    background: "--zoc-panel",
+    role: "boundary",
+    usage: "the mark in the first-run aside and the session-rail header",
+  },
+  {
     foreground: "--zoc-agent-strong",
     background: "--zoc-bg",
     role: "boundary",
     usage: "focus ring, mark gradient stop",
   },
   {
+    foreground: "--zoc-agent-strong",
+    background: "--zoc-elev-1",
+    role: "boundary",
+    usage: "peek dirty dot and focus ring, suggestion-card border under the cursor",
+  },
+  {
+    foreground: "--zoc-agent-strong",
+    background: "--zoc-panel",
+    role: "boundary",
+    usage: "the active first-run step's disc, session-rail focus ring",
+  },
+  {
     foreground: "--zoc-agent-soft",
     background: "--zoc-bg",
     role: "boundary",
     usage: "mark spark highlight, hover tint",
+  },
+  {
+    foreground: "--zoc-agent-soft",
+    background: "--zoc-row-bg",
+    role: "boundary",
+    usage: "the active first-run step's numeral, a hovered suggestion's arrow",
   },
   {
     foreground: "--zoc-ember",
@@ -179,14 +261,17 @@ const DARK_PAIRS: readonly TokenPair[] = [
   {
     foreground: "--zoc-success",
     background: "--zoc-bg",
-    role: "boundary",
-    usage: "completed, applied, pass",
+    // Both roles, so the stricter one is declared (task 7.6): first run writes "Imported 3
+    // session(s)" and "fits comfortably" in this colour, not just a tick. It clears 10.96:1.
+    role: "body-text",
+    usage: "completed, applied, pass — the glyph and the line of text beside it",
   },
   {
     foreground: "--zoc-error",
     background: "--zoc-bg",
-    role: "boundary",
-    usage: "error state and validation failure",
+    // Same call: the catalogue's "will not fit" line is text in this colour. 6.98:1.
+    role: "body-text",
+    usage: "error state, validation failure, a download the machine cannot hold",
   },
   {
     foreground: "--zoc-error",
@@ -237,6 +322,24 @@ const DARK_PAIRS: readonly TokenPair[] = [
     background: "--zoc-row-bg",
     role: "decorative",
     usage: "nested-row hairline — a separator, not an interactive boundary",
+  },
+  {
+    foreground: "--zoc-border",
+    background: "--zoc-panel",
+    role: "decorative",
+    usage: "first-run aside and session-rail edge — a separator, not an interactive boundary",
+  },
+  {
+    foreground: "--zoc-border",
+    background: "--zoc-elev-1",
+    role: "decorative",
+    usage: "peek edge and title-bar hairline, suggestion-card hairline",
+  },
+  {
+    foreground: "--zoc-border",
+    background: "--zoc-agent-strong",
+    role: "decorative",
+    usage: "the outline on Appearance's brand swatch — a specimen of the colour, not a control",
   },
 ];
 

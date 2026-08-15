@@ -756,4 +756,22 @@ export const RECEIPT: ApplyReceipt = {
     "Restore apps/frontend/src/features/chat/transcript-model.ts to checkpoint ckpt-4d19.",
   ],
   failure: "Transcript.tsx changed after the diff was produced.",
+  provenance: {
+    checkpoint_id: "ckpt-4d19",
+    run_id: "run-2026-08-11-4d19",
+    model_id: "qwen2.5-coder-7b",
+    conversation_mode: "plan",
+    prompt_hash: "sha256:9f62ce84c0bf43c2092f4867db63471d",
+    timestamp: "2026-08-11T12:04:23.000Z",
+    transcript_uri: "zoc://sessions/s-1/runs/run-2026-08-11-4d19",
+    files: [
+      {
+        path: "apps/frontend/src/features/chat/transcript-model.ts",
+        start_line: 41,
+        end_line: 68,
+        post_digest: "sha256:5138db4c",
+      },
+    ],
+    superseded: true,
+  },
 };

@@ -444,3 +444,99 @@ describe("apply-hunks request shaping", () => {
     expect(ABSENT_DIGEST).not.toMatch(/^sha256:/);
   });
 });
+
+describe("ui-rebuild UR2.5.1: the mutation call emits its diffs before the gate", () => {
+  /**
+   * The ordering *is* the requirement. A Diff_Part written after the gate resolves cannot inform the
+   * decision the gate is waiting on, and the review card would render hunks for a write that has
+   * already landed. So the gate here never resolves on its own: what is asserted is what exists while
+   * the user is still deciding.
+   */
+  function mutationWith(gateOpens: Promise<void>) {
+    const written: Array<{ planId: string; path: string; hunkIds: string[] }> = [];
+    const applied: string[] = [];
+    const client = clientWith((async () => {
+      applied.push("called");
+      return new Response(JSON.stringify({ plan_id: "p", applied: [], checkpoint_id: null }), {
+        status: 200,
+      });
+    }) as unknown as typeof fetch);
+
+    const list = buildToolDescriptors({
+      workspace: client,
+      sessionId: "sess_1",
+      runId: "run_1",
+      mode: "agent",
+      gated:
+        <A, R>(_name: string, _kind: ToolKind, execute: (args: A) => Promise<R>) =>
+        async (args: A) => {
+          await gateOpens;
+          return execute(args);
+        },
+      writeDiff: (part) => {
+        written.push({
+          planId: part.planId,
+          path: part.path,
+          hunkIds: part.hunks.map((hunk) => hunk.hunkId),
+        });
+      },
+    });
+
+    const mutation = list.find((descriptor) => descriptor.name === MUTATION_TOOL);
+    const execute = mutation?.tool?.execute as (args: unknown) => Promise<unknown>;
+    return { execute, written, applied };
+  }
+
+  it("writes one part per file while the decision is still pending", async () => {
+    let open = () => {};
+    const gateOpens = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const { execute, written, applied } = mutationWith(gateOpens);
+
+    const pending = execute({
+      planId: "plan_1",
+      files: [
+        { path: "a.ts", action: "modify", unifiedDiff: "@@ -1,1 +1,2 @@\n-a\n+b\n+c" },
+        { path: "to.ts", action: "rename", sourcePath: "from.ts", unifiedDiff: "" },
+      ],
+    });
+    // One microtask, so the emission's synchronous work is done and the gate's await has parked.
+    await Promise.resolve();
+
+    expect(written.map((part) => part.path)).toEqual(["a.ts", "to.ts"]);
+    expect(written[0]?.hunkIds).toHaveLength(1);
+    // The rename is emitted with no hunks rather than skipped, so its file-level decision exists.
+    expect(written[1]?.hunkIds).toEqual([]);
+    // And nothing has been written to the workspace yet, which is the half that makes the review real.
+    expect(applied).toEqual([]);
+
+    open();
+    await pending;
+    expect(applied).toEqual(["called"]);
+  });
+
+  it("stays callable with no writer behind it, for the catalogue route", async () => {
+    // `GET /v1/tools` builds a registry with no Run and therefore no writer. A required `writeDiff`
+    // would have made that route fabricate one.
+    const client = clientWith(
+      (async () =>
+        new Response(JSON.stringify({ plan_id: "p", applied: [], checkpoint_id: null }), {
+          status: 200,
+        })) as unknown as typeof fetch,
+    );
+    const list = buildToolDescriptors({
+      workspace: client,
+      sessionId: "sess_1",
+      mode: "agent",
+      gated: recordingGate().gate,
+    });
+    const mutation = list.find((descriptor) => descriptor.name === MUTATION_TOOL);
+    const execute = mutation?.tool?.execute as (args: unknown) => Promise<unknown>;
+    const result = (await execute({
+      planId: "plan_1",
+      files: [{ path: "a.ts", action: "modify", unifiedDiff: "@@ -1,1 +1,1 @@\n-a\n+b" }],
+    })) as Record<string, unknown>;
+    expect(result.ok).toBe(true);
+  });
+});

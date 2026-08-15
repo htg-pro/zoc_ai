@@ -69,6 +69,27 @@ if ! uv run --package zocai-gateway --with pyinstaller python3 scripts/bundle_si
   exit 1
 fi
 
+# 3b. llama.cpp engine -> the fourth externalBin (Model_Catalog R11.1, R13.3).
+# Must run before Tauri: its bundler resolves every externalBin up front and
+# aborts with "resource path ... doesn't exist" if the engine is missing. The
+# script is freshness-aware (keyed on the pinned submodule commit), so this is
+# a no-op rebuild when the engine is already current.
+echo "==> Building llama-server from the vendored submodule"
+if ! python3 scripts/build_llamacpp.py; then
+  cat >&2 <<EOF
+!! Building the vendored llama.cpp engine failed.
+!! A full release REQUIRES the engine: without it the app ships unable to run
+!! any model. Install CMake + a C++ toolchain (see \`make doctor\`), or run
+!! \`git submodule update --init\` if vendor/llama.cpp is empty.
+EOF
+  exit 1
+fi
+ENGINE_SRC="apps/desktop/binaries/llama-server-${TRIPLE}${HP_SUFFIX}"
+if [ ! -f "$ENGINE_SRC" ]; then
+  echo "!! Expected the engine at $ENGINE_SRC but it is missing." >&2
+  exit 1
+fi
+
 # 4. Tauri bundle (per-OS installers). FAIL HARD if the CLI is missing or
 # the build does not produce any installer artifacts — a release without
 # installers is a bug, not a soft warning.
@@ -121,9 +142,14 @@ elif [ -f target/release/zoc-studio-hotpath.exe ]; then
 fi
 
 # 5b. Linux: build a portable .tar.gz from the release binaries. Tauri v2 has
-# no built-in tar.gz target, so we pack the desktop binary + hotpath + the
-# bundled sidecar runtime into a single archive that runs without a package
-# manager.
+# no built-in tar.gz target, so we pack the desktop binary + hotpath + BOTH
+# sidecars (the Python Gateway `zoc-studio-agent` and the Node Agent_Runtime
+# `zoc-studio-agent-runtime`) into a single archive that runs without a
+# package manager. All three externalBin entries in tauri.conf.json must be
+# present here, or the packaged app fails with "failed to spawn agent
+# runtime: No such file or directory" the moment it tries to run Ask/Plan/
+# Agent, even though the .deb/.rpm bundles (built separately by Tauri itself)
+# are unaffected.
 if [ "$(uname -s)" = "Linux" ] && [ -f target/release/zoc-studio ]; then
   TARBALL="dist/installers/zoc-studio-${VERSION}-linux-x86_64.tar.gz"
   STAGE="$(mktemp -d)"
@@ -144,8 +170,20 @@ if [ "$(uname -s)" = "Linux" ] && [ -f target/release/zoc-studio ]; then
     exit 1
   fi
   cp -a "$SIDECAR_SRC" "${PKG_DIR}/bin/zoc-studio-agent${HP_SUFFIX}"
+  RUNTIME_SRC=""
+  if [ -f target/release/zoc-studio-agent-runtime${HP_SUFFIX} ]; then
+    RUNTIME_SRC="target/release/zoc-studio-agent-runtime${HP_SUFFIX}"
+  elif [ -f "apps/desktop/binaries/zoc-studio-agent-runtime-${TRIPLE}${HP_SUFFIX}" ]; then
+    RUNTIME_SRC="apps/desktop/binaries/zoc-studio-agent-runtime-${TRIPLE}${HP_SUFFIX}"
+  fi
+  if [ -z "$RUNTIME_SRC" ]; then
+    echo "!! Expected agent-runtime binary at target/release/zoc-studio-agent-runtime${HP_SUFFIX} or apps/desktop/binaries/zoc-studio-agent-runtime-${TRIPLE}${HP_SUFFIX}." >&2
+    exit 1
+  fi
+  cp -a "$RUNTIME_SRC" "${PKG_DIR}/bin/zoc-studio-agent-runtime${HP_SUFFIX}"
   chmod +x "${PKG_DIR}/bin/zoc-studio" \
     "${PKG_DIR}/bin/zoc-studio-agent${HP_SUFFIX}" \
+    "${PKG_DIR}/bin/zoc-studio-agent-runtime${HP_SUFFIX}" \
     "${PKG_DIR}/bin/zoc-studio-hotpath${HP_SUFFIX}" 2>/dev/null || true
   # Each executable is already present under bin/. Do not duplicate the staged
   # externalBin directory: it doubles the compressed payload and can exceed

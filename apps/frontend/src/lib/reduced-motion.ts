@@ -26,6 +26,8 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import type { TargetAndTransition, Transition } from "motion/react";
 
+import { getReduceMotion, resolveReducedMotion, subscribeSettings } from "./settings";
+
 /** Continuous/looping animation tokens defined by the Motion_System (R6.1). */
 export type MotionToken =
   | "pulse-dot"
@@ -157,17 +159,29 @@ const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 /** React hook mirroring the OS reduced-motion preference. */
 export function useReducedMotion(): boolean {
   const [reduced, setReduced] = useState<boolean>(() => {
-    if (typeof window === "undefined" || !window.matchMedia) return false;
-    return window.matchMedia(REDUCED_MOTION_QUERY).matches;
+    const system =
+      typeof window === "undefined" || !window.matchMedia
+        ? false
+        : window.matchMedia(REDUCED_MOTION_QUERY).matches;
+    return resolveReducedMotion(getReduceMotion(), system);
   });
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
     const mql = window.matchMedia(REDUCED_MOTION_QUERY);
-    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches);
-    setReduced(mql.matches);
-    mql.addEventListener?.("change", onChange);
-    return () => mql.removeEventListener?.("change", onChange);
+    // One resolver for both inputs (ui-rebuild UR4.6): the OS query and the user's own setting.
+    // Recomputed from both on either change, rather than each writing its own half of the state —
+    // two writers would make the result depend on which event arrived last.
+    const apply = () => {
+      setReduced(resolveReducedMotion(getReduceMotion(), mql.matches));
+    };
+    apply();
+    mql.addEventListener?.("change", apply);
+    const unsubscribe = subscribeSettings(apply);
+    return () => {
+      mql.removeEventListener?.("change", apply);
+      unsubscribe();
+    };
   }, []);
 
   return reduced;

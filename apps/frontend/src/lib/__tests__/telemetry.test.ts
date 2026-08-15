@@ -6,6 +6,7 @@ const bridge = vi.hoisted(() => ({
   telemetryEvent: vi.fn(),
   telemetryStats: vi.fn(),
   telemetryDrain: vi.fn(),
+  offlineStatus: vi.fn(),
 }));
 
 vi.mock("../tauri-bridge", () => bridge);
@@ -35,6 +36,15 @@ beforeEach(() => {
     path: "",
   });
   bridge.telemetryDrain.mockResolvedValue([]);
+  // The whole module mock replaces `../tauri-bridge`, so a binding it omits is `undefined` and
+  // `flushTelemetry`'s catch-all turns the TypeError into a silent 0 — a green suite for a
+  // function that never ran. Every binding `telemetry.ts` imports has to appear above.
+  bridge.offlineStatus.mockResolvedValue({
+    enabled: false,
+    enforced_by_env: false,
+    allow_list: [],
+    blocked_categories: [],
+  });
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
 });
 
@@ -140,6 +150,33 @@ describe("flushTelemetry", () => {
     expect(JSON.parse(init.body)).toEqual({
       events: [{ kind: "app_start" }, { kind: "crash" }],
     });
+  });
+
+  /**
+   * The Offline_Gate outranks consent and the threshold (ui-rebuild UR8).
+   *
+   * Asserted on the branch that would otherwise upload — opted in, over threshold, a non-empty
+   * batch — because that is the only state in which the gate is the reason nothing was sent. It also
+   * has to hold *before* the drain: draining and then refusing to post would discard the events.
+   */
+  it("sends nothing while offline mode is on, and does not drain the batch", async () => {
+    bridge.telemetryStats.mockResolvedValue({
+      opted_in: true,
+      events: UPLOAD_THRESHOLD + 1,
+      bytes: 1,
+      path: "p",
+    });
+    bridge.telemetryDrain.mockResolvedValue([{ kind: "app_start" }]);
+    bridge.offlineStatus.mockResolvedValue({
+      enabled: true,
+      enforced_by_env: false,
+      allow_list: [],
+      blocked_categories: ["telemetry"],
+    });
+
+    expect(await flushTelemetry()).toBe(0);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(bridge.telemetryDrain).not.toHaveBeenCalled();
   });
 
   it("fails silently when the collector is unreachable", async () => {

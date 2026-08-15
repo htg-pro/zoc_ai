@@ -30,6 +30,8 @@ const APP_DESCRIPTION =
   "edits, and verifies changes directly in your workspace. It ships as a Tauri v2 " +
   "desktop binary with a bundled FastAPI sidecar, and runs entirely on your machine.";
 const REPO_URL = "https://github.com/htg-pro/zoc_ai";
+// R9.3 — the vendored engine is credited in-app, not only in THIRD_PARTY_LICENSES.
+const LLAMA_CPP_URL = "https://github.com/ggml-org/llama.cpp";
 const IDENTIFIER = "ai.zoc.studio";
 const COPYRIGHT = "\u00A9 2026 Zoc AI contributors";
 
@@ -91,6 +93,27 @@ export function AboutSection() {
       </Card>
 
       <UpdatesCard />
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Open source</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-sm text-muted-foreground">
+            Local inference is powered by{" "}
+            <a
+              href={LLAMA_CPP_URL}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="font-medium text-foreground underline underline-offset-2"
+            >
+              llama.cpp
+            </a>{" "}
+            by ggml-org, built from vendored source and bundled with this app. Licensed under the
+            MIT License; the full text ships in <code>THIRD_PARTY_LICENSES</code>.
+          </p>
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

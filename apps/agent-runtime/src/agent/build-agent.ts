@@ -564,6 +564,13 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
   // Filled by the tool wrapper, read by the stream boundary two blocks down. One per Run,
   // because a `toolCallId` is only unique within one.
   const rejectedInputs = new Set<string>();
+  /**
+   * When each tool call's input completed, so its settlement can carry a duration (R9.2).
+   *
+   * One per Run, for the same reason as `rejectedInputs`: a `toolCallId` is only unique within
+   * one. Entries are removed as they settle, so a Run with many calls does not accumulate them.
+   */
+  const toolStartedAt = new Map<string, number>();
   const totals: UsageTotals = {
     inputTokens: 0,
     outputTokens: 0,
@@ -762,7 +769,15 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
             if (enriched.type === "text-delta" || enriched.type === "reasoning-delta") {
               rate.observeDelta(estimateTokens(enriched.delta));
             }
-            if (enriched.type === "tool-input-available") rate.pause();
+            if (enriched.type === "tool-input-available") {
+              rate.pause();
+              const id = (enriched as { toolCallId?: unknown }).toolCallId;
+              // R9.2 asks every tool row to state its duration, and the runtime is the only thing
+              // that can measure it — the renderer defaults to `0` when nobody does, which is why
+              // every row read `0ms`. `tool-input-available` is the start because that is when the
+              // input is complete and `execute` runs, matching `RunDriver`'s in-flight marker.
+              if (typeof id === "string") toolStartedAt.set(id, now().getTime());
+            }
             if (
               enriched.type === "tool-output-available" ||
               enriched.type === "tool-output-error" ||
@@ -776,7 +791,39 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
               streamError = caught.error;
               continue;
             }
-            writer.write(codedToolError(enriched, rejectedInputs, searchToolCalls));
+            writer.write(
+              withToolDuration(
+                codedToolError(enriched, rejectedInputs, searchToolCalls),
+                toolStartedAt,
+                now,
+              ),
+            );
+            // R11.3 makes the completion tool's *missing* `execute` the terminal signal, so the SDK
+            // has nothing to run and emits no output for it — and the renderer reads "no output" as
+            // `running`, leaving every finished Run with its last row spinning. The call is complete
+            // the moment its input is, since there was never anything to wait for, so the
+            // settlement is written here: after this step the loop stops, and the terminal
+            // lifecycle shuts `SeqFraming` on anything written later.
+            if (
+              enriched.type === "tool-input-available" &&
+              (enriched as { toolName?: unknown }).toolName === COMPLETION_TOOL
+            ) {
+              const toolCallId = (enriched as { toolCallId?: unknown }).toolCallId;
+              if (typeof toolCallId === "string") {
+                rate.resume();
+                writer.write(
+                  withToolDuration(
+                    {
+                      type: "tool-output-available",
+                      toolCallId,
+                      output: { ok: true },
+                    } as ZocUIChunk,
+                    toolStartedAt,
+                    now,
+                  ),
+                );
+              }
+            }
           }
 
           try {
@@ -884,6 +931,52 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
   });
 
   return assembled.pipeThrough(privatiseChunks());
+}
+
+/**
+ * Stamp a settling tool chunk with how long its call took (R9.2).
+ *
+ * The renderer wants a duration on every tool row and has no way to derive one — it sees parts,
+ * not a clock, so `transcript-model.ts` falls back to `0` and every row read `0ms`. The interval
+ * measured is `tool-input-available` → settlement, which is the span in which `execute` ran.
+ *
+ * Merged into `providerMetadata.zoc` rather than set on it, because `codedToolError` has already
+ * put the error taxonomy there and this runs after it. A chunk with no recorded start — a
+ * settlement whose input chunk never arrived — is passed through untouched rather than stamped
+ * with a duration measured from nothing.
+ */
+function withToolDuration(
+  chunk: ZocUIChunk,
+  startedAt: Map<string, number>,
+  now: () => Date,
+): ZocUIChunk {
+  if (
+    chunk.type !== "tool-output-available" &&
+    chunk.type !== "tool-output-error" &&
+    chunk.type !== "tool-output-denied"
+  ) {
+    return chunk;
+  }
+  const toolCallId = (chunk as { toolCallId?: unknown }).toolCallId;
+  if (typeof toolCallId !== "string") return chunk;
+  const start = startedAt.get(toolCallId);
+  if (start === undefined) return chunk;
+  startedAt.delete(toolCallId);
+
+  const existing = (chunk as { providerMetadata?: Record<string, unknown> }).providerMetadata;
+  const existingZoc =
+    typeof existing?.zoc === "object" && existing.zoc !== null
+      ? (existing.zoc as Record<string, unknown>)
+      : {};
+  return {
+    ...chunk,
+    providerMetadata: {
+      ...existing,
+      // Never negative: an injected clock that steps backwards is a test's business, not a
+      // duration the surface should render as a negative number of milliseconds.
+      zoc: { ...existingZoc, durationMs: Math.max(0, now().getTime() - start) },
+    },
+  } as ZocUIChunk;
 }
 
 /**

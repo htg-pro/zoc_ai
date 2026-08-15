@@ -15,6 +15,11 @@
  * `/health` is the single exception and it is enumerated here rather than
  * decided at the call site: Desktop_Core's supervisor poll runs before the
  * token has been distributed, and a liveness probe leaks nothing.
+ *
+ * The origin allow-list below is the third check, and it is a browser-side one:
+ * the renderer that talks to this process is a *cross-origin* caller, so without
+ * CORS headers the webview rejects every response before the page can read it —
+ * readiness probe included.
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -100,6 +105,53 @@ export function isLoopbackPeer(peer: string | undefined): boolean {
   return LOOPBACK_PEERS.has(peer ?? "");
 }
 
+/**
+ * Origins the desktop surface can present.
+ *
+ * `tauri://localhost` is the packaged webview on Linux and macOS,
+ * `http(s)://tauri.localhost` is Windows, and the `localhost`/`127.0.0.1` forms
+ * are the Vite dev server. Copied deliberately from the Python gateway's
+ * `allow_origin_regex`, which is the same list for the same reason — two
+ * loopback services fronting one webview should not disagree about who it is.
+ *
+ * Reflected against an allow-list rather than answered with `*`: any page the
+ * user happens to open can issue a cross-origin request to `127.0.0.1`, and `*`
+ * would let it read the reply. It still could not authenticate — every route but
+ * `/health` needs the launch token — but not handing out the liveness answer, or
+ * the shape of the refusals, costs one regex.
+ */
+const ALLOWED_ORIGIN =
+  /^(https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?|tauri:\/\/localhost|https?:\/\/tauri\.localhost)$/;
+
+/**
+ * CORS response headers for one request, or none when the origin is not ours.
+ *
+ * Returned as a map rather than written here, so the single funnel in `main.ts`
+ * owns every header this process emits and no route can forget them.
+ */
+export function corsHeaders(req: Pick<IncomingMessage, "headers">): Record<string, string> {
+  const origin = req.headers.origin;
+  if (origin === undefined || !ALLOWED_ORIGIN.test(origin)) return {};
+
+  // Echoed back rather than fixed to one string: the allow-list has several
+  // members and a response may not name more than one of them.
+  const requested = req.headers["access-control-request-headers"];
+  return {
+    "access-control-allow-origin": origin,
+    // The body varies by origin, so a cache must not serve one origin's
+    // response to another.
+    vary: "origin",
+    "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
+    "access-control-allow-headers":
+      typeof requested === "string" && requested.length > 0
+        ? requested
+        : "authorization, content-type",
+    // Ten minutes of preflight caching. A Run makes several requests and the
+    // preflight is pure overhead on each of them.
+    "access-control-max-age": "600",
+  };
+}
+
 export interface AdmissionConfig {
   /** The per-launch token Desktop_Core generated and passed in the env. */
   readonly token: string;
@@ -122,13 +174,24 @@ export function createAdmission(config: AdmissionConfig) {
   }
 
   return function admit(
-    req: Pick<IncomingMessage, "headers" | "url"> & { socket?: { remoteAddress?: string } },
+    req: Pick<IncomingMessage, "headers" | "url" | "method"> & {
+      socket?: { remoteAddress?: string };
+    },
   ): AdmitResult {
     // R3.6 first — see the module comment for why the order is load-bearing.
     // A request with no socket to read a peer from is refused rather than
     // waved through: the unknown case belongs on the closed side.
     if (!isLoopbackPeer(req.socket?.remoteAddress)) {
       return { ok: false, status: 403, code: ErrorCode.REMOTE_REFUSED };
+    }
+
+    // A CORS preflight is minted by the browser, and the spec forbids it from
+    // carrying the `Authorization` header — so a token check here refuses every
+    // preflight, and with it every real request sitting behind one. Admitted
+    // after the loopback check and answered by `createRequestListener` without
+    // ever reaching a route, so all it can disclose is the CORS policy itself.
+    if (req.method === "OPTIONS") {
+      return ADMITTED;
     }
 
     if (UNAUTHENTICATED_PATHS.has(requestPath(req.url))) {

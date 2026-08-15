@@ -31,6 +31,7 @@
  */
 
 import type { HunkAction, PlanPart } from "@zoc-studio/shared-types";
+import type { ProvenanceRecord } from "@/lib/tauri-bridge";
 
 export interface AppliedFile {
   readonly path: string;
@@ -66,6 +67,8 @@ export interface ApplyReceipt {
   readonly rollbackActions: readonly string[];
   /** The failure's own sentence, when there was one. */
   readonly failure: string | null;
+  /** Desktop_Core's durable local lineage for this apply. Absent while an older runtime has none. */
+  readonly provenance?: ProvenanceRecord | null;
 }
 
 /** What rolling back one file does, in the words the control uses. */
@@ -99,7 +102,11 @@ function pluralFiles(count: number): string {
  * about the failure. Order is apply order for the same reason rollback replays in reverse — a receipt
  * sorted by path would lose the sequence the checkpoint has to undo.
  */
-export function applyReceiptOf(plan: PlanPart, outcome: ApplyOutcome): ApplyReceipt {
+export function applyReceiptOf(
+  plan: PlanPart,
+  outcome: ApplyOutcome,
+  provenance?: ProvenanceRecord | null,
+): ApplyReceipt {
   const declared = new Map(plan.files.map((file) => [file.path, file]));
 
   const files: AppliedFile[] = outcome.appliedPaths.map((path) => {
@@ -136,6 +143,7 @@ export function applyReceiptOf(plan: PlanPart, outcome: ApplyOutcome): ApplyRece
     summary,
     rollbackActions: files.map(rollbackPhraseOf),
     failure: failed ? (outcome.error?.message ?? "The apply failed.") : null,
+    ...(provenance === undefined ? {} : { provenance }),
   };
 }
 

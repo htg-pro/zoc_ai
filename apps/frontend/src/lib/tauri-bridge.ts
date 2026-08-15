@@ -86,6 +86,15 @@ export interface DesktopConfig {
    * and write it through `localModelsSet`, which is the pair that owns it.
    */
   local_models?: unknown[];
+  /**
+   * May the model catalog reach Hugging Face? (doc/requirements.md R8.2)
+   *
+   * Defaults to `false` for the first release (design §11) — a "local-first"
+   * app should not make its first outbound request because someone opened
+   * Settings. Unlike `local_models`, this one **is** written through
+   * `desktopConfigSet`: the Settings page is its only writer.
+   */
+  catalog_enabled?: boolean;
 }
 
 export interface LegacyDetection {
@@ -119,6 +128,56 @@ export interface ApplyTransactionResult {
   deleted: number;
   checkpoint: string | null;
   checkpoint_error: string | null;
+}
+
+// ── Local code provenance (ui-rebuild UR7) ────────────────────────────────
+
+export interface ProvenanceFile {
+  path: string;
+  start_line: number;
+  end_line: number;
+  post_digest: string;
+}
+
+/** One append-only apply record persisted by Desktop_Core under the active workspace's `.zoc/`. */
+export interface ProvenanceRecord {
+  checkpoint_id: string;
+  run_id: string;
+  model_id: string;
+  conversation_mode: "ask" | "plan" | "agent";
+  prompt_hash: string;
+  timestamp: string;
+  transcript_uri: string;
+  files: ProvenanceFile[];
+  /** True when the recorded post-apply digest no longer matches the file on disk. */
+  superseded: boolean;
+}
+
+export interface ProvenanceQuery {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface ProvenanceReport {
+  path: string;
+  records: number;
+}
+
+/** The central Desktop_Core network policy after settings and the environment are resolved. */
+export interface OfflineStatus {
+  enabled: boolean;
+  enforced_by_env: boolean;
+  allow_list: string[];
+  blocked_categories: string[];
+}
+
+/** Metadata returned by Desktop_Core's guarded updater check. */
+export interface DesktopUpdate {
+  version: string;
+  currentVersion: string;
+  notes: string | null;
+  date: string | null;
 }
 
 /** Payload emitted by the Rust watcher on `fs://changed`: a list of
@@ -640,6 +699,48 @@ export async function gitBlame(path: string): Promise<BlameLine[]> {
   return (await callOrNull<BlameLine[]>("git_blame", { path })) ?? [];
 }
 
+// ── Isolated Runs (ui-rebuild UR9.3, UR9.4, UR9.7) ────────────────────────
+
+/** One isolated Run's checkout, as `worktree_create` reports it. */
+export interface Isolation {
+  runId: string;
+  root: string;
+  branch: string | null;
+  base: string | null;
+  isolated: boolean;
+  reason: string | null;
+}
+
+/**
+ * What merging an isolated Run back did — or refused to do.
+ *
+ * `staged` is deliberately not `committed`: the review ends with the change in the
+ * index and the commit message still the user's to write. `conflicts` names the paths
+ * and means the merge was aborted, so the main checkout is exactly as it was (UR9.7).
+ */
+export type MergeOutcome =
+  | { outcome: "nothing" }
+  | { outcome: "staged"; paths: string[] }
+  | { outcome: "conflicts"; paths: string[] };
+
+/**
+ * `callOrThrow`, because "" is a *legitimate* answer here — an isolated Run that changed nothing —
+ * and swallowing the failure would render a failed read as that, in front of a Merge back control
+ * (UR9.3). The review names the rejection instead and still offers keep and abandon.
+ */
+export async function worktreeDiff(runId: string): Promise<string> {
+  return callOrThrow<string>("worktree_diff", { runId });
+}
+
+/** `callOrThrow`, because a merge that silently did nothing is the worst answer here. */
+export async function worktreeMerge(runId: string): Promise<MergeOutcome> {
+  return callOrThrow<MergeOutcome>("worktree_merge", { runId });
+}
+
+export async function worktreeRemove(runId: string): Promise<void> {
+  await callOrThrow<void>("worktree_remove", { runId });
+}
+
 // ── Validation checks (Phase 5) ───────────────────────────────────────────
 
 export interface CheckResult {
@@ -778,6 +879,76 @@ export async function applyTransaction(
   });
 }
 
+/**
+ * Query local provenance by path, optionally narrowed to an inclusive line range.
+ *
+ * Throws rather than degrading to `[]`: "no Run wrote this line" and "the ledger could not be
+ * read" are different facts, and a provenance surface that shows the second as the first is
+ * lying about history. The caller decides how to say so (`provenance-lens.ts`).
+ */
+export async function provenanceQuery(query: ProvenanceQuery): Promise<ProvenanceRecord[]> {
+  return callOrThrow<ProvenanceRecord[]>("provenance_query", {
+    query: {
+      path: query.path,
+      ...(query.startLine === undefined ? {} : { start_line: query.startLine }),
+      ...(query.endLine === undefined ? {} : { end_line: query.endLine }),
+    },
+  });
+}
+
+/** Ask Desktop_Core to write a local Markdown report under `<workspace>/.zoc/`. */
+export async function provenanceExport(args: { path?: string } = {}): Promise<ProvenanceReport> {
+  return callOrThrow<ProvenanceReport>("provenance_export", {
+    args: args.path === undefined ? {} : { path: args.path },
+  });
+}
+
+/** Build, but do not apply, the optional commit trailer for one Run. */
+export async function provenanceCommitTrailer(runId: string): Promise<{ trailer: string }> {
+  return callOrThrow<{ trailer: string }>("provenance_commit_trailer", {
+    run_id: runId,
+  });
+}
+
+/** Read the effective network policy; this is the inspectable claim, not only the user's toggle. */
+export async function offlineStatus(): Promise<OfflineStatus> {
+  return (
+    (await callOrNull<OfflineStatus>("offline_status")) ?? {
+      enabled: false,
+      enforced_by_env: false,
+      allow_list: [],
+      blocked_categories: [],
+    }
+  );
+}
+
+/** Change user-controlled offline mode. Environment enforcement may reject or ignore this request. */
+export async function offlineSet(enabled: boolean): Promise<OfflineStatus> {
+  return callOrThrow<OfflineStatus>("offline_set", { enabled });
+}
+
+/** Ask Desktop_Core's central gate whether this exact destination is currently allowed. */
+export async function networkCheck(url: string): Promise<boolean> {
+  const b = await bindings();
+  if (!b) return true;
+  try {
+    await b.invoke<void>("network_check", { url });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Check for an update through the Rust-owned, NetGuard-protected updater. */
+export async function updaterCheck(): Promise<DesktopUpdate | null> {
+  return callOrNull<DesktopUpdate>("updater_check");
+}
+
+/** Download and install the pending update through the same Rust boundary. */
+export async function updaterInstall(): Promise<void> {
+  return callOrThrow<void>("updater_install");
+}
+
 export async function desktopConfigGet(): Promise<DesktopConfig> {
   return (
     (await callOrNull<DesktopConfig>("desktop_config_get")) ?? {
@@ -811,6 +982,32 @@ export async function localModelsGet(): Promise<unknown[] | null> {
 /** Replace the stored list, returning what Desktop_Core wrote, or `null` outside the shell. */
 export async function localModelsSet(models: readonly unknown[]): Promise<unknown[] | null> {
   return callOrNull<unknown[]>("local_models_set", { models });
+}
+
+// ── Settings scopes on disk (ui-rebuild UR4.1, UR4.3, UR4.4) ───────────────
+//
+// One pair for both scopes: the renderer's operation is the same either way — read
+// a whole scope, write a whole scope — and *which store answers* is deliberately
+// the Rust side's business. `user` is a field in `desktop.json`; `workspace` is the
+// project's own `.zoc/settings.json`, which is what lets the gateway read it.
+//
+// Shapes stay `Record<string, unknown>` here for the reason the model list stays
+// `unknown[]`: `lib/settings.ts` owns `SETTINGS_REGISTRY` and re-validates every
+// value against it, so the bridge has no second copy of the schema to keep in step.
+
+/** The stored scope, or `null` outside the desktop shell. */
+export async function settingsScopeGet(
+  scope: "user" | "workspace",
+): Promise<Record<string, unknown> | null> {
+  return callOrNull<Record<string, unknown>>("settings_scope_get", { scope });
+}
+
+/** Replace a scope, returning what Desktop_Core wrote, or `null` when it could not. */
+export async function settingsScopeSet(
+  scope: "user" | "workspace",
+  values: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> {
+  return callOrNull<Record<string, unknown>>("settings_scope_set", { scope, values });
 }
 
 export async function legacyDetect(): Promise<LegacyDetection> {

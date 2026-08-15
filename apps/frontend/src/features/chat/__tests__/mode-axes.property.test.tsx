@@ -96,25 +96,33 @@ function Harness({ initial }: { initial: PermissionMode }) {
 const el = (selector: string): HTMLElement | null => document.querySelector<HTMLElement>(selector);
 
 /**
- * Press a Radix `Tabs` trigger.
+ * Press an item inside an open popover menu.
  *
- * `mouseDown`, not `click`: Radix activates a tab on `onMouseDown` with button 0, so a bare `click` event
- * leaves the value untouched — which reads in a failure as "the control ignored the selection" and sent me
- * looking at the wrong component once already. Both controls share the primitive (22.2), so both are
- * pressed the same way.
+ * Both controls share the trigger-plus-popover pattern (22.2): a plain `click` opens the trigger and
+ * selects a `menuitemradio`, so both are pressed the same way.
  */
 const press = (item: HTMLElement): void => {
-  fireEvent.mouseDown(item, { button: 0, ctrlKey: false });
+  fireEvent.click(item);
 };
 
 const selectConversation = (mode: ConversationMode): void => {
-  const item = el(`[data-zoc-mode-item="${mode}"]`);
+  const trigger = el('[aria-haspopup="menu"][data-zoc-mode-item]');
+  expect(trigger, "the composer offers no Conversation_Mode trigger").not.toBeNull();
+  fireEvent.click(trigger as HTMLElement);
+  const item = document.querySelector<HTMLElement>(
+    `[role="menuitemradio"][data-zoc-mode-item="${mode}"]`,
+  );
   expect(item, `the composer offers no Conversation_Mode "${mode}"`).not.toBeNull();
   press(item as HTMLElement);
 };
 
 const selectPermission = (mode: PermissionMode): void => {
-  const item = el(`[data-zoc-approval-item="${mode}"]`);
+  const trigger = el('[aria-haspopup="menu"][data-zoc-approval-item]');
+  expect(trigger, "the header offers no Permission_Mode trigger").not.toBeNull();
+  fireEvent.click(trigger as HTMLElement);
+  const item = document.querySelector<HTMLElement>(
+    `[role="menuitemradio"][data-zoc-approval-item="${mode}"]`,
+  );
   expect(item, `the header offers no Permission_Mode "${mode}"`).not.toBeNull();
   press(item as HTMLElement);
 };

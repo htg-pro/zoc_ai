@@ -33,6 +33,7 @@ def _isolate_desktop_config(
         lambda: isolated,
     )
     monkeypatch.delenv("ZOC_STUDIO_WORKSPACE", raising=False)
+    monkeypatch.delenv("ZOC_OFFLINE", raising=False)
 
 
 @pytest.fixture(autouse=True)

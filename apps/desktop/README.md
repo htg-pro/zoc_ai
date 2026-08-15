@@ -5,10 +5,86 @@ built frontend in prod. On launch it spawns the FastAPI agent sidecar via the
 shell plugin, reads `ZOC_STUDIO_AGENT_PORT=<n>` from stdout, and exposes the
 port to the frontend via the `agent_port` Tauri command.
 
-## Sidecar binary
+## Sidecar binaries
 
-`tauri.conf.json` declares `binaries/zoc-studio-agent` as an external bin.
-The packaging phase (Phase 5) is responsible for producing a PyInstaller (or
-equivalent) single-file build of `services/agent` and placing it at
-`apps/desktop/binaries/zoc-studio-agent-<triple>`. During dev the same
-sidecar can be run manually via `pnpm dev:agent`.
+`tauri.conf.json` declares the Python Gateway, the Node Agent_Runtime, the Rust
+hotpath, and `llama-server` as external bins. The packaging phase produces one
+native binary for each and places it at `apps/desktop/binaries/<name>-<triple>`.
+During dev, `pnpm dev` runs `scripts/stage_dev_binaries.py` so all four launch
+artifacts exist before Tauri starts; `pnpm dev:agent` remains available for
+running the Gateway manually.
+
+## Bundled inference engine (llama.cpp)
+
+`llama-server` is built from source pinned at `vendor/llama.cpp` (a submodule)
+by `scripts/build_llamacpp.py`, which `stage_dev_binaries.py` calls last. A
+clean checkout plus `make dev` therefore yields a working local engine with no
+manual llama.cpp install.
+
+Freshness is keyed on the **pinned submodule commit**, recorded next to the
+staged binary as `llama-server-<triple>.commit` — not on mtime, because
+`git submodule update` rewrites every file's mtime while leaving the code
+identical, which would rebuild a 200k-line C++ tree on every checkout.
+
+At runtime `llama_server.rs` resolves the binary beside the app executable
+first (the bundled sidecar; Tauri strips the triple on install) and falls back
+to `llama-server` on `PATH`. Which path was taken is logged and appears in the
+in-app log tail, so a spawn failure names the reason.
+
+**Acceleration:** Metal is enabled on macOS (`GGML_METAL`, kernels embedded);
+every other platform builds CPU-only. Builds are portable by default —
+`GGML_NATIVE=OFF`, because upstream's standalone default of `-march=native`
+produces a binary that SIGILLs on any user CPU lacking those instructions. For
+a faster local-only build, set `ZOC_LLAMACPP_NATIVE=1`.
+
+**Toolchain:** CMake is required; Ninja is optional (CMake falls back to
+Make/MSBuild, just slower). `make doctor` reports both plus the pinned commit.
+
+## Model catalog (Hugging Face)
+
+`model_catalog.rs` backs Settings → Models → Browse catalog: search Hugging
+Face for GGUF repos, download a quantization, and register it as an ordinary
+local model. It is the only part of the app that talks to Hugging Face.
+
+**Off by default.** `catalog_enabled` in `~/.zoc-studio/desktop.json` ships
+`false`, and every network-touching command refuses with `{"kind":"disabled"}`
+before a URL is constructed — so a user who never enables it makes no requests
+to huggingface.co. The switch is on the Installed tab.
+
+Downloads land in `~/.zoc-studio/models/<owner>__<repo>/<filename>`, streamed to
+a `.part` file and renamed only after the size check passes, so an interrupted
+download can never be mistaken for a usable model. A `.part.json` sidecar beside
+it records the expected total and the `ETag`/`Last-Modified` the server sent,
+which is what makes resume safe: the `Range` response's validators are compared
+against the sidecar's before a byte is appended, and a mismatch discards the
+prefix and restarts from zero rather than splicing two different files together.
+A `200` answer to a ranged request restarts too — a server that ignores `Range`
+sends the whole body, and appending that would duplicate the prefix. Two
+downloads stream at a time; the rest queue.
+
+Deletion (`model_catalog_delete_weights`) is confined to that models root by
+canonicalizing both paths and comparing prefixes, after resolving symlinks —
+a model registered by hand from elsewhere on disk is only forgotten, never
+deleted. A file `llama-server` currently holds open is refused; disconnect it
+first.
+
+Fit badges are estimates from file size against total RAM/VRAM, not a trial
+load. When hardware can't be measured, no badge renders rather than a guess.
+
+Gated repos are listed and marked, with the download action disabled: v1 sends
+no auth token, so a gated download would 401 after the user waited for it.
+
+### Bumping the llama.cpp version
+
+```sh
+git submodule update --remote vendor/llama.cpp   # or: checkout a tag inside it
+cd vendor/llama.cpp && git checkout b<NNNNN> && cd -
+git add vendor/llama.cpp                          # stages the new gitlink only
+make dev                                          # commit changed -> rebuilds
+```
+
+The commit is the only thing that changes in the diff — one line. Review the
+upstream range before staging it, then verify `make dev` produces a working
+`llama-server` and the app reaches `Ready` before committing. Check upstream's
+release notes for CMake option renames; the flags live in
+`scripts/build_llamacpp.py`.

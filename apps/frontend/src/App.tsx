@@ -9,6 +9,8 @@ import { useApp } from "@/lib/store";
 import { getPlugins } from "@/lib/plugins";
 import { createDefaultPluginSandbox, initPluginRuntime } from "@/lib/plugin-runtime";
 import { migrateSecretShadow } from "@/lib/secure-store";
+import { hydrateLocalModels } from "@/lib/local-models";
+import { hydrateSettings } from "@/lib/settings";
 import { desktopConfigGet, isTauri, setWorkspaceRoot } from "@/lib/tauri-bridge";
 import { startTelemetry, track } from "@/lib/telemetry";
 import { setTrustWorkspace } from "@/lib/trust";
@@ -19,6 +21,9 @@ export function App() {
   const initLlamaCppStatus = useApp((s) => s.initLlamaCppStatus);
   const applyEffectiveSettings = useApp((s) => s.applyEffectiveSettings);
   const workspaceRoot = useApp((s) => s.workspaceRoot);
+  // UR3.9: setup can be re-run from Settings. One wizard, mounted for either reason.
+  const firstRunOpen = useApp((s) => s.firstRunOpen);
+  const setFirstRunOpen = useApp((s) => s.setFirstRunOpen);
   const viewer = currentViewerContext();
 
   useEffect(() => {
@@ -41,6 +46,14 @@ export function App() {
   useEffect(() => {
     if (viewer.readOnly) return;
     void (async () => {
+      // UR4.1: both persisted stores are on disk, and both are read through a
+      // synchronous cache that cannot await — so boot reconciles them. First,
+      // before anything renders a value: settings decide the editor and the
+      // conversation mode, and the models list decides what the picker offers.
+      // Without these two calls the durable copy is write-only and a cleared
+      // `localStorage` silently loses both.
+      if (await hydrateSettings()) applyEffectiveSettings({ includeMode: true });
+      await hydrateLocalModels().catch(() => undefined);
       // R14.3: empty the `localStorage` secret shadow into the three-tier vault
       // before anything reads a provider key. First, so a Run that starts
       // immediately after boot resolves its key from the vault rather than from
@@ -73,7 +86,7 @@ export function App() {
       // show a "loading / loaded / error" badge without polling.
       void initLlamaCppStatus();
     })();
-  }, [loadSessions, initLlamaCppStatus, viewer.readOnly]);
+  }, [loadSessions, initLlamaCppStatus, applyEffectiveSettings, viewer.readOnly]);
 
   return (
     <TooltipProvider delayDuration={150}>
@@ -92,8 +105,13 @@ export function App() {
       ) : (
         <Shell />
       )}
-      {!viewer.readOnly && needsOnboarding && (
-        <OnboardingWizard onComplete={() => setNeedsOnboarding(false)} />
+      {!viewer.readOnly && (needsOnboarding || firstRunOpen) && (
+        <OnboardingWizard
+          onComplete={() => {
+            setNeedsOnboarding(false);
+            setFirstRunOpen(false);
+          }}
+        />
       )}
     </TooltipProvider>
   );

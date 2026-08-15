@@ -55,6 +55,17 @@ export interface WorkspaceClientOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+export interface OfflineStatus {
+  readonly enabled: boolean;
+  readonly enforced_by_env: boolean;
+  readonly allow_list: readonly string[];
+  readonly blocked_categories: readonly string[];
+}
+
+export interface NetworkCheck {
+  readonly allowed: true;
+}
+
 // ── Result shapes ─────────────────────────────────────────────────────────
 
 export interface ReadResult {
@@ -62,6 +73,22 @@ export interface ReadResult {
   readonly content: string;
   readonly truncated: boolean;
   readonly digest: string;
+}
+
+/**
+ * What isolating a Run produced — ui-rebuild UR9.1, UR9.6.
+ *
+ * Desktop_Core already answers in camelCase here, so this is the bridge's own shape
+ * rather than a mapping. `isolated: false` carries `reason`, and `root` is then the
+ * main checkout: the two fields are read together or not at all.
+ */
+export interface IsolationResult {
+  readonly runId: string;
+  readonly root: string;
+  readonly branch: string | null;
+  readonly base: string | null;
+  readonly isolated: boolean;
+  readonly reason: string | null;
 }
 
 export type HunkAction = "create" | "modify" | "delete" | "rename";
@@ -86,6 +113,26 @@ export interface ApplyHunksResult {
   readonly planId: string;
   readonly applied: readonly AppliedFile[];
   readonly checkpointId: string | null;
+  readonly provenance: ProvenanceRecord | null;
+}
+
+export interface ProvenanceFile {
+  readonly path: string;
+  readonly start_line: number;
+  readonly end_line: number;
+  readonly post_digest: string;
+}
+
+export interface ProvenanceRecord {
+  readonly checkpoint_id: string;
+  readonly run_id: string;
+  readonly model_id: string;
+  readonly conversation_mode: "ask" | "plan" | "agent";
+  readonly prompt_hash: string;
+  readonly timestamp: string;
+  readonly transcript_uri: string;
+  readonly files: readonly ProvenanceFile[];
+  readonly superseded: boolean;
 }
 
 /** What a rollback restored (R10.6, R10.7). */
@@ -110,6 +157,7 @@ export interface RollbackResult {
 interface ApplyHunksWire {
   readonly plan_id?: string;
   readonly checkpoint_id?: string | null;
+  readonly provenance?: ProvenanceRecord | null;
   readonly applied?: readonly {
     readonly path?: string;
     readonly action?: HunkAction;
@@ -318,13 +366,42 @@ export class WorkspaceClient {
     };
   }
 
-  /** Read one workspace file. Confined by Desktop_Core, not by the caller. */
-  read(path: string): Promise<WorkspaceOutcome<ReadResult>> {
+  /**
+   * Read one workspace file. Confined by Desktop_Core, not by the caller.
+   *
+   * `runId` rides along for the same reason `applyHunks` carries it: an isolated Run
+   * (ui-rebuild UR9.1) writes into its own worktree, and a read that resolved against
+   * the shared checkout would hand the model a body it did not write — every diff
+   * computed from it would then be against the wrong base.
+   */
+  read(path: string, runId?: string): Promise<WorkspaceOutcome<ReadResult>> {
     return this.call(
       this.options.bridgeUrl,
       "/workspace/read",
-      { path },
+      { path, run_id: runId ?? "" },
       "Reading a workspace file",
+      true,
+    );
+  }
+
+  /**
+   * Give this Run its own git worktree — ui-rebuild UR9.1, UR9.5, UR9.6.
+   *
+   * Called once, from the point the Run is granted a Slot, and the position is the
+   * requirement rather than a convenience: after this resolves, every bridge call
+   * carrying the same `runId` resolves against the worktree instead of the shared
+   * checkout, so it has to be settled before the Run's first tool call.
+   *
+   * `isolated: false` is a **success**, not a failure. A workspace that is not a
+   * repository, or a host with no `git`, answers with the sentence UR9.6 requires and
+   * the Run proceeds against the one checkout.
+   */
+  isolateRun(runId: string): Promise<WorkspaceOutcome<IsolationResult>> {
+    return this.call(
+      this.options.bridgeUrl,
+      "/workspace/isolate",
+      { run_id: runId },
+      "Isolating this run",
       true,
     );
   }
@@ -341,6 +418,11 @@ export class WorkspaceClient {
     planId: string;
     /** The Run this apply belongs to, so the checkpoint identifies it (R10.5). */
     runId?: string;
+    modelId?: string;
+    conversationMode?: "ask" | "plan" | "agent";
+    promptHash?: string;
+    timestamp?: string;
+    transcriptUri?: string;
     files: readonly HunkFileRequest[];
     checkpoint?: boolean;
   }): Promise<WorkspaceOutcome<ApplyHunksResult>> {
@@ -357,6 +439,11 @@ export class WorkspaceClient {
   private async applyHunksLocked(request: {
     planId: string;
     runId?: string;
+    modelId?: string;
+    conversationMode?: "ask" | "plan" | "agent";
+    promptHash?: string;
+    timestamp?: string;
+    transcriptUri?: string;
     files: readonly HunkFileRequest[];
     checkpoint?: boolean;
   }): Promise<WorkspaceOutcome<ApplyHunksResult>> {
@@ -366,6 +453,11 @@ export class WorkspaceClient {
       {
         plan_id: request.planId,
         run_id: request.runId ?? "",
+        model_id: request.modelId ?? "",
+        conversation_mode: request.conversationMode ?? "",
+        prompt_hash: request.promptHash ?? "",
+        timestamp: request.timestamp ?? "",
+        transcript_uri: request.transcriptUri ?? "",
         checkpoint: request.checkpoint ?? true,
         files: request.files.map((file) => ({
           path: file.path,
@@ -384,6 +476,7 @@ export class WorkspaceClient {
       value: {
         planId: outcome.value.plan_id ?? request.planId,
         checkpointId: outcome.value.checkpoint_id ?? null,
+        provenance: outcome.value.provenance ?? null,
         applied: (outcome.value.applied ?? []).map((file) => ({
           path: file.path ?? "",
           action: file.action ?? "modify",
@@ -428,6 +521,8 @@ export class WorkspaceClient {
     args?: readonly string[];
     cwd?: string | null;
     timeoutMs?: number;
+    /** The Run, so an isolated one runs in its own worktree (UR9.1). */
+    runId?: string;
   }): Promise<WorkspaceOutcome<RunCommandResult>> {
     return this.call(
       this.options.bridgeUrl,
@@ -437,6 +532,7 @@ export class WorkspaceClient {
         args: request.args ?? [],
         cwd: request.cwd ?? null,
         timeout_ms: request.timeoutMs ?? null,
+        run_id: request.runId ?? "",
       },
       "Running a command",
       true,
@@ -509,6 +605,28 @@ export class WorkspaceClient {
       };
     });
     return { ok: true, value: documents };
+  }
+
+  /** Read Desktop_Core's live offline policy before a Run performs egress-sensitive work. */
+  async offlineStatus(): Promise<WorkspaceOutcome<OfflineStatus>> {
+    return this.call<OfflineStatus>(
+      this.options.bridgeUrl,
+      "/network/status",
+      {},
+      "Reading offline mode status",
+      true,
+    );
+  }
+
+  /** Ask Desktop_Core's central gate about the exact destination before provider fetch dispatch. */
+  async checkNetwork(url: string): Promise<WorkspaceOutcome<NetworkCheck>> {
+    return this.call<NetworkCheck>(
+      this.options.bridgeUrl,
+      "/network/check",
+      { url },
+      "Checking the outbound network policy",
+      true,
+    );
   }
 
   /**

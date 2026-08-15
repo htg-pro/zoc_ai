@@ -1,0 +1,5 @@
+# Vendored upstream source, pinned as a submodule (R9.1). Marking it vendored
+# keeps it out of GitHub's language stats and out of diff review by default —
+# it is not this repo's code, and a version bump is a one-line gitlink change,
+# not 200k lines to read.
+vendor/llama.cpp/** linguist-vendored

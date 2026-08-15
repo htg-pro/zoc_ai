@@ -68,10 +68,11 @@ describe("OnboardingWizard", () => {
     // 1 — welcome
     fireEvent.click(await screen.findByRole("button", { name: /get started/i }));
 
-    // 2 — workspace
+    // 2 — workspace. The primary action names the folder it is about to open (UR6.8, task 8.5), so
+    // finding it by that name is also the assertion that the label reached the button.
     const path = await screen.findByLabelText(/workspace path/i);
     fireEvent.change(path, { target: { value: "/tmp/proj" } });
-    clickButton(/continue/i);
+    clickButton(/^open proj$/i);
 
     // 3 — model: continuing must be blocked until a model is configured.
     await screen.findByRole("heading", { name: /choose a model/i });
@@ -80,8 +81,10 @@ describe("OnboardingWizard", () => {
     fireEvent.change(screen.getByLabelText(/path to a .gguf model/i), {
       target: { value: "/models/qwen.gguf" },
     });
-    expect(screen.getByRole("button", { name: /continue/i })).not.toBeDisabled();
-    clickButton(/continue/i);
+    // The bare verb is gone the moment there is a consequence to state: this button loads a named
+    // model into llama-server, which is what "Continue" left the user to find out afterwards.
+    expect(screen.getByRole("button", { name: /load qwen/i })).not.toBeDisabled();
+    clickButton(/load qwen/i);
 
     // Committing the model step registers the chosen .gguf in the model
     // registry, so it appears in the picker and onboarding yields a usable
@@ -100,7 +103,7 @@ describe("OnboardingWizard", () => {
 
     // 5 — telemetry consent
     await screen.findByRole("heading", { name: /help improve zoc/i });
-    clickButton(/finish/i);
+    clickButton(/finish setup/i);
 
     // 6 — ready
     await screen.findByRole("heading", { name: /zoc is ready/i });
@@ -129,5 +132,20 @@ describe("OnboardingWizard", () => {
     expect(onComplete).toHaveBeenCalled();
     // The Chat_Surface's draft since 24.2: the app store's `input` is read by no mounted composer.
     expect(useChatSurface.getState().draft).toBe(FIRST_TASK_PROMPT);
+  });
+
+  it("states the consequence of continuing with no folder, and offers one control for it", async () => {
+    // UR6.8 (task 8.5). The empty path is a real choice this step allows — it advances with no
+    // workspace bound, and there is no home-dir fallback — so the label says so instead of hiding it
+    // behind the same word as the opposite choice. The field is cleared rather than assumed empty:
+    // the wizard pre-fills it from Desktop_Core config, which the walkthrough above has written.
+    render(<OnboardingWizard />);
+    fireEvent.click(await screen.findByRole("button", { name: /get started/i }));
+    fireEvent.change(await screen.findByLabelText(/workspace path/i), { target: { value: "" } });
+
+    expect(screen.getByRole("button", { name: /continue without a workspace/i })).toBeEnabled();
+    // The `Skip` this replaced called the same handler with the same state: two controls, one
+    // behaviour, and only one of them saying what it did.
+    expect(screen.queryByRole("button", { name: /^skip$/i })).toBeNull();
   });
 });

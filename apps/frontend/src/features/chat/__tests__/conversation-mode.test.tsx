@@ -107,16 +107,22 @@ function mountComposer(
 }
 
 /**
- * Press a Conversation_Mode item.
+ * Open the Conversation_Mode popover and press an item.
  *
- * `mouseDown`, not `click`: Radix `Tabs` activates on `onMouseDown` with button 0, so a bare click leaves
- * the value untouched and every assertion after it reads the previous mode — a failure that looks like the
- * control ignoring the user. The recipe is `mode-axes.property.test.tsx`'s, which found it first.
+ * The trigger always carries the active mode's own `data-zoc-mode-item` (R32.1), so an open menu item
+ * shares that attribute name with the closed trigger — opening first, the way a user does it, rather than
+ * querying by mode name directly is what tells the two apart. The recipe is `mode-axes.property.test.tsx`'s,
+ * which found it first.
  */
 function selectMode(mode: ConversationMode): void {
-  const item = el(`[data-zoc-mode-item="${mode}"]`);
+  const trigger = el('[aria-haspopup="menu"][data-zoc-mode-item]');
+  if (trigger === null) throw new Error("the composer offers no mode trigger");
+  fireEvent.click(trigger);
+  const item = document.querySelector<HTMLElement>(
+    `[role="menuitemradio"][data-zoc-mode-item="${mode}"]`,
+  );
   if (item === null) throw new Error(`the composer offers no mode "${mode}"`);
-  fireEvent.mouseDown(item, { button: 0, ctrlKey: false });
+  fireEvent.click(item);
 }
 
 const activeMode = (): string | null =>
@@ -147,12 +153,25 @@ afterEach(() => {
 describe("Feature: zoc-agent-chat-rebuild, task 22.13: Conversation_Mode selection (R32.1, R32.2)", () => {
   it("offers the three modes, marks exactly one, and moves the mark to the pressed one", () => {
     const { input } = mountComposer();
+    // Closed, the trigger alone carries the active mode — R32.1 is satisfied by the button naming the
+    // mode, not by the popover it opens.
     expect(
       all("[data-zoc-mode-item]").map((node) => node.getAttribute("data-zoc-mode-item")),
-    ).toEqual(["ask", "plan", "agent"]);
+    ).toEqual(["agent"]);
     // The Session opens in `agent` (A11), so this is the state every other case has to move off before it
     // can claim anything.
     expect(activeMode()).toBe("agent");
+
+    const trigger = el('[aria-haspopup="menu"][data-zoc-mode-item]');
+    if (trigger === null) throw new Error("the composer offers no mode trigger");
+    fireEvent.click(trigger);
+    expect(
+      all('[role="menuitemradio"][data-zoc-mode-item]').map((node) =>
+        node.getAttribute("data-zoc-mode-item"),
+      ),
+    ).toEqual(["ask", "plan", "agent"]);
+    // Closed before the next open, rather than left open under `selectMode`'s own click.
+    fireEvent.keyDown(document.body, { key: "Escape" });
 
     selectMode("ask");
     expect(activeMode()).toBe("ask");
@@ -163,15 +182,20 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.13: Conversation_Mode selecti
 
     selectMode("plan");
     expect(activeMode()).toBe("plan");
-    // Still rendered and still reachable — R32.1 makes the active mode visible at all times, so the
-    // control is never traded for a menu.
-    expect(all("[data-zoc-mode-item]")).toHaveLength(3);
+    // Closed again after the pick — the trigger is still rendered and still reachable, so R32.1 holds
+    // through a click rather than through a permanently expanded row.
+    expect(all("[data-zoc-mode-item]")).toHaveLength(1);
     expect(input).toBeVisible();
   });
 
   it("says what each mode does at the point the choice is made", () => {
     mountComposer();
-    const labels = all("[data-zoc-mode-item]").map((node) => node.getAttribute("aria-label") ?? "");
+    const trigger = el('[aria-haspopup="menu"][data-zoc-mode-item]');
+    if (trigger === null) throw new Error("the composer offers no mode trigger");
+    fireEvent.click(trigger);
+    const labels = all('[role="menuitemradio"][data-zoc-mode-item]').map(
+      (node) => node.getAttribute("aria-label") ?? "",
+    );
 
     // Three one-word buttons name the modes and explain nothing, and the difference between them is the
     // whole decision. The copy is free to change; carrying no explanation at all is not.
@@ -237,7 +261,7 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.13: submission gating (R32.6,
 
     expect(input).not.toBeDisabled();
     expect(input.value).toBe("rename the module everywhere");
-    expect(all("[data-zoc-mode-item]")).toHaveLength(3);
+    expect(all("[data-zoc-mode-item]")).toHaveLength(1);
     // Still editable, which is the part "enabled" actually means to a user.
     type(input, "rename the module everywhere, carefully");
     expect(input.value).toBe("rename the module everywhere, carefully");
