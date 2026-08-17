@@ -1,7 +1,18 @@
-//! Owns the optional `llama-server` subprocess that serves a locally-loaded
-//! `.gguf` model on 127.0.0.1:8080. Spawned on demand by `llamacpp_load`,
-//! killed by `llamacpp_unload` (and by the window-destroyed handler in
-//! `lib.rs` so we never leak a GPU process when the app closes).
+//! Owns the optional `llama-server` subprocesses that serve locally-loaded
+//! `.gguf` models. Spawned on demand by `llamacpp_load`, killed by
+//! `llamacpp_unload` (and by the window-destroyed handler in `lib.rs` so we
+//! never leak a GPU process when the app closes).
+//!
+//! ## One supervisor per resident model (UR10.1, ui-rebuild task 11.7)
+//!
+//! [`LlamaPool`] holds a [`LlamaServerSupervisor`] per resident model, each with
+//! its own four-state machine, its own child, and its own port. The supervisor
+//! itself is unchanged by that: it was already a self-contained unit, and the
+//! only things that made it a singleton were the fixed port and the single
+//! `manage`d instance. Ports are now asked of the OS ([`allocate_port`]) unless
+//! the caller pinned one, so two models can be resident at once — but a load
+//! evicts the others by default, so a user who wants one model still gets
+//! exactly one process (UR10.6).
 //!
 //! Unlike the agent sidecar in `sidecar.rs`, this supervisor does NOT
 //! auto-restart on crash — a llama-server exit usually means the model
@@ -36,8 +47,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::sleep;
 
+use crate::hardware_fit::{plan_residency, FitInputs, ResidencyPlan};
+
 const HOST: &str = "127.0.0.1";
-const PORT: u16 = 8080;
 const RUNTIME_STATE_FILENAME: &str = "llamacpp-runtime.json";
 
 /// R3.11 — the `Readiness_Deadline` applied to a model record that carries no
@@ -309,8 +321,11 @@ pub struct LlamaServerSupervisor {
     // Bounded ring buffer of the most recent captured stdout/stderr lines,
     // copied into `status.log_tail` when the supervisor enters `Error` (R3.4).
     log_lines: Mutex<VecDeque<String>>,
-    // Serializes model switches so two `llama-server` processes never race for
-    // port 8080 (R3.6). Held for the whole load, including the readiness wait.
+    // Serializes loads *of this model* so two `llama-server` processes never
+    // race for this entry's port (R3.6). Held for the whole load, including the
+    // readiness wait. Cross-model serialization is the pool's job and is
+    // deliberately narrower: two different models may start at the same time,
+    // because they are given different ports (UR10.1).
     load_lock: AsyncMutex<()>,
 }
 
@@ -363,8 +378,8 @@ impl LlamaServerSupervisor {
     }
 
     /// R3.6 — stop the current child and **wait for it to exit** before
-    /// returning, so the next spawn cannot briefly share port 8080 with it.
-    /// The child is moved out of the mutex before the await so the (sync)
+    /// returning, so the next spawn cannot briefly share this entry's port with
+    /// it. The child is moved out of the mutex before the await so the (sync)
     /// `parking_lot` lock is never held across a suspension point.
     pub async fn kill_child_and_wait(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -376,13 +391,202 @@ impl LlamaServerSupervisor {
         }
     }
 
-    /// App-quit hook. Resets everything so a relaunch starts clean.
-    pub fn shutdown(&self) {
-        self.kill_child();
-        let status = LlamaServerStatus::default();
-        *self.status.lock() = status.clone();
+    /// Stop this entry's child and forget everything transient about it. The
+    /// model identity goes too: an entry reset this way is no longer resident.
+    async fn reset(&self) {
+        self.kill_child_and_wait().await;
+        *self.status.lock() = LlamaServerStatus::default();
         self.log_lines.lock().clear();
-        write_runtime_state(&status);
+    }
+}
+
+/// UR10.1 — one [`LlamaServerSupervisor`] per resident model, each on its own
+/// port, each running the same four-state machine.
+///
+/// Entries are held in **load order**: the last one loaded is the *primary*, and
+/// the primary is what [`llamacpp_status`], the `llamacpp://status` snapshots and
+/// the runtime-state file report. That is what keeps a renderer that knows about
+/// exactly one local model correct while the pool underneath it can hold several
+/// (UR10.6) — and it is the honest answer to "which model is the current one",
+/// because loading a model is how a user says which one they mean.
+///
+/// Lock order is `entries` → an entry's `status`, never the reverse. Nothing here
+/// holds `entries` across an await.
+pub struct LlamaPool {
+    entries: Mutex<Vec<PoolEntry>>,
+    /// Held only while a load picks its port and evicts the models it replaces —
+    /// never across the readiness wait. Two loads must not choose the same port;
+    /// they may perfectly well be starting at the same time on different ones.
+    admission: AsyncMutex<()>,
+}
+
+struct PoolEntry {
+    model_id: String,
+    sup: Arc<LlamaServerSupervisor>,
+}
+
+impl Default for LlamaPool {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            admission: AsyncMutex::new(()),
+        }
+    }
+}
+
+impl LlamaPool {
+    /// The supervisor for `model_id`, created on first load and promoted to
+    /// primary. Re-loading a resident model reuses its entry, so that model's
+    /// `load_lock` still serialises the two loads and its generation counter
+    /// still cancels the older one — the R3.6 guarantees are per entry now, and
+    /// re-load is exactly the case they were written for.
+    fn admit(&self, model_id: &str) -> Arc<LlamaServerSupervisor> {
+        let mut entries = self.entries.lock();
+        let entry = match entries.iter().position(|e| e.model_id == model_id) {
+            Some(i) => entries.remove(i),
+            None => PoolEntry {
+                model_id: model_id.to_string(),
+                sup: Arc::new(LlamaServerSupervisor::default()),
+            },
+        };
+        let sup = Arc::clone(&entry.sup);
+        entries.push(entry);
+        sup
+    }
+
+    /// Ports held by resident models other than `except`, each paired with the
+    /// model holding it — the input to [`plan_port`]. A port counts as held from
+    /// the moment its load records it, not from the moment the server answers,
+    /// so a `Starting` entry cannot have its port taken out from under it.
+    fn taken_ports(&self, except: &str) -> Vec<(String, u16)> {
+        self.entries
+            .lock()
+            .iter()
+            .filter(|e| e.model_id != except)
+            .filter_map(|e| {
+                let port = e.sup.status.lock().port;
+                port.map(|p| (e.model_id.clone(), p))
+            })
+            .collect()
+    }
+
+    /// Weights on disk for every resident model except `except`, in load order —
+    /// the input to [`plan_residency`]. Paths are copied out under the lock and
+    /// measured outside it, because a `stat` is a syscall and `entries` sits on the
+    /// load path.
+    ///
+    /// A model whose file cannot be measured counts as zero rather than blocking
+    /// the load: the number exists to decide whether to refuse, and refusing
+    /// because *another* model's path has since moved is a refusal the user cannot
+    /// act on.
+    fn resident_footprints(&self, except: &str) -> Vec<(String, u64)> {
+        let paths: Vec<(String, Option<String>)> = self
+            .entries
+            .lock()
+            .iter()
+            .filter(|e| e.model_id != except)
+            .map(|e| {
+                (
+                    e.model_id.clone(),
+                    e.sup.status.lock().loaded_model_path.clone(),
+                )
+            })
+            .collect();
+        paths
+            .into_iter()
+            .map(|(model_id, path)| {
+                let bytes = path
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                (model_id, bytes)
+            })
+            .collect()
+    }
+
+    fn primary(&self) -> Option<Arc<LlamaServerSupervisor>> {
+        self.entries.lock().last().map(|e| Arc::clone(&e.sup))
+    }
+
+    /// The most recently loaded model's status, or a default `stopped` one when
+    /// nothing is resident.
+    pub fn snapshot(&self) -> LlamaServerStatus {
+        self.primary().map(|sup| sup.snapshot()).unwrap_or_default()
+    }
+
+    /// Resident model ids, oldest load first. Test-only: the renderer asks for
+    /// the primary, and a pool-wide status command belongs with the routing that
+    /// needs one (task 11.8) rather than being added here with no caller.
+    #[cfg(test)]
+    fn resident_ids(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .iter()
+            .map(|e| e.model_id.clone())
+            .collect()
+    }
+
+    /// Stop and forget every resident model except `keep`, returning the ids
+    /// evicted. This is what a load does by default: one model in, the previous
+    /// one out, so a user who wants one model keeps one process (UR10.6).
+    async fn evict_others(&self, keep: &str) -> Vec<String> {
+        let doomed: Vec<PoolEntry> = {
+            let mut entries = self.entries.lock();
+            // The caller holds `admission` and admitted `keep` under it. Without
+            // that ordering `keep` can be evicted by a concurrent load between
+            // its own `admit` and this call, and the partition below then dooms
+            // every entry and re-admits nothing.
+            debug_assert!(
+                entries.iter().any(|e| e.model_id == keep),
+                "evict_others({keep}) with a keeper that is not resident"
+            );
+            let (kept, doomed) = std::mem::take(&mut *entries)
+                .into_iter()
+                .partition(|e| e.model_id == keep);
+            *entries = kept;
+            doomed
+        };
+        let mut evicted = Vec::with_capacity(doomed.len());
+        for entry in doomed {
+            entry.sup.reset().await;
+            evicted.push(entry.model_id);
+        }
+        evicted
+    }
+
+    /// Stop and forget one model, or every model when `model_id` is `None` —
+    /// which is what a bare `llamacpp_unload()` means to a user switching the
+    /// local server off. Returns the ids actually unloaded.
+    pub async fn unload(&self, model_id: Option<&str>) -> Vec<String> {
+        let doomed: Vec<PoolEntry> = {
+            let mut entries = self.entries.lock();
+            match model_id {
+                None => std::mem::take(&mut *entries),
+                Some(id) => {
+                    let (doomed, kept) = std::mem::take(&mut *entries)
+                        .into_iter()
+                        .partition(|e| e.model_id == id);
+                    *entries = kept;
+                    doomed
+                }
+            }
+        };
+        let mut unloaded = Vec::with_capacity(doomed.len());
+        for entry in doomed {
+            entry.sup.reset().await;
+            unloaded.push(entry.model_id);
+        }
+        unloaded
+    }
+
+    /// App-quit hook. Kills every child so no GPU process outlives the window,
+    /// and leaves the runtime-state file saying nothing is resident.
+    pub fn shutdown(&self) {
+        let entries = std::mem::take(&mut *self.entries.lock());
+        for entry in &entries {
+            entry.sup.kill_child();
+        }
+        write_runtime_state(&LlamaServerStatus::default());
     }
 }
 
@@ -408,7 +612,68 @@ fn port_free(host: &str, port: u16) -> Result<(), String> {
         })
 }
 
-fn runtime_state_path() -> std::path::PathBuf {
+/// How one load's port was decided (UR10.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortPlan {
+    /// The caller asked for this port and no resident model holds it. Honoured
+    /// as typed: a port set per-model in Settings → Models is a user's choice,
+    /// and honouring it is also what keeps the single-model default identical to
+    /// the behaviour the fixed `PORT` const used to give (UR10.6).
+    Pinned(u16),
+    /// Ask the OS for a port. `collided_with` names the resident model already
+    /// holding the requested one — reassigning beats refusing, because the
+    /// request that loses a pin is otherwise a load the user cannot make, and
+    /// nothing outside the supervisor addresses a model by port (every consumer
+    /// reads the reported `base_url`).
+    Dynamic { collided_with: Option<String> },
+}
+
+/// Decide a port from what the caller asked for and what the pool already holds.
+///
+/// Pure, so "two resident models never share a port" is a property test rather
+/// than a race to reproduce. `taken` pairs each resident model with its port.
+pub fn plan_port(requested: Option<u16>, taken: &[(String, u16)]) -> PortPlan {
+    match requested {
+        // Port 0 means "any port" to the OS, so treat it as no request rather
+        // than pinning something that could never be bound.
+        None | Some(0) => PortPlan::Dynamic {
+            collided_with: None,
+        },
+        Some(port) => match taken.iter().find(|(_, held)| *held == port) {
+            None => PortPlan::Pinned(port),
+            Some((holder, _)) => PortPlan::Dynamic {
+                collided_with: Some(holder.clone()),
+            },
+        },
+    }
+}
+
+/// Ask the OS for a free port on `host`, by binding port 0 and reading back what
+/// it assigned (UR10.1).
+///
+/// ponytail: the listener closes before `llama-server` binds the port, so a
+/// third party can take it in between — the same race `port_free` has always
+/// had. What stops *our own* next load from picking it is the pool recording the
+/// port on the entry as soon as it is chosen; an external squatter still shows up
+/// as the existing "already in use" load error rather than as silent cross-talk.
+/// Upgrade path if that race ever bites: pass the bound listener's fd to
+/// `llama-server`, which needs a llama.cpp flag that does not exist today.
+fn allocate_port(host: &str) -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind((host, 0))
+        .map_err(|e| format!("no free port available on {host} ({e})"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("could not read the port the OS assigned on {host} ({e})"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+/// Where the resident model's status is published for the other processes on
+/// this machine: the Python sidecar and the Agent_Runtime both read it out of
+/// `ZOC_STUDIO_LLAMACPP_STATE_PATH`, which `sidecar.rs` sets from here so the
+/// filename lives in one place.
+pub(crate) fn runtime_state_path() -> std::path::PathBuf {
     let base = dirs::home_dir()
         .map(|h| h.join(".zoc-studio"))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
@@ -467,10 +732,19 @@ fn append_log(line: &str) {
     }
 }
 
-/// Move the supervisor into `Error`, recording the message and the captured
-/// output tail (R3.4), then persist and emit the transition. Returns `msg` so
-/// callers can `return Err(fail_load(...))` in one expression.
-fn fail_load<R: Runtime>(app: &AppHandle<R>, sup: &LlamaServerSupervisor, msg: String) -> String {
+/// Move one entry into `Error`, recording the message and the captured output
+/// tail (R3.4), then persist and emit the transition. Returns `msg` so callers
+/// can `return Err(fail_load(...))` in one expression.
+///
+/// The emitted event carries the failing entry's status — it names its own model,
+/// so a listener can tell whose error it is — while the runtime-state file keeps
+/// reporting the pool's primary, which one entry's failure does not change.
+fn fail_load<R: Runtime>(
+    app: &AppHandle<R>,
+    pool: &LlamaPool,
+    sup: &LlamaServerSupervisor,
+    msg: String,
+) -> String {
     let tail = sup.log_tail_snapshot();
     {
         let mut s = sup.status.lock();
@@ -479,9 +753,8 @@ fn fail_load<R: Runtime>(app: &AppHandle<R>, sup: &LlamaServerSupervisor, msg: S
         s.last_error = Some(msg.clone());
         s.log_tail = tail;
     }
-    let snap = sup.snapshot();
-    write_runtime_state(&snap);
-    let _ = app.emit("llamacpp://status", snap);
+    write_runtime_state(&pool.snapshot());
+    let _ = app.emit("llamacpp://status", sup.snapshot());
     msg
 }
 
@@ -491,6 +764,7 @@ fn fail_load<R: Runtime>(app: &AppHandle<R>, sup: &LlamaServerSupervisor, msg: S
 /// or an unload has taken over) are ignored so they can't clobber current state.
 fn handle_unexpected_exit<R: Runtime>(
     app: &AppHandle<R>,
+    pool: &LlamaPool,
     sup: &LlamaServerSupervisor,
     generation: u64,
 ) {
@@ -519,9 +793,8 @@ fn handle_unexpected_exit<R: Runtime>(
         }
     };
     if emit {
-        let snap = sup.snapshot();
-        write_runtime_state(&snap);
-        let _ = app.emit("llamacpp://status", snap);
+        write_runtime_state(&pool.snapshot());
+        let _ = app.emit("llamacpp://status", sup.snapshot());
     }
 }
 
@@ -532,7 +805,7 @@ fn handle_unexpected_exit<R: Runtime>(
 #[tauri::command]
 pub async fn llamacpp_load<R: Runtime>(
     app: AppHandle<R>,
-    sup: tauri::State<'_, Arc<LlamaServerSupervisor>>,
+    pool: tauri::State<'_, Arc<LlamaPool>>,
     model_id: String,
     path: String,
     n_gpu_layers: u32,
@@ -551,42 +824,143 @@ pub async fn llamacpp_load<R: Runtime>(
     // Absent → `DEFAULT_READINESS_DEADLINE` (120s). Named `readiness_deadline_secs`
     // to match the exact `LocalModel` key the deadline-expiry error points at.
     readiness_deadline_secs: Option<u64>,
+    // UR10.1/UR10.6: keep the models already resident running instead of
+    // evicting them. Absent → `false`, which is the single-model default: one
+    // model in, the previous one out, one process.
+    keep_resident: Option<bool>,
 ) -> Result<LlamaServerStatus, String> {
     validate_gguf(&path)?;
 
     let actual_host = host.as_deref().unwrap_or(HOST);
-    let actual_port = port.unwrap_or(PORT);
     let deadline = readiness_deadline_secs
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_READINESS_DEADLINE);
 
-    // Serialize model switches: only one load may be mid-flight, so a spawn can
-    // never overlap a previous one on port 8080 (R3.6).
+    // Admission covers this load from its entry to its running child: joining the
+    // pool, evicting what it replaces, choosing its port, publishing `Starting`
+    // and spawning. One lock over all of it, because every pair of those steps
+    // races with a concurrent load of a *different* model — whose supervisor is a
+    // different `load_lock` and so blocks on nothing else. Taken before
+    // `pool.admit` rather than after: `evict_others(keep)` reads `entries`, and a
+    // keeper that joined outside this lock can be evicted by the other load
+    // between its `admit` and its eviction, leaving it spawning a child that no
+    // entry points at. Released before the readiness wait — a ≤120 s wait is not
+    // something to serialise across models.
+    let admission = pool.admission.lock().await;
+
+    // This model's own supervisor, created on first load. Promotes it to primary,
+    // so the status commands answer about the model the user just asked for.
+    let sup = pool.admit(&model_id);
+
+    // Serialize loads of *this* model: only one may be mid-flight, so a spawn can
+    // never overlap a previous one of the same model on the same port (R3.6).
     let _load_guard = sup.load_lock.lock().await;
 
-    // Stop any previous instance and WAIT for it to exit before continuing, so
-    // two llama-server processes never share the port (R3.6). `kill_child_and_wait`
-    // bumps the generation; claim that value as ours so any later unload or
-    // reload (each bumps again) supersedes this load across its whole setup —
-    // not just after the child is spawned.
+    // Stop any previous instance of this model and WAIT for it to exit before
+    // continuing, so two llama-server processes never share the port (R3.6).
+    // `kill_child_and_wait` bumps the generation; claim that value as ours so any
+    // later unload or reload (each bumps again) supersedes this load across its
+    // whole setup — not just after the child is spawned.
     sup.kill_child_and_wait().await;
     sup.clear_log_lines();
     let my_gen = sup.generation.load(Ordering::SeqCst);
 
-    // Reset transient status and transition to `Starting`; emit the transition.
-    {
-        let mut s = sup.status.lock();
-        *s = LlamaServerStatus::default();
-        s.set_state(LlamaState::Starting);
-        s.loaded_model_id = Some(model_id.clone());
-        s.loaded_model_path = Some(path.clone());
-    }
-    let reset = sup.snapshot();
-    write_runtime_state(&reset);
-    let _ = app.emit("llamacpp://status", reset);
+    let actual_port = {
+        // `llamacpp_unload` deliberately takes no admission lock — switching the
+        // local server off should not queue behind a model that is still
+        // starting — so it is the one operation that can supersede this load
+        // from here. Cancelled before evicting anything: a load the user has
+        // already unloaded must not take another model down with it.
+        if sup.generation.load(Ordering::SeqCst) != my_gen {
+            return Err("llama-server load was cancelled".to_string());
+        }
+
+        if keep_resident.unwrap_or(false) {
+            // UR10.5 — the machine has to hold this model *and* the ones already
+            // loaded. Refuse before anything is spawned, and name the model that
+            // would have to go: the alternative is an OOM inside llama-server whose
+            // log tail says nothing about the other resident model that caused it.
+            let profile = hardware_probe::probe();
+            let incoming = FitInputs {
+                model_size_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                total_memory_gb: profile.system_memory_gb,
+                available_memory_gb: profile.available_memory_gb,
+                vram_gb: profile.gpu_memory_gb,
+                n_gpu_layers,
+            };
+            let footprints = pool.resident_footprints(&model_id);
+            if let ResidencyPlan::Refuse { evict, reason } = plan_residency(incoming, &footprints) {
+                tracing::warn!(
+                    target: "llama_server",
+                    model = %model_id,
+                    evict = ?evict,
+                    "refused a residency that will not fit"
+                );
+                // Forget the refused entry before reporting, so the pool's primary —
+                // and with it the runtime-state file `fail_load` rewrites — goes back
+                // to a model that is actually serving. A refusal must not make the
+                // local server look broken to everything reading that file.
+                pool.unload(Some(&model_id)).await;
+                return Err(fail_load(&app, &pool, &sup, reason));
+            }
+        } else {
+            let evicted = pool.evict_others(&model_id).await;
+            if !evicted.is_empty() {
+                tracing::info!(
+                    target: "llama_server",
+                    evicted = ?evicted,
+                    "single-model default: evicted the previously resident model(s)"
+                );
+            }
+        }
+
+        let chosen = match plan_port(port, &pool.taken_ports(&model_id)) {
+            PortPlan::Pinned(pinned) => pinned,
+            PortPlan::Dynamic { collided_with } => {
+                let allocated = match allocate_port(actual_host) {
+                    Ok(allocated) => allocated,
+                    Err(e) => return Err(fail_load(&app, &pool, &sup, e)),
+                };
+                match collided_with {
+                    Some(holder) => tracing::info!(
+                        target: "llama_server",
+                        requested = ?port,
+                        holder = %holder,
+                        allocated,
+                        "requested port is held by a resident model; allocated another"
+                    ),
+                    None => tracing::info!(
+                        target: "llama_server",
+                        allocated,
+                        "allocated a port for this model"
+                    ),
+                }
+                allocated
+            }
+        };
+
+        // Reset transient status and transition to `Starting`, recording the port
+        // immediately: `taken_ports` reads it, so this is what stops the next
+        // load from choosing the same one while this server is still starting.
+        // `base_url` stays `None` until `Ready` — a caller that resolves it must
+        // not be handed a server that cannot answer yet.
+        {
+            let mut s = sup.status.lock();
+            *s = LlamaServerStatus::default();
+            s.set_state(LlamaState::Starting);
+            s.host = Some(actual_host.to_string());
+            s.port = Some(chosen);
+            s.loaded_model_id = Some(model_id.clone());
+            s.loaded_model_path = Some(path.clone());
+        }
+        chosen
+    };
+
+    write_runtime_state(&pool.snapshot());
+    let _ = app.emit("llamacpp://status", sup.snapshot());
 
     if let Err(e) = port_free(actual_host, actual_port) {
-        return Err(fail_load(&app, &sup, e));
+        return Err(fail_load(&app, &pool, &sup, e));
     }
 
     let args = build_server_args(&ServerArgs {
@@ -646,6 +1020,7 @@ pub async fn llamacpp_load<R: Runtime>(
             };
             return Err(fail_load(
                 &app,
+                &pool,
                 &sup,
                 format!(
                     "failed to spawn llama-server ({:?}): {e}. {hint}",
@@ -663,8 +1038,24 @@ pub async fn llamacpp_load<R: Runtime>(
     // readiness loop and the drain tasks below detect and treat as superseded.
     *sup.child.lock() = Some(child);
 
+    // Superseded while this was spawning? Kill what was just started. The
+    // superseding unload has already removed this entry from the pool, so
+    // `LlamaPool::shutdown` would not find this child at quit and it would hold
+    // its port and its VRAM until `kill_on_drop` happened to fire. Checked after
+    // the child is stored, not before: a bump that lands after the store is the
+    // superseding side's own `kill_child_and_wait` to make.
+    if sup.generation.load(Ordering::SeqCst) != my_gen {
+        sup.kill_child_and_wait().await;
+        return Err("llama-server load was cancelled".to_string());
+    }
+
+    // The child is up and its port is published: another model may now be
+    // admitted while this one walks its readiness deadline.
+    drop(admission);
+
     if let Some(out) = stdout {
         let app_for_drain = app.clone();
+        let pool_for_drain = Arc::clone(&pool);
         let sup_for_drain = Arc::clone(&sup);
         let drain_gen = my_gen;
         tokio::spawn(async move {
@@ -674,7 +1065,7 @@ pub async fn llamacpp_load<R: Runtime>(
                 append_log(&format!("stdout: {line}"));
                 sup_for_drain.push_log_line(format!("stdout: {line}"));
             }
-            handle_unexpected_exit(&app_for_drain, &sup_for_drain, drain_gen);
+            handle_unexpected_exit(&app_for_drain, &pool_for_drain, &sup_for_drain, drain_gen);
         });
     }
     if let Some(err) = stderr {
@@ -698,7 +1089,7 @@ pub async fn llamacpp_load<R: Runtime>(
         .build()
     {
         Ok(client) => client,
-        Err(e) => return Err(fail_load(&app, &sup, format!("http client: {e}"))),
+        Err(e) => return Err(fail_load(&app, &pool, &sup, format!("http client: {e}"))),
     };
     let url = format!("http://{actual_host}:{actual_port}/health");
     let start_time = Instant::now();
@@ -753,7 +1144,7 @@ pub async fn llamacpp_load<R: Runtime>(
                     _ => deadline_error_message(deadline),
                 };
                 sup.kill_child_and_wait().await;
-                return Err(fail_load(&app, &sup, msg));
+                return Err(fail_load(&app, &pool, &sup, msg));
             }
             _ => sleep(HEALTH_INTERVAL).await,
         }
@@ -793,7 +1184,7 @@ pub async fn llamacpp_load<R: Runtime>(
     }
 
     let snap = sup.snapshot();
-    write_runtime_state(&snap);
+    write_runtime_state(&pool.snapshot());
     let _ = app.emit("llamacpp://status", snap.clone());
     Ok(snap)
 }
@@ -801,26 +1192,28 @@ pub async fn llamacpp_load<R: Runtime>(
 #[tauri::command]
 pub async fn llamacpp_unload<R: Runtime>(
     app: AppHandle<R>,
-    sup: tauri::State<'_, Arc<LlamaServerSupervisor>>,
+    pool: tauri::State<'_, Arc<LlamaPool>>,
+    // UR10.1: which resident model to stop. Absent → all of them, which is what
+    // "stop the local server" means to a user with one model loaded, and the
+    // only thing a renderer that knows about one model can mean by it.
+    model_id: Option<String>,
 ) -> Result<LlamaServerStatus, String> {
-    // Await the child's exit so a follow-on load never races a dying process
-    // for the port (R3.6). Bumping the generation also cancels any in-flight
+    // Awaits each child's exit so a follow-on load never races a dying process
+    // for its port (R3.6). Bumping the generation also cancels any in-flight
     // load's readiness wait.
-    sup.kill_child_and_wait().await;
-    {
-        let mut s = sup.status.lock();
-        *s = LlamaServerStatus::default();
-    }
-    sup.clear_log_lines();
-    let snap = sup.snapshot();
+    let unloaded = pool.unload(model_id.as_deref()).await;
+    tracing::info!(target: "llama_server", unloaded = ?unloaded, "unloaded");
+    // The primary after the unload: `stopped` when the pool is empty, and the
+    // still-resident model when one of several was unloaded.
+    let snap = pool.snapshot();
     write_runtime_state(&snap);
     let _ = app.emit("llamacpp://status", snap.clone());
     Ok(snap)
 }
 
 #[tauri::command]
-pub fn llamacpp_status(sup: tauri::State<'_, Arc<LlamaServerSupervisor>>) -> LlamaServerStatus {
-    sup.snapshot()
+pub fn llamacpp_status(pool: tauri::State<'_, Arc<LlamaPool>>) -> LlamaServerStatus {
+    pool.snapshot()
 }
 
 #[cfg(test)]
@@ -987,6 +1380,14 @@ mod tests {
         /// For any sequence of switches, stops, and probe outcomes, the reported
         /// state is always exactly one of the four and no two model processes are
         /// ever live at once, because every spawn is preceded by a completed stop.
+        ///
+        /// **Per supervisor, not per machine (ui-rebuild UR10.1, task 11.7).**
+        /// `SupervisorModel` has one `live` counter and models one entry, so this
+        /// is the guarantee for one resident model's own process — which is what
+        /// the four-state machine can promise now that a [`LlamaPool`] holds one
+        /// of these per model. "How many llama-servers can be alive at once" is a
+        /// pool question, and it is `a_load_evicts_the_other_models_by_default`
+        /// and `prop_resident_models_never_share_a_port` that answer it.
         #[test]
         fn prop_one_live_process(
             ops in prop::collection::vec(any_op(), 0..64),
@@ -1034,12 +1435,13 @@ mod tests {
 
     #[test]
     fn clear_connection_retains_model_identity_for_error_status() {
+        let port = 8080u16;
         let mut status = LlamaServerStatus::default();
         status.loaded_model_id = Some("local:qwen".into());
         status.loaded_model_path = Some("/models/qwen.gguf".into());
         status.host = Some(HOST.into());
-        status.port = Some(PORT);
-        status.base_url = Some(format!("http://{HOST}:{PORT}"));
+        status.port = Some(port);
+        status.base_url = Some(format!("http://{HOST}:{port}"));
 
         status.clear_connection();
 
@@ -1239,5 +1641,319 @@ mod tests {
         });
         assert!(!args.iter().any(|a| a == "--flash-attn"));
         assert!(args.windows(2).any(|w| w == ["--ctx-size", "4096"]));
+    }
+
+    // ── The pool: one supervisor per resident model (UR10.1, task 11.7) ─────
+    //
+    // `const PORT: u16 = 8080` is gone, so "two resident models never share a
+    // port" is no longer true by construction — it is the thing these guard.
+    // `plan_port` is the whole decision, which is why it is pure.
+
+    fn taken(pairs: &[(&str, u16)]) -> Vec<(String, u16)> {
+        pairs
+            .iter()
+            .map(|(id, port)| ((*id).to_string(), *port))
+            .collect()
+    }
+
+    /// Put a model in the pool as if a load had reached `Ready` on `port`.
+    fn seed(pool: &LlamaPool, model_id: &str, port: u16) -> Arc<LlamaServerSupervisor> {
+        let sup = pool.admit(model_id);
+        {
+            let mut s = sup.status.lock();
+            s.set_state(LlamaState::Ready);
+            s.loaded_model_id = Some(model_id.to_string());
+            s.loaded_model_path = Some(format!("/models/{model_id}.gguf"));
+            s.host = Some(HOST.to_string());
+            s.port = Some(port);
+            s.base_url = Some(format!("http://{HOST}:{port}"));
+        }
+        sup
+    }
+
+    #[test]
+    fn no_requested_port_is_allocated_dynamically() {
+        assert_eq!(
+            plan_port(None, &taken(&[("local:a", 8080)])),
+            PortPlan::Dynamic {
+                collided_with: None
+            }
+        );
+    }
+
+    #[test]
+    fn port_zero_is_a_request_for_any_port_not_a_pin() {
+        // Pinning 0 would spawn a server on an OS-chosen port we never learn,
+        // so the reported `base_url` would point nowhere.
+        assert_eq!(
+            plan_port(Some(0), &[]),
+            PortPlan::Dynamic {
+                collided_with: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_free_pin_is_honoured_as_typed() {
+        // Settings → Models writes a port for every registered model, so this is
+        // the path a single-model user is on: the pin is theirs and it is free.
+        assert_eq!(
+            plan_port(Some(8080), &taken(&[("local:b", 9099)])),
+            PortPlan::Pinned(8080)
+        );
+    }
+
+    #[test]
+    fn a_pin_a_resident_model_holds_is_reassigned_and_names_the_holder() {
+        // Two models registered through the form both carry 8080. Refusing the
+        // second would make a residency the user cannot have; the holder's name
+        // is carried so the reassignment is explicable in the log.
+        assert_eq!(
+            plan_port(Some(8080), &taken(&[("local:a", 8080)])),
+            PortPlan::Dynamic {
+                collided_with: Some("local:a".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn a_model_reloading_may_take_its_own_port_back() {
+        let pool = LlamaPool::default();
+        seed(&pool, "local:a", 8080);
+        seed(&pool, "local:b", 8081);
+
+        // `taken_ports` excludes the model being loaded, so a reload of `a` sees
+        // only `b`'s port and keeps its own pin — otherwise every reload would
+        // walk the model onto a new port for no reason.
+        assert_eq!(pool.taken_ports("local:a"), taken(&[("local:b", 8081)]));
+        assert_eq!(
+            plan_port(Some(8080), &pool.taken_ports("local:a")),
+            PortPlan::Pinned(8080)
+        );
+    }
+
+    #[test]
+    fn a_starting_model_already_holds_its_port() {
+        // The port is recorded at `Starting`, not at `Ready`: a load that is
+        // still waiting on /health must not have its port chosen by the next one.
+        let pool = LlamaPool::default();
+        let sup = pool.admit("local:slow");
+        {
+            let mut s = sup.status.lock();
+            s.set_state(LlamaState::Starting);
+            s.port = Some(8080);
+        }
+        assert_eq!(
+            pool.taken_ports("local:other"),
+            taken(&[("local:slow", 8080)])
+        );
+    }
+
+    #[test]
+    fn a_failed_load_holds_no_port() {
+        // `clear_connection` drops the port on the way into `Error`, so a model
+        // that never started does not reserve a port for the next one.
+        let pool = LlamaPool::default();
+        let sup = seed(&pool, "local:a", 8080);
+        {
+            let mut s = sup.status.lock();
+            s.clear_connection();
+            s.set_state(LlamaState::Error);
+        }
+        assert!(pool.taken_ports("local:b").is_empty());
+    }
+
+    #[test]
+    fn allocate_port_never_hands_out_a_bound_port() {
+        let first = allocate_port(HOST).expect("allocate");
+        let held = std::net::TcpListener::bind((HOST, first)).expect("bind the allocated port");
+        // The OS will not assign a port it has already given out, which is the
+        // property the whole dynamic scheme rests on.
+        let second = allocate_port(HOST).expect("allocate again");
+        assert_ne!(second, first);
+        drop(held);
+    }
+
+    #[test]
+    fn each_resident_model_gets_its_own_supervisor() {
+        let pool = LlamaPool::default();
+        let a = pool.admit("local:a");
+        let b = pool.admit("local:b");
+        let a_again = pool.admit("local:a");
+
+        assert!(
+            !Arc::ptr_eq(&a, &b),
+            "two models must not share one supervisor, or they share its state machine"
+        );
+        assert!(
+            Arc::ptr_eq(&a, &a_again),
+            "re-loading a model must reuse its entry, so its load lock still serialises the two loads"
+        );
+        // Loading a model makes it the current one: `a` was re-admitted last.
+        assert_eq!(pool.resident_ids(), vec!["local:b", "local:a"]);
+    }
+
+    #[test]
+    fn the_primary_is_the_model_loaded_last() {
+        let pool = LlamaPool::default();
+        assert_eq!(pool.snapshot().state, LlamaState::Stopped);
+        assert!(pool.snapshot().loaded_model_id.is_none());
+
+        seed(&pool, "local:a", 8080);
+        seed(&pool, "local:b", 8081);
+        // What `llamacpp_status` answers, and what keeps a renderer that knows
+        // about one local model correct while two are resident.
+        assert_eq!(pool.snapshot().loaded_model_id.as_deref(), Some("local:b"));
+        assert_eq!(pool.snapshot().port, Some(8081));
+    }
+
+    #[tokio::test]
+    async fn a_load_evicts_the_other_models_by_default() {
+        // UR10.6: one model in, the previous one out, one process.
+        let pool = LlamaPool::default();
+        let a = seed(&pool, "local:a", 8080);
+        seed(&pool, "local:b", 8081);
+
+        let evicted = pool.evict_others("local:b").await;
+
+        assert_eq!(evicted, vec!["local:a"]);
+        assert_eq!(pool.resident_ids(), vec!["local:b"]);
+        // The evicted model is stopped, not merely forgotten: a forgotten entry
+        // would leave a llama-server holding VRAM with nothing supervising it.
+        assert_eq!(a.snapshot().state, LlamaState::Stopped);
+        assert!(a.snapshot().port.is_none());
+    }
+
+    #[tokio::test]
+    async fn unload_without_a_model_id_stops_every_resident_model() {
+        // What the renderer sends when the user switches the local server off.
+        let pool = LlamaPool::default();
+        seed(&pool, "local:a", 8080);
+        seed(&pool, "local:b", 8081);
+
+        let unloaded = pool.unload(None).await;
+
+        assert_eq!(unloaded, vec!["local:a", "local:b"]);
+        assert!(pool.resident_ids().is_empty());
+        assert_eq!(pool.snapshot().state, LlamaState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn unloading_one_model_leaves_the_other_running_and_primary() {
+        let pool = LlamaPool::default();
+        seed(&pool, "local:a", 8080);
+        seed(&pool, "local:b", 8081);
+
+        let unloaded = pool.unload(Some("local:b")).await;
+
+        assert_eq!(unloaded, vec!["local:b"]);
+        assert_eq!(pool.resident_ids(), vec!["local:a"]);
+        // The status the unload reports is the surviving model, not `stopped` —
+        // reporting `stopped` while a server is still serving would strand it.
+        assert_eq!(pool.snapshot().loaded_model_id.as_deref(), Some("local:a"));
+        assert_eq!(pool.snapshot().state, LlamaState::Ready);
+    }
+
+    #[tokio::test]
+    async fn unloading_a_model_that_is_not_resident_changes_nothing() {
+        let pool = LlamaPool::default();
+        seed(&pool, "local:a", 8080);
+
+        assert!(pool.unload(Some("local:ghost")).await.is_empty());
+        assert_eq!(pool.resident_ids(), vec!["local:a"]);
+    }
+
+    #[test]
+    fn resident_footprints_measure_the_loaded_weights() {
+        // The numbers UR10.5's refusal is decided from. A file that cannot be
+        // measured counts as zero rather than making the residency look unaffordable.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let weights = dir.path().join("a.gguf");
+        std::fs::write(&weights, vec![0u8; 4096]).expect("write weights");
+
+        let pool = LlamaPool::default();
+        let a = seed(&pool, "local:a", 8080);
+        a.status.lock().loaded_model_path = Some(weights.display().to_string());
+        // `seed` points b at a path that does not exist.
+        seed(&pool, "local:b", 8081);
+
+        assert_eq!(
+            pool.resident_footprints("local:c"),
+            vec![("local:a".to_string(), 4096), ("local:b".to_string(), 0)]
+        );
+        // A model is never weighed against itself: re-loading a resident model
+        // replaces its process rather than adding one.
+        assert_eq!(
+            pool.resident_footprints("local:a"),
+            vec![("local:b".to_string(), 0)]
+        );
+    }
+
+    /// A deterministic stand-in for [`allocate_port`]: the OS never hands out a
+    /// port that is already in use, so neither does this.
+    fn fake_allocate(held: &[(String, u16)]) -> u16 {
+        (20_000u16..=30_000)
+            .find(|p| !held.iter().any(|(_, taken)| taken == p))
+            .expect("a free port in the fake range")
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Feature: zoc-studio-ui-rebuild, task 11.7 (UR10.1): resident models
+        /// never share a port.
+        ///
+        /// The requested ports deliberately come from a three-port range, so
+        /// collisions are the common case rather than the exception — which is
+        /// the real situation, because Settings → Models writes a port for every
+        /// registered model and defaults it to 8080 for all of them.
+        #[test]
+        fn prop_resident_models_never_share_a_port(
+            requests in prop::collection::vec(
+                prop_oneof![
+                    Just(None),
+                    Just(Some(0u16)),
+                    (8080u16..=8082).prop_map(Some),
+                ],
+                1..12,
+            ),
+        ) {
+            let mut resident: Vec<(String, u16)> = Vec::new();
+            for (i, requested) in requests.into_iter().enumerate() {
+                let port = match plan_port(requested, &resident) {
+                    PortPlan::Pinned(pinned) => pinned,
+                    PortPlan::Dynamic { .. } => fake_allocate(&resident),
+                };
+                resident.push((format!("local:model-{i}"), port));
+            }
+
+            let mut ports: Vec<u16> = resident.iter().map(|(_, port)| *port).collect();
+            let residents = ports.len();
+            ports.sort_unstable();
+            ports.dedup();
+            prop_assert_eq!(
+                ports.len(),
+                residents,
+                "two resident models were given the same port: {:?}",
+                resident
+            );
+        }
+
+        /// Feature: zoc-studio-ui-rebuild, task 11.7 (UR10.1): a pin nobody holds
+        /// is honoured exactly as typed, so the single-model case keeps the port
+        /// the user chose rather than drifting to an OS-assigned one.
+        #[test]
+        fn prop_a_free_pin_is_never_reassigned(
+            pin in 1u16..=65_535,
+            others in prop::collection::vec(1u16..=65_535, 0..8),
+        ) {
+            let held: Vec<(String, u16)> = others
+                .into_iter()
+                .filter(|port| *port != pin)
+                .enumerate()
+                .map(|(i, port)| (format!("local:other-{i}"), port))
+                .collect();
+            prop_assert_eq!(plan_port(Some(pin), &held), PortPlan::Pinned(pin));
+        }
     }
 }

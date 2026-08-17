@@ -120,7 +120,11 @@ export function TranscriptRowView({
 
     case "usage":
       return attribute(
-        <UsageRow usage={row.usage} {...(row.model === undefined ? {} : { model: row.model })} />,
+        <UsageRow
+          usage={row.usage}
+          {...(row.model === undefined ? {} : { model: row.model })}
+          {...(row.durationMs === undefined ? {} : { durationMs: row.durationMs })}
+        />,
       );
 
     case "error":

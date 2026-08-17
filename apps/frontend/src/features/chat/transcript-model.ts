@@ -108,6 +108,8 @@ export type TranscriptRow = (
       readonly id: string;
       readonly usage: UsagePart;
       readonly model?: string;
+      /** Wall time for the Run, once it has settled (ui-rebuild UR10.3). */
+      readonly durationMs?: number;
     }
   | { readonly kind: "error"; readonly id: string; readonly error: ErrorPart | RunLifecyclePart }
   | { readonly kind: "compaction"; readonly id: string; readonly compaction: CompactionPart }
@@ -179,6 +181,22 @@ function stringOf(value: unknown): string | undefined {
 
 function numberOf(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Wall time for a settled Run, from its message metadata (ui-rebuild UR10.3).
+ *
+ * `undefined` while the Run streams — `finishedAt` is null until it settles, and a duration that
+ * is still growing belongs to the header's pill, not to a transcript row that would then be wrong
+ * the moment it rendered. `undefined` too for timestamps that do not parse or that run backwards:
+ * a negative duration is a clock problem, and showing it as a figure states a fact about the model.
+ */
+function runDurationOf(metadata: ZocUIMessage["metadata"]): number | undefined {
+  if (metadata?.finishedAt === null || metadata?.finishedAt === undefined) return undefined;
+  const startedAt = Date.parse(metadata.startedAt);
+  const finishedAt = Date.parse(metadata.finishedAt);
+  if (!Number.isFinite(startedAt) || !Number.isFinite(finishedAt)) return undefined;
+  return finishedAt >= startedAt ? finishedAt - startedAt : undefined;
 }
 
 function pathsOf(value: unknown): readonly string[] | undefined {
@@ -365,6 +383,10 @@ export function rowsOfMessage(
   const lastLifecycle = lifecycles.at(-1)?.data;
   const terminal = lastLifecycle !== undefined && TERMINAL_RUN_STATES.has(lastLifecycle.state);
   const model = message.metadata?.model ?? lastLifecycle?.model ?? undefined;
+  // UR10.3's reasoning half: how long the Run took, from the two timestamps the metadata already
+  // carries. Derived rather than carried on a part — the wire has no field for it and does not need
+  // one, because `finishedAt` is written exactly when the Run settles.
+  const runDurationMs = runDurationOf(message.metadata);
   // A dedicated error part outranks a failed lifecycle as the thing that explains a failure, so the
   // lifecycle only produces a row when nothing else will. Without this rule a failed Run renders its
   // reason twice; without the lifecycle fallback, the transport's interrupted terminal — which is a
@@ -549,6 +571,7 @@ export function rowsOfMessage(
             id,
             usage: part.data,
             ...(model === undefined ? {} : { model }),
+            ...(runDurationMs === undefined ? {} : { durationMs: runDurationMs }),
           }),
         );
         return;

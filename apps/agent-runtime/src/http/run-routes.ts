@@ -81,6 +81,24 @@ const modelRefSchema = z.object({
 });
 
 /**
+ * The Session's model pins — ui-rebuild UR10.4, task 11.9.
+ *
+ * `summarisation` is the only member, because it is the only class a Run performs
+ * besides the reasoning loop. The two absences are deliberate:
+ *
+ * - **No `reasoning`.** `modelRef` already *is* the reasoning choice, and a second
+ *   field naming the same thing is a second field that can contradict it. The
+ *   policy still honours a reasoning pin (`routeTask`'s rule 1) — nothing on this
+ *   route can produce one.
+ * - **No `commit-message`.** A Run never writes one; `/v1/commit-message` carries
+ *   its own pin, so a field here would be accepted, stored nowhere and read by
+ *   nobody.
+ */
+const taskPinsSchema = z.strictObject({
+  summarisation: modelRefSchema.optional(),
+});
+
+/**
  * `strictObject`, so an unknown field is a 422 rather than a shrug.
  *
  * This is where R7.8 is enforced rather than merely intended: `api_key` has no
@@ -112,6 +130,8 @@ const runBodySchema = z.strictObject({
    */
   isolation: z.boolean().default(false),
   modelRef: modelRefSchema,
+  /** Per-class overrides for this Session (UR10.4). Absent means the policy decides. */
+  pins: taskPinsSchema.optional(),
 });
 
 export type RunRequest = z.infer<typeof runBodySchema>;

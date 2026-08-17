@@ -260,7 +260,9 @@ async fn spawn_once<R: Runtime>(
     }
     cmd = cmd.env(
         "ZOC_STUDIO_LLAMACPP_STATE_PATH",
-        runtime_state_path().to_string_lossy().to_string(),
+        crate::llama_server::runtime_state_path()
+            .to_string_lossy()
+            .to_string(),
     );
     let workspace = app.state::<Arc<WorkspaceState>>();
     if let Some(root) = workspace.get() {
@@ -627,14 +629,6 @@ pub fn agent_restart(state: tauri::State<'_, Arc<AgentSupervisor>>) {
     state.restart();
 }
 
-fn runtime_state_path() -> std::path::PathBuf {
-    let base = dirs::home_dir()
-        .map(|h| h.join(".zoc-studio"))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let _ = std::fs::create_dir_all(&base);
-    base.join("llamacpp-runtime.json")
-}
-
 fn open_log(path: &std::path::Path) -> Result<std::fs::File> {
     Ok(std::fs::OpenOptions::new()
         .create(true)
@@ -977,6 +971,17 @@ async fn runtime_spawn_once<R: Runtime>(
         .context("agent runtime sidecar binary not configured")?;
 
     cmd = cmd.env("ZOC_RUNTIME_TOKEN", token.clone());
+
+    // ui-rebuild UR10.1: the llama.cpp port is allocated by the OS per resident
+    // model, so the runtime can no longer assume 8080. The path, not the URL —
+    // this process outlives every load and unload, and the file is rewritten on
+    // each one.
+    cmd = cmd.env(
+        "ZOC_STUDIO_LLAMACPP_STATE_PATH",
+        crate::llama_server::runtime_state_path()
+            .to_string_lossy()
+            .to_string(),
+    );
 
     // Workspace_Services is the retained Python surface. Reading its port here
     // rather than at supervisor start is deliberate: it restarts on its own

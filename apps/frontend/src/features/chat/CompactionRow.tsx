@@ -40,7 +40,7 @@ import { ChevronRight, FoldVertical } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import type { CompactionPart } from "@zoc-studio/shared-types";
-import { formatTokens } from "./usage-figures";
+import { formatRunDuration, formatTokens } from "./usage-figures";
 
 export interface CompactionRowProps {
   compaction: CompactionPart;
@@ -64,6 +64,15 @@ export function CompactionRow({ compaction, resolveFoldedTurn, className }: Comp
   const turnWord = foldedTurnCount === 1 ? "turn" : "turns";
   const headline = `Folded ${String(foldedTurnCount)} earlier ${turnWord}`;
   const tokens = `${formatTokens(contextTokensBefore)} → ${formatTokens(contextTokensAfter)} tokens`;
+  // UR10.3, for the summarisation class. Both halves or neither: a model with no duration
+  // beside it invites the reading that the fold was free, and a duration with no model
+  // attributes it to whatever the reader assumes ran — which, under UR10.2's routing, is
+  // exactly the wrong model. Absent for a record written before the fields existed.
+  const duration = formatRunDuration(compaction.durationMs);
+  const ranOn =
+    compaction.model !== null && compaction.model !== undefined && compaction.model.length > 0
+      ? `${compaction.model}${duration === null ? "" : ` · ${duration}`}`
+      : null;
 
   return (
     <div
@@ -78,7 +87,7 @@ export function CompactionRow({ compaction, resolveFoldedTurn, className }: Comp
           data-zoc-compaction-trigger=""
           // Both facts in the name, so the collapsed row is complete to a screen reader without
           // being expanded — which is the whole claim R34.3's "one collapsed row" makes.
-          aria-label={`${headline}, ${tokens}`}
+          aria-label={`${headline}, ${tokens}${ranOn === null ? "" : `, summarised by ${ranOn}`}`}
         >
           <ChevronRight
             aria-hidden
@@ -113,6 +122,21 @@ export function CompactionRow({ compaction, resolveFoldedTurn, className }: Comp
           >
             {tokens}
           </span>
+          {ranOn === null ? null : (
+            <>
+              <span aria-hidden style={{ color: "var(--zoc-text-faint)" }}>
+                ·
+              </span>
+              <span
+                className="truncate font-mono tabular-nums"
+                data-zoc-compaction-model=""
+                title={ranOn}
+                style={{ color: "var(--zoc-text-faint)", fontSize: "var(--zoc-text-label)" }}
+              >
+                {ranOn}
+              </span>
+            </>
+          )}
         </CollapsibleTrigger>
 
         <CollapsibleContent data-zoc-compaction-detail="">

@@ -32,7 +32,9 @@ import { createRequestListener } from "../../main.ts";
 import { buildRoutes, type Router } from "../routes.ts";
 import { registerMcpRoutes } from "../mcp-routes.ts";
 import { McpControl } from "../../mcp/control.ts";
-import { effectiveOffline, providerFetchThrough } from "../../composition.ts";
+import { effectiveOffline, buildRuntimeRoutes, providerFetchThrough } from "../../composition.ts";
+import { createEditorGenerator } from "../../agent/editor-generate.ts";
+import type { EditorGenerateRequest } from "../editor-routes.ts";
 import { WorkspaceClient } from "../../tools/workspace-client.ts";
 import {
   authorizeProviderExecutedTool,
@@ -84,6 +86,12 @@ function startBridge(offline: boolean): Promise<void> {
             ? ["model catalog", "cloud providers", "MCP", "updater", "web search"]
             : [],
         });
+        return;
+      }
+      // The vault endpoint `secretSourceFromEnv` reads. Present so a cloud editor request
+      // gets past `resolveKey` and as far as the transport, which is where it is refused.
+      if (req.url === "/keys") {
+        send(200, { value: "sk-not-a-real-key" });
         return;
       }
       if (req.url === "/network/check") {
@@ -159,6 +167,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   delete process.env.ZOC_OFFLINE;
+  delete process.env.ZOC_DESKTOP_KEY_URL;
+  delete process.env.ZOC_RUNTIME_TOKEN;
   await new Promise<void>((resolve) => bridge.close(() => resolve()));
   if (api !== undefined) await new Promise<void>((resolve) => api.close(() => resolve()));
 });
@@ -398,6 +408,131 @@ describe("Feature: zoc-ui-rebuild, task 10.4: provider-native web search", () =>
       await authorizeProviderExecutedTool(context, { toolName: "web_search", kind: "network" }),
     ).toBe(true);
     expect(refusals).toEqual([]);
+  });
+});
+
+/* ── surface 4: the editor's completions and ⌘K ────────────────── */
+
+/*
+ * The hole 12.6's release audit found, and the reason a fourth surface joined this file.
+ *
+ * `createEditorGenerator` resolved its model without the guarded transport, so
+ * `/v1/completions` and `/v1/inline-edit` — ghost text on every keystroke, and ⌘K — went out
+ * through `globalThis.fetch` while a Run on the same cloud model was refused. UR8.2 puts the
+ * gate at one central point; what was missing was this call site asking for it, which is
+ * exactly the failure mode UR8.2 exists to prevent and the one A10 calls a partial surface.
+ */
+describe("Feature: zoc-ui-rebuild, task 12.6: the editor generator", () => {
+  /** One key, so the generator gets past `resolveKey` and as far as the transport. */
+  const secrets = { get: async () => "sk-not-a-real-key" };
+
+  function editorRequest(): EditorGenerateRequest {
+    return {
+      prompt: "complete this",
+      provider: "openai",
+      modelId: "gpt-4o-mini",
+      temperature: 0.1,
+      maxOutputTokens: 32,
+      stopSequences: [],
+      signal: new AbortController().signal,
+    };
+  }
+
+  async function drain(iterable: AsyncIterable<string>): Promise<string[]> {
+    const out: string[] = [];
+    for await (const chunk of iterable) out.push(chunk);
+    return out;
+  }
+
+  it("refuses a cloud completion, having asked the gate about the destination (UR8.1)", async () => {
+    await startBridge(true);
+    let dispatched = 0;
+    const generate = createEditorGenerator({
+      secrets,
+      fetch: providerFetchThrough(clientAgainstBridge(), async () => {
+        dispatched += 1;
+        return new Response("{}");
+      }),
+    });
+
+    // Fail-quiet, which is the editor routes' contract: `streamText` reports a transport
+    // error through `onError` and ends the text stream, so the surface shows no ghost text
+    // rather than a toast. The refusal is therefore observed on the transport, not thrown.
+    expect(await drain(generate(editorRequest()))).toEqual([]);
+    expect(dispatched).toBe(0);
+    // The load-bearing assertion, and the one the missing `fetch` failed: the SDK's request
+    // went through the guard rather than through `globalThis.fetch`. Untransported, the
+    // bridge is never asked at all — the keystroke simply leaves the machine.
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatch(/^https:\/\/api\.openai\.com\//);
+  });
+
+  it("carries the request through the same transport once offline mode is off", async () => {
+    await startBridge(false);
+    let dispatched = 0;
+    const generate = createEditorGenerator({
+      secrets,
+      fetch: providerFetchThrough(clientAgainstBridge(), async () => {
+        dispatched += 1;
+        return new Response("{}");
+      }),
+    });
+
+    // The canned body is not a completion stream, so the SDK gives up on it and the stream
+    // ends empty — after the dispatch, which is the fact under test. Asserting only the
+    // refusal above cannot tell an enforced gate from a client that never worked.
+    expect(await drain(generate(editorRequest()))).toEqual([]);
+    expect(dispatched).toBe(1);
+  });
+
+  /*
+   * The two above assert the generator. This one asserts the *wiring*, because that is where
+   * the defect lived: the module was always capable of taking a transport and `composition.ts`
+   * was the line that did not hand it one. A type cannot catch that — `fetch` is optional here
+   * for the same reason it is optional on the auxiliary generator, so the omission compiles.
+   */
+  it("refuses through the route table `composition.ts` builds, over HTTP (UR8.5)", async () => {
+    await startBridge(true);
+    process.env.ZOC_DESKTOP_KEY_URL = `${bridgeUrl}/keys`;
+    process.env.ZOC_RUNTIME_TOKEN = TOKEN;
+    let dispatched = 0;
+
+    const route = buildRuntimeRoutes({
+      env: { token: TOKEN, workspaceServicesUrl: DEAD_SERVICES, workspaceRoot: "/tmp" },
+      workspace: clientAgainstBridge(),
+      providerFetchImpl: async () => {
+        dispatched += 1;
+        return new Response("{}");
+      },
+    });
+    api = createServer(createRequestListener(createAdmission({ token: TOKEN }), route));
+    await new Promise<void>((resolve) =>
+      api.listen(0, "127.0.0.1", () => {
+        apiPort = (api.address() as AddressInfo).port;
+        resolve();
+      }),
+    );
+
+    const response = await fetch(`http://127.0.0.1:${apiPort}/v1/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        prefix: "const sum = (a: number, b: number) => ",
+        suffix: "\n",
+        language: "typescript",
+        filePath: "src/a.ts",
+        provider: "openai",
+        model: "gpt-4o-mini",
+      }),
+    });
+    const body = await response.text();
+
+    // 200 with an empty completion: the route fails quiet by contract, so the refusal is read
+    // on the transport rather than in the response.
+    expect(response.status).toBe(200);
+    expect(body).not.toContain("event: token");
+    expect(dispatched).toBe(0);
+    expect(asked.filter((url) => url.startsWith("https://api.openai.com/"))).toHaveLength(1);
   });
 });
 

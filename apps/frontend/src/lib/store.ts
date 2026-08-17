@@ -131,8 +131,6 @@ import {
   DEFAULT_TOP_K,
   DEFAULT_REPEAT_PENALTY,
   DEFAULT_MAX_TOKENS,
-  DEFAULT_HOST,
-  DEFAULT_PORT,
   loadLocalModels,
   readinessDeadlineSecs,
 } from "./local-models";
@@ -490,6 +488,20 @@ export interface AppState {
    *  bound in `sendUserMessage` (R1.1). `null` when no run is bound. */
   boundMessageId: string | null;
   selectedModel: { provider: string; model: string };
+  /**
+   * Per-Session background-task model pins — ui-rebuild UR10.4.
+   *
+   * Session id → the model the user pinned for that Session's *auxiliary* work: summarising a
+   * conversation to compact it, writing a commit message. Reasoning is `selectedModel` and is not
+   * here — two fields naming the reasoning model is two fields that can disagree.
+   *
+   * Nothing to do with `pinnedSessions`, which is the sessions list's own idea of a pin. An absent
+   * entry means Automatic, which is the default: the runtime's policy picks a cheaper model in the
+   * same provider, and nothing about the pin travels on the wire. Persisted under `MODEL_PINS_KEY`.
+   */
+  modelPins: Record<string, { provider: string; modelId: string }>;
+  /** Pin one Session's background model, or `null` to hand the choice back to the policy. */
+  setModelPin: (sessionId: string, model: { provider: string; modelId: string } | null) => void;
   /** Agent autonomy level for the active run config (R9.4). Replaces the
    *  previously hardcoded "High" badge in the Agent_Panel/Composer. */
   autonomy: AutonomyLevel;
@@ -889,6 +901,7 @@ export interface AppState {
 const STORAGE_KEY = "zoc-studio.layout.v2";
 const APPLIED_PATCHES_KEY = "zoc-studio.applied-patches.v1";
 const PINNED_SESSIONS_KEY = "zoc-studio.pinned-sessions.v1";
+const MODEL_PINS_KEY = "zoc-studio.model-pins.v1";
 const LAST_ACTIVE_SESSION_KEY = "zoc-studio.last-active-session.v1";
 
 const DEFAULT_LAYOUT: LayoutState = {
@@ -975,6 +988,46 @@ function persistPinnedSessions(pinned: Record<string, true>): void {
   if (typeof localStorage === "undefined") return;
   try {
     localStorage.setItem(PINNED_SESSIONS_KEY, JSON.stringify(Object.keys(pinned)));
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Session id → pinned background model (UR10.4).
+ *
+ * A half-read entry is dropped rather than repaired: a pin naming a provider with no model, or the
+ * reverse, cannot be routed, and inventing the missing half would run a Session's summaries against
+ * a model the user never chose.
+ *
+ * ponytail: entries for deleted Sessions are never pruned — same as `pinnedSessions`. Two strings per
+ * Session the user pinned; prune in `deleteSession` if the key ever grows enough to notice.
+ */
+function loadModelPins(): Record<string, { provider: string; modelId: string }> {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(MODEL_PINS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    const out: Record<string, { provider: string; modelId: string }> = {};
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value !== "object" || value === null) continue;
+      const { provider, modelId } = value as { provider?: unknown; modelId?: unknown };
+      if (typeof provider !== "string" || provider.length === 0) continue;
+      if (typeof modelId !== "string" || modelId.length === 0) continue;
+      out[id] = { provider, modelId };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistModelPins(pins: Record<string, { provider: string; modelId: string }>): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(MODEL_PINS_KEY, JSON.stringify(pins));
   } catch {
     /* ignore */
   }
@@ -1395,6 +1448,7 @@ export const useApp = create<AppState>((set, get) => ({
   runBudget: null,
   boundMessageId: null,
   selectedModel: { provider: "llamacpp", model: "" },
+  modelPins: loadModelPins(),
   autonomy: "High",
   agentMode: "agent",
   activeRunMode: null,
@@ -2727,6 +2781,17 @@ export const useApp = create<AppState>((set, get) => ({
     return true;
   },
 
+  setModelPin: (sessionId, model) => {
+    // A pin belongs to a Session; with none open there is nothing to attach one to, and writing under
+    // `""` would hand the next Session someone else's choice.
+    if (sessionId === "") return;
+    const next = { ...get().modelPins };
+    if (model === null) delete next[sessionId];
+    else next[sessionId] = { provider: model.provider, modelId: model.modelId };
+    persistModelPins(next);
+    set({ modelPins: next });
+  },
+
   togglePinnedSession: (id) => {
     const current = get().pinnedSessions;
     const next: Record<string, true> = { ...current };
@@ -3831,13 +3896,19 @@ export const useApp = create<AppState>((set, get) => ({
       if (local) {
         const ngl = local.n_gpu_layers ?? DEFAULT_N_GPU_LAYERS;
         // Optimistic UI: clear stale error, mark as loading.
-        set((s) => ({
+        set(() => ({
           llamaCppStatus: {
             running: false,
             state: "starting",
-            host: s.llamaCppStatus?.host ?? null,
-            port: s.llamaCppStatus?.port ?? null,
-            base_url: s.llamaCppStatus?.base_url ?? null,
+            // Not carried over from the model being replaced (ui-rebuild UR10.1):
+            // the supervisor allocates a port per resident model, so the outgoing
+            // model's endpoint names a port the incoming one will never bind, and
+            // anything resolving `base_url` in this window — `active-model-context`
+            // does, with no state check — would send its request there. Desktop_Core
+            // publishes the real port on the `starting` event a moment later.
+            host: null,
+            port: null,
+            base_url: null,
             loaded_model_id: local.id,
             loaded_model_path: local.path,
             n_gpu_layers: ngl,
@@ -3878,13 +3949,15 @@ export const useApp = create<AppState>((set, get) => ({
           .catch((err: unknown) => {
             if (request !== llamaLoadRequest) return;
             const msg = err instanceof Error ? err.message : String(err);
-            set((s) => ({
+            set(() => ({
               llamaCppStatus: {
                 running: false,
                 state: "error",
-                host: s.llamaCppStatus?.host ?? null,
-                port: s.llamaCppStatus?.port ?? null,
-                base_url: s.llamaCppStatus?.base_url ?? null,
+                // Same reason as the `starting` branch above: a failed load holds
+                // no port, and the previous model's is not this model's.
+                host: null,
+                port: null,
+                base_url: null,
                 loaded_model_id: null,
                 loaded_model_path: null,
                 n_gpu_layers: null,
@@ -5066,6 +5139,12 @@ async function resolveRunModelContext(state: AppState): Promise<RunModelContext>
   > = {};
 
   if (creds.provider === "llamacpp") {
+    // The supervisor's reported endpoint, and nothing else. This used to fall
+    // back to `http://{local.host}:{local.port}` when the status carried no
+    // `base_url`, which only ever worked because every model shared the
+    // compile-time port 8080; UR10.1 allocates a port per resident model, so a
+    // model record's `port` is a *request* the supervisor may not have honoured.
+    // With no endpoint the throw below is the right answer.
     baseUrl = state.llamaCppStatus?.base_url ?? null;
     if (model) {
       const local = loadLocalModels().find((lm) => lm.id === model);
@@ -5075,11 +5154,6 @@ async function resolveRunModelContext(state: AppState): Promise<RunModelContext>
         sampling.topK = local.top_k ?? DEFAULT_TOP_K;
         sampling.repeatPenalty = local.repeat_penalty ?? DEFAULT_REPEAT_PENALTY;
         sampling.maxTokens = local.max_tokens ?? DEFAULT_MAX_TOKENS;
-        if (!baseUrl) {
-          const host = local.host || DEFAULT_HOST;
-          const port = local.port || DEFAULT_PORT;
-          baseUrl = `http://${host}:${port}`;
-        }
       }
     }
     if (!model) {

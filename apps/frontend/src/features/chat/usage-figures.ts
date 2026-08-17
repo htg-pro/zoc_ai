@@ -26,6 +26,8 @@
 
 import type { UsagePart } from "@zoc-studio/shared-types";
 
+import { formatReasoningDuration } from "./reasoning-duration";
+
 /**
  * One cell of the usage line.
  *
@@ -35,7 +37,7 @@ import type { UsagePart } from "@zoc-studio/shared-types";
  * otherwise read out.
  */
 export interface UsageFigure {
-  readonly key: "input" | "output" | "cost" | "model" | "rate";
+  readonly key: "input" | "output" | "cost" | "model" | "duration" | "rate";
   /** Drawn in the line. */
   readonly value: string;
   /** Read aloud, as part of the row's accessible name. */
@@ -94,15 +96,37 @@ export function formatTokenRate(tokensPerSecond: number | null | undefined): str
 }
 
 /**
+ * How long a task took, or `null` when there is nothing to state (ui-rebuild UR10.3).
+ *
+ * The format is `formatReasoningDuration`'s, unchanged and deliberately shared: a reader
+ * comparing the reasoning row's elapsed time against this line is comparing two of the same
+ * quantity, and two formats for one unit would make that comparison arithmetic. Only the
+ * absence rule differs — R13.10's rule applied to a duration, so a Run still streaming shows
+ * no cell rather than a zero that reads as "instant".
+ */
+export function formatRunDuration(durationMs: number | null | undefined): string | null {
+  if (durationMs === null || durationMs === undefined) return null;
+  if (!Number.isFinite(durationMs) || durationMs < 0) return null;
+  return formatReasoningDuration(durationMs);
+}
+
+/**
  * The ordered cells for one Run's usage line.
  *
  * `model` comes from the caller rather than the part: `UsagePart` carries the accounting and the
  * context census, and the model reference lives on the Run's lifecycle part and its message
  * metadata. Passing it in keeps one part from having to mirror another's field.
+ *
+ * `durationMs` arrives the same way and for the same reason (ui-rebuild UR10.3). It is the
+ * reasoning class's half of "which model ran it and how long it took": the caller derives it from
+ * the message metadata's `startedAt`/`finishedAt`, which is wall time for the whole Run — the same
+ * quantity the runtime measures around an auxiliary call. Absent while a Run streams, because the
+ * header's pill is what reports a duration that is still growing.
  */
 export function usageFiguresOf(
   usage: Pick<UsagePart, "inputTokens" | "outputTokens" | "estimatedCostCents" | "tokensPerSecond">,
   model?: string,
+  durationMs?: number | null,
 ): readonly UsageFigure[] {
   const input = formatTokens(usage.inputTokens);
   const output = formatTokens(usage.outputTokens);
@@ -116,6 +140,14 @@ export function usageFiguresOf(
 
   if (model !== undefined && model.length > 0) {
     figures.push({ key: "model", value: model, spoken: `model ${model}` });
+  }
+
+  // Next to the model rather than at the end of the line: UR10.3 asks one question in
+  // two halves, and a reader answering "which model, and how long" should not have to
+  // read past the cost to finish it.
+  const duration = formatRunDuration(durationMs);
+  if (duration !== null) {
+    figures.push({ key: "duration", value: duration, spoken: `took ${duration}` });
   }
 
   const rate = formatTokenRate(usage.tokensPerSecond);

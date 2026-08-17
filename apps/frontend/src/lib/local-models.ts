@@ -79,8 +79,10 @@ export interface LocalModel {
    */
   host?: string;
   /**
-   * Port for llama-server to listen on. Defaults to `DEFAULT_PORT`
-   * (8080) when missing.
+   * Port to pin llama-server to, or absent for "let the OS choose one"
+   * (ui-rebuild UR10.1). A *request*, not a fact: the supervisor allocates
+   * another port when a resident model already holds this one, so the port a
+   * model actually got is only ever the one on its reported `base_url`.
    */
   port?: number;
   /** Default sampling temperature sent to `/v1/chat/completions`. */
@@ -124,6 +126,11 @@ export const DEFAULT_N_THREADS = 8;
 export const DEFAULT_N_BATCH = 2048;
 export const DEFAULT_FLASH_ATTN = false;
 export const DEFAULT_HOST = "127.0.0.1";
+/**
+ * The port the Add-model form seeds, and what a browser preview assumes for a
+ * hand-started llama-server. Not what an unpinned model gets: UR10.1 asks the OS
+ * for that, so nothing may derive an endpoint from this value.
+ */
 export const DEFAULT_PORT = 8080;
 export const DEFAULT_TEMPERATURE = 0.2;
 export const DEFAULT_TOP_P = 0.95;
@@ -132,7 +139,6 @@ export const DEFAULT_REPEAT_PENALTY = 1.1;
 export const DEFAULT_MAX_TOKENS = 4096;
 
 const MODELS_KEY = "zoc-studio.local-models.v1";
-const DEFAULTS_KEY = "zoc-studio.task-defaults.v1";
 
 // Pub/sub so other surfaces (e.g. the right-panel ModelPicker) can react
 // when the Settings page adds or removes a local model. localStorage only
@@ -328,22 +334,6 @@ export async function localModelFits(
     if (fit !== null) fits.set(id, fit);
   }
   return fits;
-}
-
-export function loadTaskDefaults(): Record<string, string> {
-  const store = storage();
-  if (!store) return {};
-  return safeParse<Record<string, string>>(store.getItem(DEFAULTS_KEY), {});
-}
-
-export function saveTaskDefaults(map: Record<string, string>): void {
-  const store = storage();
-  if (!store) return;
-  try {
-    store.setItem(DEFAULTS_KEY, JSON.stringify(map));
-  } catch {
-    /* ignore */
-  }
 }
 
 /** Derive a friendly default name from a path, e.g.

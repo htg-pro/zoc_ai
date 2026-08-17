@@ -491,6 +491,18 @@ export interface SummariseResult {
    * is not the answer.
    */
   readonly usage?: { readonly inputTokens: number; readonly outputTokens: number } | null;
+  /**
+   * Which model produced the summary, and how long it took (ui-rebuild UR10.3).
+   *
+   * Reported by the port rather than derived here, for the same reason the port
+   * exists at all: this module has no model of its own, so it cannot know that the
+   * routing policy sent the fold to something cheaper than the Session's own
+   * selection — and that substitution is precisely what UR10.3 asks the surface to
+   * show. Both stay optional, so a caller with a summariser that does not measure
+   * itself still folds and the row simply omits the line.
+   */
+  readonly model?: string | null;
+  readonly durationMs?: number | null;
 }
 
 /**
@@ -630,6 +642,10 @@ async function fold(
     contextTokensBefore: plan.contextTokensBefore,
     contextTokensAfter,
     summary: text,
+    // Passed through, not defaulted: the wire model reads absent as "unknown", and
+    // a zero duration would read as "instant".
+    ...(summary.model === undefined || summary.model === null ? {} : { model: summary.model }),
+    ...(typeof summary.durationMs === "number" ? { durationMs: summary.durationMs } : {}),
   });
 
   const request = applyFold(assembled, plan, {

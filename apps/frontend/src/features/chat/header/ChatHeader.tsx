@@ -30,7 +30,7 @@ import type { ReactNode } from "react";
 
 import { cn } from "@/lib/utils";
 import type { SessionListProps } from "@/features/sessions/SessionList";
-import { ChatMenu } from "./ChatMenu";
+import { ChatMenu, type ModelPin } from "./ChatMenu";
 import { ModelPicker } from "./ModelPicker";
 import { PermissionModeToggle } from "./PermissionModeToggle";
 import { RunStatusPill, type RunPillState } from "./RunStatusPill";
@@ -67,6 +67,9 @@ export interface ChatHeaderProps {
   /** The next Run's worktree isolation, in the menu rather than on the row (ui-rebuild UR9.1). */
   isolation?: boolean;
   onIsolationChange?: (isolation: boolean) => void;
+  /** The Session's background-task model pin, also in the menu (ui-rebuild UR10.4). */
+  pinnedModel?: ModelPin | null;
+  onPinModelChange?: (model: ModelPin | null) => void;
   className?: string;
 }
 
@@ -91,6 +94,8 @@ export function ChatHeader({
   onOpenRules,
   isolation,
   onIsolationChange,
+  pinnedModel,
+  onPinModelChange,
   className,
 }: ChatHeaderProps) {
   return (
@@ -142,6 +147,9 @@ export function ChatHeader({
         {...(onOpenRules === undefined ? {} : { onOpenRules })}
         {...(isolation === undefined ? {} : { isolation })}
         {...(onIsolationChange === undefined ? {} : { onIsolationChange })}
+        {...(onPinModelChange === undefined
+          ? {}
+          : { onPinModelChange, models, selectedModel, pinnedModel: pinnedModel ?? null })}
       />
     </header>
   );

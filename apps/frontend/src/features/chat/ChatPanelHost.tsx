@@ -43,6 +43,7 @@ import { provenanceCommitTrailer, provenanceExport, runtimeRestart } from "@/lib
 import { currentViewerContext } from "@/lib/viewer-context";
 import { getWorkspaceServicesClient } from "@/lib/workspace-services-client";
 import { ChatPanel } from "./ChatPanel";
+import type { ModelPin } from "./header/ChatMenu";
 import type { PermissionMode } from "./composer/mode-consequence";
 import { transcriptionBackendFor, transcriptionSetting } from "./composer/voice-input";
 import { modelChoice, type ModelChoice } from "./header/model-catalogue";
@@ -166,6 +167,21 @@ export function ChatPanelHost({ className }: { className?: string }) {
       setSelectedModel({ provider: model.provider, model: model.modelId });
     },
     [setSelectedModel],
+  );
+
+  // ── The Session's background-task model (UR10.4) ─────────────────────
+  //
+  // Store-backed rather than panel state, unlike Permission_Mode below: Source_Control reads the same
+  // pin when it asks for a commit message (`activeSessionModelPin`), so a per-window `useState` would
+  // give the two surfaces different answers for one Session.
+  const modelPins = useApp((state) => state.modelPins);
+  const setModelPin = useApp((state) => state.setModelPin);
+  const pinnedModel = modelPins[sessionId] ?? null;
+  const onPinModelChange = useCallback(
+    (model: ModelPin | null) => {
+      setModelPin(sessionId, model);
+    },
+    [setModelPin, sessionId],
   );
 
   // ── The restored transcript (R15.6) ─────────────────────────────────
@@ -308,6 +324,8 @@ export function ChatPanelHost({ className }: { className?: string }) {
             onRenameSession,
             onDeleteSession,
             onRestartRuntime: runtimeRestart,
+            pinnedModel,
+            onPinModelChange,
           })}
     />
   );

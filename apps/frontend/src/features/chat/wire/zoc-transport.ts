@@ -114,6 +114,15 @@ export interface SubmissionContext {
    * checkout. The runtime does it at the moment a Slot is granted instead (UR9.5).
    */
   readonly isolation?: boolean;
+  /**
+   * The Session's model pins — ui-rebuild UR10.4.
+   *
+   * `summarisation` only, matching the route's schema: it is the one auxiliary class a Run performs,
+   * and `modelRef` above already is the reasoning choice. Absent when the Session is on Automatic,
+   * so the policy's own arithmetic decides — a pin echoing the selection would read as a user
+   * correction and silence the policy for no reason.
+   */
+  readonly pins?: { readonly summarisation?: ModelRef };
 }
 
 /** One Run the transport is following, as the surface needs to see it. */
@@ -315,6 +324,19 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
       // Omitted when it is off, because the runtime's schema already defaults it to false and a
       // `false` on the wire would claim the surface asked about isolation when it never did.
       ...(submission.isolation === true ? { isolation: true } : {}),
+      // Through `wireProviderId` for the same reason `modelRef` is: a pinned local model carries the
+      // renderer's provider id, and a pin the runtime cannot resolve is worse than no pin — it fails
+      // the whole auxiliary call rather than falling back.
+      ...(submission.pins?.summarisation === undefined
+        ? {}
+        : {
+            pins: {
+              summarisation: {
+                provider: wireProviderId(submission.pins.summarisation.provider),
+                modelId: submission.pins.summarisation.modelId,
+              },
+            },
+          }),
       modelRef: {
         // The renderer's provider ids and the runtime's agree on everything but
         // llama.cpp; `wireProviderId` is the one place that difference is spent.

@@ -4,7 +4,7 @@ All notable changes to Zoc AI.
 
 ## [0.0.3] - 2026-08-11
 
-Interface release: six surfaces rebuilt against the design canvas, and five
+Interface release: six surfaces rebuilt against the design canvas, and seven
 defects where the interface asserted something untrue fixed at the producer.
 Full notes in [`RELEASE_NOTES_v0.0.3.md`](./RELEASE_NOTES_v0.0.3.md).
 
@@ -17,13 +17,19 @@ Full notes in [`RELEASE_NOTES_v0.0.3.md`](./RELEASE_NOTES_v0.0.3.md).
   counted an empty set ("0 of 0" beside "1 hunk") and Apply was permanently
   disabled. The runtime now emits one part per file in a mutation call, before
   the approval gate resolves, with content-derived hunk ids that survive a
-  re-emission.
+  re-emission. Accepting a subset works: the selection travels with the decision
+  and the runtime narrows the call, refusing an empty selection rather than
+  applying the whole thing.
 - An approval request is retracted when the run it belonged to is gone, instead
   of rendering "already decided" beneath a live Approve control.
 - A run that ends by calling `declare_complete` settles. The call has no
   executor, so it never resolved and the run indicator span for ever; the
   settlement is written inside the stream, where the terminal lifecycle is.
 - Tool rows show measured durations rather than "—".
+- Offline mode refuses the editor's provider calls. Ghost text and ⌘K resolved
+  their model without the checked transport, so a cloud Run was refused while
+  autocomplete on the same model was not; the transport is now passed at the one
+  place that omitted it, and the guard drives the route over HTTP.
 - The bundled MCP servers start in the packaged build. `--collect-submodules`
   imported the package in a build interpreter that could not see `services/`,
   collected nothing, and exited 0; the old `--help` smoke test returned before
@@ -44,6 +50,9 @@ Full notes in [`RELEASE_NOTES_v0.0.3.md`](./RELEASE_NOTES_v0.0.3.md).
   Activity bar, or "View: Show Assistant".
 - First run is a full-viewport surface with named steps and a running summary of
   what has been chosen. The step machine is unchanged.
+- The first-run model step downloads from the catalog when **Enable model
+  catalog** is on — three curated models, into the registry Settings → Models
+  writes to. Off by default, where the step is the manual `.gguf` picker.
 - Settings → First-time setup re-runs setup without claiming the app was never
   set up.
 - `--zoc-measure`, `--zoc-font-display`, `--zoc-text-display` tokens; the display
@@ -51,9 +60,9 @@ Full notes in [`RELEASE_NOTES_v0.0.3.md`](./RELEASE_NOTES_v0.0.3.md).
 
 ### Known limitations
 
-Per-hunk apply (the selection does not yet travel with the approval decision);
-the Assistant view hides the Explorer, dock and right rail; the model catalog is
-not in first run; one theme. `cargo clippy`/`fmt` remain red on untouched files.
+The Assistant view hides the Explorer, dock and right rail; the model catalog is
+off by default, so a first run that leaves it off needs a `.gguf` already on
+disk; one theme. `cargo clippy` remains red on untouched files (`fmt` is clean).
 
 ## [0.0.2] - 2026-07-25
 

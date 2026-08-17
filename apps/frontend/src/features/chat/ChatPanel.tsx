@@ -56,6 +56,7 @@ import { DegradedSecretsStrip } from "./DegradedSecretsStrip";
 import { EmptyState } from "./EmptyState";
 import { ErrorRow } from "./ErrorRow";
 import { ChatHeader } from "./header/ChatHeader";
+import type { ModelPin } from "./header/ChatMenu";
 import type { ModelChoice } from "./header/model-catalogue";
 import { gateReasonOf, isSubmittable } from "./header/model-catalogue";
 import {
@@ -106,6 +107,17 @@ export interface ChatPanelProps {
 
   permissionMode: PermissionMode;
   onPermissionModeChange: (mode: PermissionMode) => void;
+
+  /**
+   * The Session's background-task model pin, and how to change it — ui-rebuild UR10.4.
+   *
+   * A prop rather than panel state, unlike `isolation`: the pin outlives the panel and is read by a
+   * second surface (Source_Control asks for a commit message with it), so the Session owns it and the
+   * panel reports the user's choice upwards. `null` is Automatic — the policy decides, and no pin
+   * travels on the wire at all.
+   */
+  pinnedModel?: ModelPin | null;
+  onPinModelChange?: (model: ModelPin | null) => void;
 
   /** The mention snapshot the composer indexes (R12.2). */
   candidates?: readonly MentionCandidate[];
@@ -167,6 +179,8 @@ export function ChatPanel(props: ChatPanelProps) {
     onAddKey,
     permissionMode,
     onPermissionModeChange,
+    pinnedModel = null,
+    onPinModelChange,
     candidates = NO_CANDIDATES,
     onSelectSession,
     onCompact,
@@ -423,6 +437,10 @@ export function ChatPanel(props: ChatPanelProps) {
             }),
         ...(Object.keys(ruleEnabled).length === 0 ? {} : { rulesSelection: ruleEnabled }),
         ...(isolation ? { isolation: true } : {}),
+        // The Session's correction of the routing policy, fixed at submission time like the rest of
+        // this record (UR10.4). Only `summarisation`: it is the one auxiliary class a Run performs,
+        // and the reasoning model is `modelRef` above.
+        ...(pinnedModel === null ? {} : { pins: { summarisation: pinnedModel } }),
       };
       clearError();
       void sendMessage({
@@ -430,7 +448,7 @@ export function ChatPanel(props: ChatPanelProps) {
         files: (submission.attachments ?? []).map(attachmentFilePart),
       });
     },
-    [permissionMode, ruleEnabled, isolation, clearError, sendMessage],
+    [permissionMode, ruleEnabled, isolation, pinnedModel, clearError, sendMessage],
   );
 
   const [queue, setQueue] = useState<readonly ComposerSubmission[]>([]);
@@ -682,6 +700,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 onOpenRules: () => setRulesOpen(true),
                 isolation,
                 onIsolationChange: setIsolation,
+                ...(onPinModelChange === undefined ? {} : { pinnedModel, onPinModelChange }),
                 ...(run.active ? { onCancelRun: handleCancel } : {}),
               })}
         />

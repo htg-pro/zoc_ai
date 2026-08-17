@@ -94,6 +94,8 @@ export interface CompactionPart extends PartBase {
   contextTokensBefore: number;
   contextTokensAfter: number;
   summary: string;
+  model?: string | null;
+  durationMs?: number | null;
 }
 
 export interface DiffPart extends PartBase {

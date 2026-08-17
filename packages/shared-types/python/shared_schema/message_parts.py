@@ -512,6 +512,14 @@ class CompactionPart(PartBase):
     context_tokens_after: int = Field(alias="contextTokensAfter", ge=0)
     #: The summary text that replaced the folded messages.
     summary: str
+    #: Which model summarised, and how long it took (ui-rebuild UR10.3).
+    #:
+    #: Optional because the fold predates the routing policy and a record written
+    #: without them is still a valid record — the row simply omits the line rather
+    #: than claiming a model it does not know. `model` is the wire id alone, as on
+    #: `RunLifecyclePart`, because that is what the surface already shows a user.
+    model: str | None = None
+    duration_ms: int | None = Field(default=None, alias="durationMs", ge=0)
 
     @model_validator(mode="after")
     def the_fold_is_a_reduction(self) -> Self:

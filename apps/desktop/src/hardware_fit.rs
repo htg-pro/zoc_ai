@@ -4,6 +4,10 @@
 //! this machine? Nothing created this before, and both the panel shell (22.1)
 //! and the model picker (22.2) consume it.
 //!
+//! [`plan_residency`] asks the same question of a *pool* — can this model be kept
+//! resident alongside the ones already loaded (ui-rebuild UR10.5) — and answers it
+//! through `classify_fit`, so both verdicts come from one piece of arithmetic.
+//!
 //! The command is a thin shell over [`classify_fit`], which is pure. That split
 //! is the whole design: hardware probing cannot be exercised in a unit test, but
 //! the arithmetic that turns three numbers into one of three states can be —
@@ -174,6 +178,91 @@ pub fn classify_fit(inputs: FitInputs) -> HardwareFit {
     }
 }
 
+/// Whether one more model can be kept resident (ui-rebuild UR10.5).
+///
+/// `Refuse` carries the models that would have to be evicted, in the order they
+/// would go, and its reason names them: a refusal the user cannot act on is a
+/// failed load with extra steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResidencyPlan {
+    Admit,
+    Refuse { evict: Vec<String>, reason: String },
+}
+
+/// Decide whether `incoming` can join the models already resident (UR10.5).
+///
+/// `resident` pairs each *other* resident model's id with its weights on disk, in
+/// load order — oldest first, which is the order they would be evicted in.
+///
+/// The arithmetic is delegated to [`classify_fit`] rather than repeated: the
+/// residency question *is* the fit question asked about the sum of the weights, so
+/// the overhead multiplier, the VRAM-vs-RAM rule and the "could not be detected"
+/// verdict are inherited rather than re-derived. It also makes the refusal's
+/// promise checkable — the eviction list stops at the first prefix `classify_fit`
+/// no longer calls `Exceeds`, so "unload these and it fits" is that same
+/// function's answer rather than this one's guess.
+///
+/// Two boundaries are deliberate:
+///
+/// - **Nothing else resident → always admit.** That is the single-model load, and
+///   it must behave exactly as it did before the pool could hold more than one
+///   model (UR10.6). A model too large for the machine on its own is the picker's
+///   warning to give ([`local_model_hardware_fit`]), not a new refusal invented
+///   here.
+/// - **A model that will not fit even alone names nothing.** `evict` comes back
+///   empty and the reason says so, because listing every resident model under an
+///   instruction that would not help is worse than saying we cannot help.
+///
+/// ponytail: every resident model is charged against the *incoming* load's memory
+/// target, so a CPU-only resident is counted against VRAM when the new load
+/// offloads. Upgrade path if mixed offload becomes common: record each entry's
+/// `n_gpu_layers` in the pool and sum the two budgets separately.
+pub fn plan_residency(incoming: FitInputs, resident: &[(String, u64)]) -> ResidencyPlan {
+    if resident.is_empty() {
+        return ResidencyPlan::Admit;
+    }
+
+    let plus = |extra: u64| FitInputs {
+        model_size_bytes: incoming.model_size_bytes.saturating_add(extra),
+        ..incoming
+    };
+    let exceeds = |extra: u64| classify_fit(plus(extra)).state == FitState::Exceeds;
+
+    let occupied = resident
+        .iter()
+        .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
+    if !exceeds(occupied) {
+        return ResidencyPlan::Admit;
+    }
+
+    let mut freed = 0u64;
+    let mut evict: Vec<String> = Vec::new();
+    let mut made_room = false;
+    for (id, bytes) in resident {
+        freed = freed.saturating_add(*bytes);
+        evict.push(id.clone());
+        if !exceeds(occupied.saturating_sub(freed)) {
+            made_room = true;
+            break;
+        }
+    }
+
+    // The whole residency's verdict supplies the figures; only the instruction differs.
+    let reason = classify_fit(plus(occupied)).reason;
+    if !made_room {
+        evict.clear();
+        return ResidencyPlan::Refuse {
+            evict,
+            reason: format!("{reason} Unloading the other resident models would not free enough."),
+        };
+    }
+    let named = evict.join(", ");
+    ResidencyPlan::Refuse {
+        reason: format!("{reason} Unload {named} to make room."),
+        evict,
+    }
+}
+
 /// Probe the machine and classify one local model file (R13.6).
 ///
 /// `model` is a filesystem path to the GGUF. `n_gpu_layers` is the caller's
@@ -195,6 +284,7 @@ pub fn local_model_hardware_fit(model: String, n_gpu_layers: Option<u32>) -> Har
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn gb(n: f64) -> u64 {
         (n * BYTES_PER_GB) as u64
@@ -284,6 +374,176 @@ mod tests {
         });
         assert_eq!(fit.state, FitState::Exceeds);
         assert!(fit.reason.contains("could not be measured"));
+    }
+
+    // ── Residency: can one more model be kept resident? (UR10.5, UR10.6) ──────
+
+    /// `(id, bytes)` for a resident model of `size_gb`, in the shape the pool hands
+    /// [`plan_residency`].
+    fn resident(id: &str, size_gb: f64) -> (String, u64) {
+        (id.to_string(), gb(size_gb))
+    }
+
+    #[test]
+    fn a_residency_that_will_not_fit_is_refused_naming_the_model_to_evict() {
+        // 8 GB free; a 6 GB model resident and a 4 GB one incoming needs 12.5 GB.
+        // Unloading the resident one leaves 5.0 GB required against 8 GB, which fits.
+        let plan = plan_residency(
+            inputs(4.0, Some(16.0), Some(8.0), None, 0),
+            &[resident("local:qwen3-8b", 6.0)],
+        );
+        match plan {
+            ResidencyPlan::Refuse { evict, reason } => {
+                assert_eq!(evict, vec!["local:qwen3-8b"]);
+                // UR10.5's whole point: the refusal says *which* model is in the way.
+                assert!(
+                    reason.contains("local:qwen3-8b"),
+                    "unnamed evictee: {reason}"
+                );
+                assert!(reason.contains("12.5 GB"), "no figures: {reason}");
+            }
+            ResidencyPlan::Admit => panic!("a 12.5 GB residency was admitted into 8 GB"),
+        }
+    }
+
+    #[test]
+    fn a_residency_with_room_is_admitted() {
+        let plan = plan_residency(
+            inputs(4.0, Some(64.0), Some(32.0), None, 0),
+            &[resident("local:a", 4.0)],
+        );
+        assert_eq!(plan, ResidencyPlan::Admit);
+    }
+
+    #[test]
+    fn the_single_model_load_is_never_refused() {
+        // UR10.6: with nothing else resident this is the one-model load, which must
+        // behave exactly as it did before the pool held more than one model — even
+        // for a model far too large, whose warning is the picker's to give.
+        let plan = plan_residency(inputs(70.0, Some(8.0), Some(4.0), None, 0), &[]);
+        assert_eq!(plan, ResidencyPlan::Admit);
+    }
+
+    #[test]
+    fn the_oldest_models_are_named_first_until_there_is_room() {
+        // 10 GB free. Resident 5 + 5, incoming 4 → 17.5 GB required. Dropping the
+        // oldest leaves 11.25 (still over); dropping both leaves 5.0.
+        let plan = plan_residency(
+            inputs(4.0, Some(32.0), Some(10.0), None, 0),
+            &[resident("local:oldest", 5.0), resident("local:newer", 5.0)],
+        );
+        match plan {
+            ResidencyPlan::Refuse { evict, reason } => {
+                assert_eq!(evict, vec!["local:oldest", "local:newer"]);
+                assert!(reason.contains("local:oldest, local:newer"), "{reason}");
+            }
+            ResidencyPlan::Admit => panic!("17.5 GB was admitted into 10 GB"),
+        }
+    }
+
+    #[test]
+    fn a_model_too_large_even_alone_names_nothing_to_evict() {
+        // Incoming 30 GB into 8 GB free: no eviction makes room, so promising one
+        // would be a lie. The refusal stands, the instruction does not.
+        let plan = plan_residency(
+            inputs(30.0, Some(16.0), Some(8.0), None, 0),
+            &[resident("local:a", 4.0)],
+        );
+        match plan {
+            ResidencyPlan::Refuse { evict, reason } => {
+                assert!(evict.is_empty(), "named a pointless eviction: {evict:?}");
+                assert!(!reason.contains("local:a"), "{reason}");
+                assert!(reason.contains("would not free enough"), "{reason}");
+            }
+            ResidencyPlan::Admit => panic!("30 GB was admitted into 8 GB"),
+        }
+    }
+
+    #[test]
+    fn an_undetectable_machine_admits_rather_than_refusing() {
+        // `classify_fit` answers `tight` when memory cannot be read; a refusal on a
+        // machine we could not measure would block a load that probably works.
+        let plan = plan_residency(
+            inputs(8.0, None, None, None, 0),
+            &[resident("local:a", 8.0)],
+        );
+        assert_eq!(plan, ResidencyPlan::Admit);
+    }
+
+    #[test]
+    fn offloaded_residency_is_judged_against_vram() {
+        // 24 GB of VRAM, 6 GB already resident on it, 16 GB incoming → 27.5 GB.
+        // The 64 GB of system RAM is irrelevant, exactly as for a single model.
+        let plan = plan_residency(
+            inputs(16.0, Some(64.0), Some(60.0), Some(24.0), 99),
+            &[resident("local:a", 6.0)],
+        );
+        match plan {
+            ResidencyPlan::Refuse { reason, .. } => {
+                assert!(reason.contains("video memory"), "{reason}");
+            }
+            ResidencyPlan::Admit => panic!("27.5 GB was admitted into 24 GB of VRAM"),
+        }
+    }
+
+    proptest! {
+        /// Feature: zoc-studio-ui-rebuild, task 11.10 (UR10.5, UR10.6): a refusal's
+        /// instruction is always true.
+        ///
+        /// The named eviction must actually make room — a message that says "unload
+        /// A" and then still would not fit is worse than no message, because the
+        /// user acts on it and loses a model for nothing.
+        #[test]
+        fn prop_a_named_eviction_always_makes_room(
+            incoming_gb in 0.5f64..40.0,
+            sizes in prop::collection::vec(0.5f64..40.0, 0..5),
+            avail in prop::option::of(1.0f64..64.0),
+            vram in prop::option::of(0.0f64..24.0),
+            layers in prop::sample::select(vec![0u32, 99]),
+        ) {
+            let pool: Vec<(String, u64)> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, size)| resident(&format!("local:m{i}"), *size))
+                .collect();
+            let incoming = FitInputs {
+                model_size_bytes: gb(incoming_gb),
+                total_memory_gb: Some(64.0),
+                available_memory_gb: avail,
+                vram_gb: vram,
+                n_gpu_layers: layers,
+            };
+            let occupied = pool.iter().fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
+            let footprint = |extra: u64| FitInputs {
+                model_size_bytes: incoming.model_size_bytes.saturating_add(extra),
+                ..incoming
+            };
+
+            match plan_residency(incoming, &pool) {
+                ResidencyPlan::Admit => {
+                    // Admitted means it fits — or that this is the single-model load,
+                    // which is never refused (UR10.6).
+                    prop_assert!(
+                        pool.is_empty()
+                            || classify_fit(footprint(occupied)).state != FitState::Exceeds
+                    );
+                }
+                ResidencyPlan::Refuse { evict, .. } if evict.is_empty() => {
+                    // Nothing to evict is only honest when the model does not fit alone.
+                    prop_assert_eq!(classify_fit(incoming).state, FitState::Exceeds);
+                }
+                ResidencyPlan::Refuse { evict, .. } => {
+                    // The evictions are a prefix of the pool, oldest first…
+                    let ids: Vec<String> = pool.iter().map(|(id, _)| id.clone()).collect();
+                    prop_assert_eq!(&evict[..], &ids[..evict.len()]);
+                    // …and carrying them out leaves a residency that fits.
+                    let kept: u64 = pool[evict.len()..]
+                        .iter()
+                        .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
+                    prop_assert_ne!(classify_fit(footprint(kept)).state, FitState::Exceeds);
+                }
+            }
+        }
     }
 
     #[test]

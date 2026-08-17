@@ -10,6 +10,10 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
+import { generateText } from "ai";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   DEFAULT_LOCAL_BASE_URL,
@@ -18,6 +22,7 @@ import {
   isLocalProvider,
   providerCatalogue,
   providerSpec,
+  residentLocalBaseUrl,
   resolveModel,
 } from "../registry.ts";
 import {
@@ -412,5 +417,123 @@ describe("the registry itself", () => {
 
   it("keys every secret under the retained keychain format (R23)", () => {
     expect(secretKeyName("openai")).toBe("provider.openai.api_key");
+  });
+});
+
+/**
+ * The local endpoint is discovered, not assumed — ui-rebuild UR10.1, task 11.7.
+ *
+ * Desktop_Core allocates the llama.cpp port from the OS per resident model, so
+ * `DEFAULT_LOCAL_BASE_URL` stopped being a fact about the running server. These
+ * assertions are the ones that fail if the constant is treated as one again: the
+ * *discovered* port has to reach the transport, and every way the published
+ * state can be unhelpful has to fall through rather than fail a Run.
+ */
+describe("ui-rebuild task 11.7: the resident llama.cpp endpoint is read from Desktop_Core (UR10.1)", () => {
+  const ENV_KEY = "ZOC_STUDIO_LLAMACPP_STATE_PATH";
+  const written: string[] = [];
+
+  /** Publish a runtime-state file the way `write_runtime_state` does. */
+  function publish(state: unknown): string {
+    const file = join(mkdtempSync(join(tmpdir(), "zoc-llamacpp-state-")), "llamacpp-runtime.json");
+    writeFileSync(file, typeof state === "string" ? state : JSON.stringify(state), "utf8");
+    written.push(file);
+    return file;
+  }
+
+  /** Records the URL the SDK was configured with, then refuses. */
+  function recorder(): { targets: string[]; fetch: typeof globalThis.fetch } {
+    const targets: string[] = [];
+    const impl = vi.fn(async (input: string | URL | Request) => {
+      targets.push(typeof input === "string" ? input : input.toString());
+      // Refusing is enough: the assertion is the URL, and a valid completion
+      // body would be a second thing to keep in step with the provider adapter.
+      throw new Error("recorded");
+    });
+    return { targets, fetch: impl as unknown as typeof globalThis.fetch };
+  }
+
+  afterEach(() => {
+    delete process.env[ENV_KEY];
+    for (const file of written.splice(0)) rmSync(file, { force: true });
+  });
+
+  it("reports no endpoint when Desktop_Core is not the one running this process", () => {
+    expect(residentLocalBaseUrl()).toBeNull();
+  });
+
+  it("reports no endpoint for a missing or unreadable state file", () => {
+    process.env[ENV_KEY] = join(tmpdir(), "zoc-llamacpp-state-absent", "llamacpp-runtime.json");
+    expect(residentLocalBaseUrl()).toBeNull();
+  });
+
+  it("reads the OS-allocated port off the published state", () => {
+    process.env[ENV_KEY] = publish({
+      running: true,
+      state: "ready",
+      host: "127.0.0.1",
+      port: 41_337,
+      base_url: "http://127.0.0.1:41337",
+      loaded_model_id: "qwen2.5-coder-7b",
+    });
+    expect(residentLocalBaseUrl()).toBe("http://127.0.0.1:41337/v1");
+  });
+
+  it("treats a server that has not reached ready as no endpoint", () => {
+    // `base_url` is absent until the state machine reaches `Ready`, so
+    // "starting" and "nothing resident" are deliberately the same answer.
+    for (const state of [
+      { running: false, state: "starting", host: "127.0.0.1", port: 41_338 },
+      { running: false, state: "stopped" },
+      { base_url: null },
+      { base_url: "" },
+      { base_url: 8080 },
+      '"not an object"',
+      "{ truncated",
+    ]) {
+      process.env[ENV_KEY] = publish(state);
+      expect(residentLocalBaseUrl()).toBeNull();
+    }
+  });
+
+  it("hands the discovered port to the transport, not the well-known one", async () => {
+    process.env[ENV_KEY] = publish({ base_url: "http://127.0.0.1:41337" });
+    const { targets, fetch } = recorder();
+
+    const { model } = resolveModel({
+      model: { provider: "local-llamacpp", modelId: "qwen2.5-coder-7b", baseUrl: null },
+      apiKey: null,
+      fetch,
+    });
+    await expect(generateText({ model, prompt: "hi", maxRetries: 0 })).rejects.toThrow();
+
+    // UR12.3: this oracle is a mock, so assert the mock was exercised.
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toBe("http://127.0.0.1:41337/v1/chat/completions");
+  });
+
+  it("still falls back to the well-known port when nothing is published", async () => {
+    const { targets, fetch } = recorder();
+
+    const { model } = resolveModel({
+      model: { provider: "local-llamacpp", modelId: "m", baseUrl: null },
+      apiKey: null,
+      fetch,
+    });
+    await expect(generateText({ model, prompt: "hi", maxRetries: 0 })).rejects.toThrow();
+    expect(targets).toEqual([`${DEFAULT_LOCAL_BASE_URL}/chat/completions`]);
+  });
+
+  it("prefers the endpoint the request names over the published one", async () => {
+    process.env[ENV_KEY] = publish({ base_url: "http://127.0.0.1:41337" });
+    const { targets, fetch } = recorder();
+
+    const { model } = resolveModel({
+      model: { provider: "local-llamacpp", modelId: "m", baseUrl: "http://127.0.0.1:39999/v1" },
+      apiKey: null,
+      fetch,
+    });
+    await expect(generateText({ model, prompt: "hi", maxRetries: 0 })).rejects.toThrow();
+    expect(targets).toEqual(["http://127.0.0.1:39999/v1/chat/completions"]);
   });
 });

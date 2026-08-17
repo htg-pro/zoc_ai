@@ -129,6 +129,14 @@ export const ErrorCode = {
    * already there to fall back on.
    */
   TITLE_GENERATION_FAILED: "title_generation_failed",
+
+  // ── Commit message (ui-rebuild UR10.2) ───────────────────────────────
+  /**
+   * The commit-message model call failed. Retryable, and the message box keeps
+   * whatever the user had typed — the generator is an offer, never a replacement
+   * the user cannot refuse.
+   */
+  COMMIT_MESSAGE_FAILED: "commit_message_failed",
 } as const;
 
 export type ZocErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];

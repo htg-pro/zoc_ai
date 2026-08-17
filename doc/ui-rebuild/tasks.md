@@ -1215,18 +1215,199 @@ glossary.
     starts it anyway, because refusing the turn would turn a degraded worktree into a dead one
   - _Requirements: UR9.6_
 
-- [ ] 11.7 `[Rust]` Turn the llama.cpp supervisor into a pool: dynamic ports replacing
+- [x] 11.7 `[Rust]` Turn the llama.cpp supervisor into a pool: dynamic ports replacing
       `llama_server.rs:40`'s `const PORT: u16 = 8080`, one supervisor per resident model,
       the existing four-state machine per entry rather than one global
+  - `LlamaPool` holds one `Arc<LlamaServerSupervisor>` per resident model and `entries.last()`
+    is the primary, so `llamacpp_status` still answers about the model the user just asked
+    for. The four-state machine moved _into_ the entry untouched — `generation` and
+    `load_lock` are per entry now, which is what lets two models start at once
+  - Ports come from `plan_port(requested, taken)`: absent or `0` → bind `127.0.0.1:0` and read
+    the port back, a free pin is honoured, and a pin a resident model already holds is
+    reassigned and names the holder. That last case is why Settings → Models can keep seeding
+    8080 unchanged. `prop_resident_models_never_share_a_port` and
+    `a_load_evicts_the_other_models_by_default` are the pair that pin it;
+    `prop_one_live_process` kept its name but says explicitly it is per supervisor now
+  - UR10.6 is the _absence_ of a change: `keep_resident` is unset on every current caller, so
+    one model still evicts the others and the single-model path is byte-identical
+  - The port had a second reader nobody would have found from the Rust side. The runtime
+    resolves a local model against a constant, and the editor routes are `z.strictObject`s
+    with no `baseUrl` field by design — so ghost-text and Cmd-K would have been pinned to
+    8080 for good the moment a catalogue download (which writes no `port`) got a dynamic one.
+    Desktop_Core now passes `ZOC_STUDIO_LLAMACPP_STATE_PATH` to the sidecar and
+    `residentLocalBaseUrl()` reads the published endpoint per call; 7 tests, three of them
+    driving the real transport and asserting the recorded URL
+  - Two renderer paths derived an endpoint instead of reading one, both reachable in the
+    window between "the gate saw a ready model" and "the request is built":
+    `setSelectedModel` carried the outgoing model's port into the incoming model's `starting`
+    status, and `resolveRunModelContext` fabricated `http://{record.host}:{record.port}`.
+    Both are gone, guarded by `llamacpp-endpoint-freshness.test.ts` — whose third test swaps
+    the model inside the awaited telemetry call, which is where that window actually is
+  - **Found, not guarded.** The load path's lock ordering (`admission` before `pool.admit`,
+    because `evict_others` replaces `entries` with the kept partition and a keeper that
+    joined outside the lock can be evicted between its `admit` and its own eviction) has no
+    automated test: the crate has no `tauri::test` harness, and a replica of `llamacpp_load`
+    would assert about the replica. It carries a `debug_assert!` in `evict_others` instead
+  - **Found, not fixed.** Removing the _selected_ model in Settings → Models clears the
+    selection without unloading, so its server stays resident (pre-existing, more visible
+    now). `LOCAL_PROVIDER_CEILING = 1` in the runtime only bites under `keep_resident: true`,
+    which nothing passes yet. Per-model renderer status and a pool-wide status command are
+    11.8's, with the bridge's `keepResident`
+  - Green: `cargo test --workspace` **323** (desktop lib 272, 0 failed, 1 ignored), frontend
+    **275 files / 1948 tests**, agent-runtime **46 / 626**; `pnpm typecheck` clean, `pnpm lint`
+    0 errors and the same 13 warnings, `cargo fmt --check` clean on both touched files,
+    clippy unchanged at 6 pre-existing warnings
   - _Requirements: UR10.1_
-- [ ] 11.8 Map task class → model by policy, covering summarisation, commit messages and the
+- [x] 11.8 Map task class → model by policy, covering summarisation, commit messages and the
       main reasoning loop; show per task which model ran it and how long it took
+  - One policy, `providers/task-routing.ts`, three classes. `reasoning` returns the Session's
+    selection unchanged — it reads as a no-op today and is the single line 11.9 has to reach.
+    The two auxiliary classes substitute only under three conditions at once: the **same
+    provider**, a strictly cheaper output price, and a context window no smaller than the
+    selection's. That first condition is the load-bearing one — routing must never widen the
+    set of hosts a Session talks to, or a fold would turn an offline-legal Run into an egress.
+    `task-routing.property.test.ts` states it as monotonic egress rather than as three
+    separate rules, because the three are only interesting together
+  - The auxiliary path is one provider call with no tools and no stream:
+    `agent/aux-generate.ts`, driving summarisation from the Run and commit messages from
+    `http/commit-message-routes.ts` (`POST /v1/commit-message`). The renderer's
+    `lib/commit-message-client.ts` assembles the staged diff per path — `git_diff` is
+    per-file, so the whole diff is a concatenation with a header per path, and the cap emits
+    `[diff truncated: N more file(s) omitted]` into the prompt: a message describing half a
+    commit is worse than one that says it only saw half
+  - **R34.1's automatic fold was dead and this is what found it.** `compactIfNeeded`, the
+    threshold, the writer and the pin the next Run reads all existed; the one missing piece
+    was `RunContext.compaction`, which composition never supplied, so a Session grew until the
+    provider refused it. The key is the routed generator now, which is also how the fold ends
+    up on the cheapest model on the same provider without the caller choosing it
+  - UR10.3 is three surfaces and one rule — an unmeasurable figure produces **no cell**, not a
+    zero (R13.10's rule, generalised). The usage line's `duration` needed no wire field: the
+    message metadata already carries `startedAt`/`finishedAt` and `finishedAt` is written on
+    `finish`, so a settled Run has a wall time, a streaming one has none, and a clock that ran
+    backwards or will not parse is refused rather than reported as a negative. CompactionRow
+    reads `model · duration`, and shows the model alone rather than a bare duration, because a
+    duration with no model misattributes the fold. The commit panel names the model that wrote
+    the message. `CompactionPart.model`/`durationMs` are the only wire additions, both
+    optional in both languages, so a record written before them omits the line
+  - The guard trap worth keeping: `vi.clearAllMocks()` clears calls but **not** the
+    implementations `mockResolvedValue` installed, so the truncation and empty-diff fixtures
+    leaked forward and nine of thirteen tests asserted the wrong failure. Per-test fixtures
+    are re-armed in `beforeEach`; the six mutations each killed exactly their own guard
+  - **Found, not fixed.** `agent/editor-generate.ts` still resolves without `providerFetch`,
+    so ghost-text and Cmd-K bypass the net guard (pre-existing UR8.7 hole, unchanged by this
+    work). The policy's local multi-model branch is unreachable until 11.9's pins and 11.10's
+    residency give it a second resident model to choose between
+  - Green: `cargo test --workspace` **323** (0 failed, 1 ignored), frontend **276 files / 1969
+    tests**, agent-runtime **49 / 652**; `pnpm typecheck` clean, `pnpm lint` 0 errors and the
+    same 13 warnings, traceability clean at 290 files
   - _Requirements: UR10.2, UR10.3_
-- [ ] 11.9 Let the user pin a model and override the policy for a Session. An automatic
+- [x] 11.9 Let the user pin a model and override the policy for a Session. An automatic
       choice the user cannot correct is worse than no automation
+  - One policy still, corrected in one place. The pin travels as `pins.summarisation` on
+    `POST /v1/runs` and as `pin` on `POST /v1/commit-message`, and both routes only **carry**
+    it — whether honouring it would widen egress stays `routeTask`'s decision, because a route
+    that resolved a pin itself would be a second, unaudited caller of that policy. Both bodies
+    are `z.strictObject`, so the nested pin is strict too
+  - **There is no `reasoning` member, deliberately.** `modelRef` already _is_ the reasoning
+    choice, so a `pins.reasoning` could only agree with it or contradict it; the schema has no
+    field for it and closed means 422. Accepting and ignoring one would silently drop the
+    correction the user just made
+  - The pin lives in `useApp` (`modelPins`, `setModelPin`, `localStorage` under
+    `zoc-studio.model-pins.v1`), not in panel state and not in a new module: it has two readers
+    — `ChatPanelHost` in React and `lib/commit-message-client.ts` from a button handler — and a
+    per-window `useState` would give Source_Control and the menu different answers for one
+    Session. `activeSessionModelPin()` is the one crossing point, so the renderer's `llamacpp`
+    becomes the runtime's `local-llamacpp` once. An untranslated pin is not a fallback to the
+    policy: the runtime cannot resolve it, so the auxiliary call fails outright with no surface
+    to report on
+  - A radio submenu over a boolean "use my model for background tasks": UR10.4 says pin _a
+    model_, and a boolean would make the wire pin always echo the selection — exactly what
+    11.8's own guard calls wrong. `pinnableModels` decides the rows and has two filters, each
+    removing a choice the runtime would refuse rather than honour: a keyless cloud model (the
+    same gate submission uses), and any cloud model while the selection is local (`routeTask`
+    refuses a pin that widens egress). The other direction is offered on purpose — pinning a
+    local model while chatting to a cloud one _narrows_ egress. The radio value is matched
+    against the offered rows rather than parsed, so a stale or unknown value degrades to
+    Automatic instead of naming half a model
+  - Automatic sends nothing at all, at three layers: the store deletes the entry rather than
+    recording a `null`, the panel omits `pins`, and the client omits `pin`. A pin filled in
+    from the selection reads to `routeTask` as a correction and stops it looking for the
+    cheaper model UR10.2 exists to find
+  - **Found and deleted:** Settings → Models' "Defaults per task" card. It persisted
+    `zoc-studio.task-defaults.v1` that **nothing read**, under five invented task keys
+    (`chat`/`edit`/`review`/`test`/`explain`) that are not the runtime's three classes, under a
+    header promising "the agent honours these unless overridden in a session" — the claim 11.9
+    actually implements. No test asserted it, so deletion was the smaller diff; `loadTaskDefaults`
+    and `saveTaskDefaults` went with it
+  - Eleven mutations, each killing exactly its own guard: strict `taskPinsSchema` ⇄ the
+    reasoning-pin 422; the route's `pins` field and the commit-message handler's spread ⇄ the
+    two carries-the-pin tests; an always-sent pin ⇄ the omission tests; optional `provider` ⇄
+    the half-reference 422; the panel's dispatch spread and the transport's `wireProviderId` ⇄
+    the end-to-end and local-translation tests; each `pinnableModels` filter ⇄ its own row
+    test; the viewer gate ⇄ R1.4; and in the store, the empty-id refusal, the delete-on-null and
+    the `persistModelPins` call ⇄ their three tests
+  - The guard trap worth keeping: this Vitest environment's `localStorage` is a bare object
+    with **no** `Storage` methods — not `clear`, not `removeItem`, not even `setItem` — and
+    `persistModelPins` catches, so a test that set a pin and read the key back would assert
+    `null` whether persistence worked or not. The storage half installs a two-method `Storage`
+    stub and asserts what was written to it
+  - Green: `cargo test --workspace` **323** (0 failed, 1 ignored), frontend **278 files / 1985
+    tests**, agent-runtime **49 / 657**; `pnpm typecheck` clean, `pnpm lint` 0 errors and the
+    same 13 warnings, traceability clean at 291 files. `pytest` has three pre-existing gateway
+    failures on untouched files (error-code copy, event twins, the generator's missing trailing
+    newline in `shared-types/typescript/src/index.ts`)
   - _Requirements: UR10.4_
-- [ ] 11.10 `[Guard]` Refuse a residency that will not fit, naming the model that would have
+- [x] 11.10 `[Guard]` Refuse a residency that will not fit, naming the model that would have
       to be evicted; keep single-model as the default
+  - The refusal is `plan_residency` in `apps/desktop/src/hardware_fit.rs`, and it does no
+    arithmetic of its own: the residency question **is** `classify_fit`'s question asked about
+    the sum of the weights, so the 1.25 overhead, the VRAM-vs-RAM rule and the
+    "could-not-be-detected → tight" verdict are inherited rather than re-derived. That reuse is
+    also what makes the refusal _checkable_ — the eviction list stops at the first prefix
+    `classify_fit` no longer calls `Exceeds`, so "unload these and it fits" is that function's
+    answer, not a second guess that can drift from it
+  - Oldest resident first, because `LlamaPool` holds entries in load order and the model the
+    user reached for longest ago is the one they will miss least. The names go in the message,
+    not just in the returned list: a refusal the user cannot act on is a failed load with extra
+    steps, which is what UR10.5's "SHALL name" is guarding against
+  - **A model too large even alone names nothing.** `evict` comes back empty and the reason says
+    unloading would not free enough. Listing every resident model under an instruction that
+    would not help costs the user a model and still fails; the picker's own
+    `local_model_hardware_fit` warning is the right place for "this model is too big for this
+    machine", and inventing a second one here would duplicate it
+  - UR10.6 is enforced as a boundary rather than left implicit: with nothing else resident
+    `plan_residency` admits **unconditionally**, so the single-model load cannot acquire a new
+    way to fail — and the refusal only exists on the `keep_resident: true` branch, which no
+    caller passes yet. The default branch is unchanged; `a_load_evicts_the_other_models_by_default`
+    still pins it
+  - `LlamaPool::resident_footprints` supplies the numbers, mirroring `taken_ports`: paths copied
+    out under the `entries` lock, `stat` done outside it (a syscall on the load path), the model
+    being loaded excluded from its own residency, and an unmeasurable file counted as **zero**
+    rather than as a reason to refuse — another model's path moving is not a refusal this user
+    can act on
+  - A refusal `unload`s the refused entry before reporting. Every other `fail_load` leaves its
+    entry as the pool's primary in `Error`, which is harmless when it _is_ the only model — but
+    here two others are serving, and `fail_load` rewrites the runtime-state file from
+    `pool.snapshot()`, so leaving the refused entry primary would tell the sidecar and the
+    Agent_Runtime the local server is broken while it answers requests
+  - ponytail: every resident model is charged against the incoming load's memory target, so a
+    CPU-only resident is counted against VRAM when the new load offloads. Upgrade path named in
+    the doc comment — record each entry's `n_gpu_layers` and sum the two budgets separately
+  - Eight mutations, each killing exactly its own guard: the empty-pool early return ⇄
+    `the_single_model_load_is_never_refused` (UR10.6); an unconditional admit ⇄ all four refusal
+    tests _and_ the property; newest-first iteration ⇄ the oldest-first test and the property's
+    prefix assertion; never stopping early ⇄ the single-evictee test; the unnamed reason ⇄ both
+    naming assertions; the missing `evict.clear()` ⇄ the names-nothing test; and in
+    `resident_footprints`, ignoring `metadata.len()` and dropping the self-exclusion filter ⇄
+    its two assertions
+  - **Found, not guarded.** The `keep_resident` branch itself is still untestable — the crate has
+    no `tauri::test` harness, so `llamacpp_load` has no test at all (11.7 recorded the same gap
+    for its lock ordering). Both halves either side of the branch are guarded pure functions;
+    what no test can see is the four lines that join them
+  - Green: `cargo test --workspace` **332** (0 failed, 1 ignored), frontend **278 files / 1985
+    tests**, agent-runtime **49 / 657**; `cargo fmt --all --check` clean, `clippy` unchanged at
+    the same pre-existing warnings, traceability clean at 291 files, lint-suppression policy
+    clean. `pytest`'s three pre-existing gateway failures are unchanged
   - _Requirements: UR10.5, UR10.6_
 
 ## Phase 12 — Release gate (UR11) · this week
@@ -1252,7 +1433,82 @@ glossary.
 - [ ] 12.5 End-to-end: download a model, load it, prompt it, and read an answer that renders
       with UR1's typography — `../tasks.md` 8.4
   - _Requirements: UR11.5_
-- [ ] 12.6 Confirm no W2 or W3 surface ships in a partial state (A10)
+- [x] 12.6 Confirm no W2 or W3 surface ships in a partial state (A10)
+  - The audit read every W2 (UR13, UR3–UR6) and W3 (UR7–UR10) surface against A10's actual
+    test — **absent is permitted, partial-and-visible is not** — and found one violation, in
+    the one place a partial surface cannot be seen: an unenforced guarantee rather than a
+    half-drawn control
+  - **UR8's editor hole, now fixed.** 11.8 recorded it as "Found, not fixed" and misfiled the
+    clause (it cites UR8.7, restore-without-restart; the breach is UR8.1, and UR8.5 is what
+    makes it a requirement failure rather than a bug). `agent/editor-generate.ts` was the only
+    one of four `resolveModel` call sites that did not take `providerFetchThrough`, so with
+    offline mode on a Run against a cloud model was refused while ghost text and ⌘K on the
+    **same** model were not. Autocomplete is the highest-frequency provider call in the app,
+    which made this both the widest hole and the quietest: both editor routes fail quiet by
+    contract, so from the surface a refusal and a leak are the same picture
+  - Fixed at the root in two lines — `EditorGeneratorDeps.fetch`, spread into `resolveModel`
+    exactly as `aux-generate.ts` does it, and the `fetch: providerFetch` that `composition.ts`
+    now hands `createEditorGenerator`. Not in the route: the route would have to decide which of
+    its two bodies name a cloud model, and that is `resolveModel`'s question already
+  - `fetch` stays **optional** in the type on purpose. Requiring it would edit eight tests that
+    inject `streamImpl` and have no transport to hand it, and would diverge from the auxiliary
+    generator for no gain. The cost is that the omission compiles, so the wiring is guarded
+    behaviourally instead — which is the third test
+  - `[Guard]` `offline-gate.integration.test.ts` gains "surface 4: the editor's completions and
+    ⌘K", 13 tests → 16. The generator refuses a cloud completion **and the gate was asked about
+    `https://api.openai.com/`**; the same request dispatches exactly once with offline mode off,
+    so UR8.7 is covered for this surface too; and the refusal survives the route table
+    `composition.ts` builds, driven over real HTTP against `POST /v1/completions`
+  - The oracle trap worth keeping: `rejects.toThrow()` is the wrong assertion here. `streamText`
+    reports a transport error through `onError` and then ends `textStream`, so the generator
+    resolves to an **empty stream** — which is also exactly what an unconfigured editor produces.
+    A test asserting only "no tokens" passes whether the request was refused or merely empty. The
+    oracle is the empty stream _plus_ `dispatched === 0` _plus_ the one gate question naming the
+    host
+  - Two mutations, each killing its own layer: dropping the `fetch` spread in
+    `editor-generate.ts` failed all three tests, and their run times jumped to 1011/378/354 ms
+    because the mutant reached `api.openai.com` for real — the hole demonstrated rather than
+    argued. Dropping `fetch: providerFetch` in `composition.ts` failed **only** the HTTP test,
+    which is the whole reason that test exists
+  - **UR8.5 is now satisfied whole, and here is the ledger** — checked after the fix, because the
+    clause names five surfaces and no single suite drives all five. `net_guard.rs`'s
+    `BLOCKED_CATEGORIES` is the list, and each entry has both a guard call and a refusal test:
+    model catalog → `model_catalog.rs`'s `require_network`, five tests including
+    `hub_metadata_is_refused_before_a_socket_is_opened` and the loopback-mirror exemption; updater
+    → `updater.rs`'s `guarded_request`, with `offline_refusal_happens_before_the_updater_request_is_created`
+    and its UR8.7 twin; cloud providers, MCP and web search → this file's three 10.4 describes.
+    The split is Rust for the two surfaces Desktop_Core owns the client for and TypeScript for the
+    three the runtime owns — not a gap, but worth writing down, since reading either suite alone
+    makes UR8.5 look half-covered
+  - **All four `resolveModel` call sites now pass the guarded transport** — `aux-generate.ts` (as a
+    dep), `editor-generate.ts` (this task), and both of `composition.ts`'s, the selection and the
+    fallback chain. The only remaining bare `fetch(` in the runtime's non-test source is
+    `keys.ts`'s vault POST, which is loopback to Desktop_Core and allowed by the gate regardless
+  - **Clean sweeps, recorded so nobody re-audits them:** every persisted `localStorage` key has
+    a reader (11.9 deleted the last orphan); every command the bridge names has a Rust
+    registration; no settings-registry entry is unread, and `registry-has-readers.test.ts`
+    already guards that class; provenance query, export and the commit trailer each have a UI
+    caller; `WorktreeReview.tsx` and `provenance-lens.ts` are mounted rather than orphaned;
+    first run's catalog download is a real `model_catalog` download
+  - **`features/agent/` is dead, not partial.** 105 files under 67 top-level entries, all tracked
+    and unmodified against HEAD, and **not one `import` from outside the tree** — every external
+    mention of the path is a comment explaining what moved out of it. Nothing renders it and no
+    bundle carries it, so A10 does not reach it and deleting it is not this task's diff. The
+    memory that 26.1 removed the tree is wrong: HEAD still contains all 105 files
+  - **The release document was the second finding.** `RELEASE_NOTES_v0.0.3.md` and `CHANGELOG.md`
+    named two limitations that no longer exist — per-hunk apply (4.9 wired it: the selection
+    travels with the decision and the runtime narrows the call) and "the model catalog is not in
+    first run" (`CatalogDownload` is mounted in the wizard's model step) — plus a `cargo fmt` that
+    is now clean and three stale test totals. The catalog bullet was **rewritten, not deleted**:
+    the true limitation is that the _setting_ is off by default, which is a deliberate choice
+    about reaching Hugging Face rather than a missing surface. Offline mode's fix is named there
+    now as well, because a user who trusted that switch needs to know what it did not cover
+  - Green: frontend **278 files / 1985 tests**, agent-runtime **49 / 660** (+3, this task's
+    guard); `pnpm typecheck` clean, `pnpm lint` 0 errors and the same 13 warnings, traceability
+    clean at 291 files, lint-suppression policy clean, `deps:policy` clean, `schema:check` up to
+    date, Prettier clean on all five touched files. Rust and `pytest` are carried forward — no
+    `apps/desktop/` or `scripts/` file is in this diff (`cargo test --workspace` **332**, 1
+    ignored; `pytest`'s three pre-existing gateway failures)
   - _Requirements: UR11.6_
 - [x] 12.7 Write release notes naming the UR2 defects fixed, because a user who saw the old
       behaviour needs to know it is gone

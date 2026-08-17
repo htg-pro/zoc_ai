@@ -125,6 +125,14 @@ function transcriptOf(specs: readonly GeneratedRun[]): ZocUIMessage[] {
 
 afterEach(cleanup);
 
+/** A settled Run, for the two cases a generated one cannot express by construction. */
+const COMPLETED: GeneratedRun = {
+  prompt: "add a parser",
+  state: "completed",
+  queuePosition: 1,
+  agents: [],
+};
+
 describe("Feature: zoc-agent-chat-rebuild, Property 61: concurrent Run selection and attribution", () => {
   it("partitions every Run into one independently selectable stream with its own status", () => {
     fc.assert(
@@ -201,5 +209,51 @@ describe("Feature: zoc-agent-chat-rebuild, Property 61: concurrent Run selection
       ),
       RUNS,
     );
+  });
+
+  // ui-rebuild UR10.3: "how long it took" for the reasoning class needs no wire field — the
+  // message metadata already carries `startedAt` and `finishedAt`, and `finishedAt` is written
+  // on `finish`. So a settled Run has a wall time and a streaming one has none; deriving it is
+  // what makes the absence real rather than a zero.
+  it("derives the Run's wall time from its metadata, and only once the Run has settled (UR10.3)", () => {
+    fc.assert(
+      fc.property(
+        generatedRun.filter((spec) => spec.agents.length > 0),
+        (spec) => {
+          const assistant = transcriptOf([spec])[1]!;
+          const durations = rowsOfMessage(assistant)
+            .filter((row) => row.kind === "usage")
+            .map((row) => row.durationMs);
+          // The fixture writes `finishedAt` 500ms after `startedAt` for a completed Run, and
+          // `null` for every other state.
+          const expected = spec.state === "completed" ? 500 : undefined;
+          expect(durations).toEqual(spec.agents.map(() => expected));
+        },
+      ),
+      RUNS,
+    );
+  });
+
+  it("refuses a wall time from a clock that went backwards, rather than reporting a negative", () => {
+    const assistant = transcriptOf([{ ...COMPLETED, agents: ["main"] }])[1]!;
+    const backwards: ZocUIMessage = {
+      ...assistant,
+      metadata: {
+        ...assistant.metadata!,
+        startedAt: "2026-08-16T10:00:01.000Z",
+        finishedAt: "2026-08-16T10:00:00.000Z",
+      },
+    };
+    expect(
+      rowsOfMessage(backwards).find((row) => row.kind === "usage")?.durationMs,
+    ).toBeUndefined();
+
+    const unparseable: ZocUIMessage = {
+      ...assistant,
+      metadata: { ...assistant.metadata!, finishedAt: "not a date" },
+    };
+    expect(
+      rowsOfMessage(unparseable).find((row) => row.kind === "usage")?.durationMs,
+    ).toBeUndefined();
   });
 });

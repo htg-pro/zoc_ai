@@ -82,6 +82,30 @@ export function keyBadgeOf(model: ModelChoice): "key-missing" | null {
 }
 
 /**
+ * The models a Session may pin for its background tasks — ui-rebuild UR10.4.
+ *
+ * Two filters, and each one removes a choice that would be refused rather than honoured:
+ *
+ * - **Not submittable, not pinnable.** A cloud model with no key fails at the provider, and the
+ *   auxiliary call would fail with it — silently, because a summary nobody asked for has no surface
+ *   to report on. Same rule as the Run gate, read from the same function.
+ * - **A local selection can only pin local.** `routeTask` refuses a pin that widens egress, so a
+ *   cloud row offered against a local model is a choice the policy would drop on the floor. Omitted
+ *   rather than disabled: the reason is a property of the *pair*, and a disabled row invites the
+ *   user to hunt for a per-model setting that would enable it.
+ *
+ * The other direction is allowed on purpose. Pinning a local model while chatting to a cloud one
+ * narrows egress, which is a correction the policy accepts and a user might well want.
+ */
+export function pinnableModels(
+  models: readonly ModelChoice[],
+  selected: ModelChoice | null,
+): readonly ModelChoice[] {
+  const localSelection = selected?.local ?? false;
+  return models.filter((model) => isSubmittable(model) && (!localSelection || model.local));
+}
+
+/**
  * The Approval control's display label per wire value, and `formatRunElapsed`.
  *
  * Here rather than beside their components for the fast-refresh reason the rest of the feature follows: a

@@ -40,6 +40,17 @@ const UNCONFIGURED = new Set(["", "mock"]);
 
 export interface EditorGeneratorDeps {
   readonly secrets: SecretSource;
+  /**
+   * The policy-checked provider transport (`providerFetchThrough`) — ui-rebuild UR8.1,
+   * task 12.6.
+   *
+   * Optional in the type and supplied by `composition.ts`, matching `aux-generate.ts`. It
+   * was missing here until 12.6's release audit, and the consequence was specific: with
+   * offline mode on, a Run refused a cloud model and ghost text on the same model did not.
+   * Autocomplete is the highest-frequency provider call in the app, so it was also the
+   * loudest way to leave the machine.
+   */
+  readonly fetch?: typeof globalThis.fetch;
   /** Injected in tests, so the generator is assertable without a provider. */
   readonly streamImpl?: typeof streamText;
 }
@@ -70,7 +81,11 @@ export function createEditorGenerator(
       // `baseUrl` is deliberately absent from the editor bodies, so a local model resolves against
       // `DEFAULT_LOCAL_BASE_URL` and `assertLoopback` still guarantees R13.5 — an editor request can
       // name a local model but cannot redirect one off the loopback interface.
-      const resolved = resolveModel({ model: { provider, modelId }, apiKey });
+      const resolved = resolveModel({
+        model: { provider, modelId },
+        apiKey,
+        ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+      });
 
       const result = stream({
         model: resolved.model,

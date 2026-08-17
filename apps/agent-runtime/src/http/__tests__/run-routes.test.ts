@@ -20,7 +20,12 @@ import type { AddressInfo } from "node:net";
 import { createAdmission } from "../admission.ts";
 import { createRequestListener } from "../../main.ts";
 import { buildRoutes } from "../routes.ts";
-import { registerRunRoutes, type RunPlan, type RunRoutesDeps } from "../run-routes.ts";
+import {
+  registerRunRoutes,
+  type RunPlan,
+  type RunRequest,
+  type RunRoutesDeps,
+} from "../run-routes.ts";
 import { RunManager } from "../../agent/run-driver.ts";
 import { RunStore, SlotManager, RESUME_RING_CAPACITY } from "../../agent/run-store.ts";
 import { ErrorCode, HttpError } from "../errors.ts";
@@ -34,6 +39,8 @@ let manager: RunManager;
 let sources: Map<string, ReturnType<typeof controllable>>;
 let plan: (() => Promise<RunPlan>) | null;
 let runIds: string[];
+/** What `plan` was handed, for the tests that assert the body reached it intact. */
+let seenRequests: RunRequest[];
 
 function controllable(): {
   stream: ReadableStream<ZocUIChunk>;
@@ -122,6 +129,7 @@ function listen(configure: (deps: RunRoutesDeps) => RunRoutesDeps = (d) => d): P
 beforeEach(() => {
   sources = new Map();
   runIds = [];
+  seenRequests = [];
   plan = null;
   manager = new RunManager({
     store: new RunStore(),
@@ -210,6 +218,54 @@ describe("POST /v1/runs", () => {
     expect(status).toBe(422);
     expect(answer.code).toBe("invalid_request");
     expect(JSON.stringify(answer)).not.toContain("sk-should-never");
+  });
+
+  // ui-rebuild UR10.4, task 11.9. The route *carries* the pin, it does not apply it:
+  // whether honouring it would widen egress is `routeTask`'s decision, and a route
+  // that resolved a pin itself would be a second, unaudited caller of that policy.
+  it("carries the Session's summariser pin through to the plan (UR10.4)", async () => {
+    const planned = vi.fn(async (request: RunRequest): Promise<RunPlan> => {
+      seenRequests.push(request);
+      return {
+        provider: "openai",
+        model: "gpt-4o",
+        open: (binding) => {
+          const source = controllable();
+          sources.set(binding.runId, source);
+          return source.stream;
+        },
+      };
+    });
+    await listen((deps) => ({ ...deps, plan: planned }));
+
+    const pins = { summarisation: { provider: "anthropic", modelId: "claude-haiku-4-5" } };
+    const { status } = await post("/v1/runs", { ...body, pins });
+
+    expect(status).toBe(200);
+    expect(seenRequests[0]?.pins).toEqual(pins);
+  });
+
+  it("refuses a reasoning pin rather than accepting a second name for the chosen model", async () => {
+    // `modelRef` already *is* the reasoning choice, so `pins.reasoning` could only ever
+    // agree with it or contradict it. The schema has no member for it, and closed means
+    // 422: accepting and ignoring one would silently drop a user's correction.
+    const planned = vi.fn(
+      async (): Promise<RunPlan> => ({
+        provider: "openai",
+        model: "gpt-4o",
+        open: () => controllable().stream,
+      }),
+    );
+    await listen((deps) => ({ ...deps, plan: planned }));
+
+    const { status, body: answer } = await post("/v1/runs", {
+      ...body,
+      pins: { reasoning: { provider: "anthropic", modelId: "claude-opus-4-6" } },
+    });
+
+    expect(status).toBe(422);
+    expect(answer.code).toBe("invalid_request");
+    expect(planned).not.toHaveBeenCalled();
   });
 
   it("rejects a body missing a mode, before anything is planned", async () => {

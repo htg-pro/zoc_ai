@@ -24,6 +24,20 @@ const PRICES: Readonly<Record<string, Price>> = Object.freeze({
   "xai\0grok-2-vision-latest": { input: 2, output: 10 },
 });
 
+/**
+ * Output price in USD per million tokens, or null when the table has no row.
+ *
+ * Exported for `task-routing.ts`, which ranks "small and fast" by what a model
+ * costs to *write* — output dominates the bill for a summary or a commit message,
+ * and it is the figure that separates a mini from a flagship by an order of
+ * magnitude rather than the few percent input prices sometimes differ by. Null is
+ * load-bearing there: an unpriced model is one nothing can prove is cheaper, so
+ * the routing leaves the user's selection alone rather than guessing (UR10.2).
+ */
+export function outputPricePerMTok(provider: string, modelId: string): number | null {
+  return PRICES[`${provider}\0${modelId}`]?.output ?? null;
+}
+
 export function estimateCostCentsFor(provider: string, modelId: string) {
   const price = PRICES[`${provider}\0${modelId}`];
   if (price === undefined) return () => null;

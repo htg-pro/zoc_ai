@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -24,7 +25,11 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { toast } from "sonner";
+
 import { useApp } from "@/lib/store";
+import { generateCommitMessage } from "@/lib/commit-message-client";
+import { formatRunDuration } from "@/features/chat/usage-figures";
 import { isTauri, type GitBranchInfo, type GitEntry } from "@/lib/tauri-bridge";
 import { basename } from "@/lib/paths";
 import { cn } from "@/lib/utils";
@@ -78,17 +83,38 @@ function RepoView() {
 
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  // UR10.3, for the commit-message class: which model wrote the text in the box, and how
+  // long it took. Cleared the moment the user edits — the line describes the suggestion,
+  // and once it has been typed over it is describing something that is no longer there.
+  const [generating, setGenerating] = useState(false);
+  const [wroteBy, setWroteBy] = useState<{ model: string; durationMs: number } | null>(null);
 
   const stagedPaths = useMemo(() => git.staged.map((e) => e.path), [git.staged]);
   const unstagedPaths = useMemo(() => git.unstaged.map((e) => e.path), [git.unstaged]);
   const untrackedPaths = useMemo(() => git.untracked.map((e) => e.path), [git.untracked]);
   const canCommit = git.staged.length > 0 && message.trim().length > 0 && !busy;
 
+  const doGenerate = async () => {
+    setGenerating(true);
+    const outcome = await generateCommitMessage({ stagedPaths, branch: git.branch ?? null });
+    setGenerating(false);
+    if (!outcome.ok) {
+      // R14.1: the box keeps whatever was typed. The failure is a toast, not a rewrite.
+      toast.error("Couldn't write a message", { description: outcome.reason });
+      return;
+    }
+    setMessage(outcome.value.message);
+    setWroteBy({ model: outcome.value.model, durationMs: outcome.value.durationMs });
+  };
+
   const doCommit = async () => {
     setBusy(true);
     const hash = await commitChanges(message);
     setBusy(false);
-    if (hash) setMessage("");
+    if (hash) {
+      setMessage("");
+      setWroteBy(null);
+    }
   };
 
   return (
@@ -105,20 +131,43 @@ function RepoView() {
       <div className="space-y-1.5 border-b border-border px-2 py-2">
         <Textarea
           value={message}
-          onChange={(e) => setMessage(e.target.value)}
+          onChange={(e) => {
+            setMessage(e.target.value);
+            setWroteBy(null);
+          }}
           placeholder={`Message (commit on ${git.branch ?? "HEAD"})`}
           rows={2}
           className="resize-none text-xs"
         />
-        <Button
-          size="sm"
-          className="h-7 w-full text-xs"
-          disabled={!canCommit}
-          onClick={() => void doCommit()}
-        >
-          <Check className="mr-1 h-3.5 w-3.5" />
-          Commit {git.staged.length > 0 ? `(${git.staged.length})` : ""}
-        </Button>
+        <div className="flex items-center gap-1.5">
+          <Button
+            size="sm"
+            className="h-7 flex-1 text-xs"
+            disabled={!canCommit}
+            onClick={() => void doCommit()}
+          >
+            <Check className="mr-1 h-3.5 w-3.5" />
+            Commit {git.staged.length > 0 ? `(${git.staged.length})` : ""}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            // Nothing staged is nothing to describe, and the runtime would refuse it — so
+            // the control is disabled rather than offering a call that cannot succeed.
+            disabled={git.staged.length === 0 || generating || busy}
+            onClick={() => void doGenerate()}
+            title="Write a commit message from the staged diff"
+          >
+            <Sparkles className="mr-1 h-3.5 w-3.5" />
+            {generating ? "Writing…" : "Generate"}
+          </Button>
+        </div>
+        {wroteBy && (
+          <div className="text-[10px] text-muted-foreground/70" data-zoc-commit-message-model="">
+            Written by {wroteBy.model} · {formatRunDuration(wroteBy.durationMs) ?? "—"}
+          </div>
+        )}
       </div>
 
       <ScrollArea className="min-h-0 flex-1">

@@ -22,6 +22,7 @@
  * GET  /v1/models/:id/benchmark         benchmark-routes.ts
  * POST /v1/sessions/:id/compact         compaction-routes.ts
  * POST /v1/sessions/:id/title           session-routes.ts
+ * POST /v1/commit-message               commit-message-routes.ts
  * POST /v1/completions                  editor-routes.ts
  * POST /v1/inline-edit                  editor-routes.ts
  * ```
@@ -40,6 +41,10 @@
 import { registerCatalogueRoutes, type CatalogueRoutesDeps } from "./catalogue-routes.ts";
 import { registerBenchmarkRoutes, type BenchmarkRoutesDeps } from "./benchmark-routes.ts";
 import { registerCompactionRoutes, type CompactionRouteDeps } from "./compaction-routes.ts";
+import {
+  registerCommitMessageRoutes,
+  type CommitMessageRouteDeps,
+} from "./commit-message-routes.ts";
 import { registerEditorRoutes, type EditorRoutesDeps } from "./editor-routes.ts";
 import { registerPermissionRoutes, type PermissionRoutesDeps } from "./permission-routes.ts";
 import { registerMcpRoutes, type McpRouteDeps } from "./mcp-routes.ts";
@@ -54,6 +59,7 @@ export interface ApiDeps {
   readonly sessions: SessionRoutesDeps;
   readonly editor: EditorRoutesDeps;
   readonly compaction: CompactionRouteDeps;
+  readonly commitMessage: CommitMessageRouteDeps;
   readonly permissions: PermissionRoutesDeps;
   readonly mcp: McpRouteDeps;
 }
@@ -64,6 +70,7 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): void {
   registerCatalogueRoutes(router, deps.catalogue);
   registerBenchmarkRoutes(router, deps.benchmark);
   registerCompactionRoutes(router, deps.compaction);
+  registerCommitMessageRoutes(router, deps.commitMessage);
   registerSessionRoutes(router, deps.sessions);
   registerEditorRoutes(router, deps.editor);
   registerMcpRoutes(router, deps.mcp);

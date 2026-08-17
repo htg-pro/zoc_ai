@@ -4,10 +4,10 @@ Released: 2026-08-11
 
 This release is about the gap between what the app could do and what it looked
 like it could do. Six surfaces were rebuilt against a 23-artboard design canvas,
-and five defects where the interface asserted something untrue were fixed at the
+and seven defects where the interface asserted something untrue were fixed at the
 producer rather than at the symptom.
 
-If you used 0.0.2, the four things below are the ones you saw go wrong.
+If you used 0.0.2, the ones below are the ones you saw go wrong.
 
 ## Fixed: the interface no longer states something untrue
 
@@ -24,7 +24,9 @@ hunk". The counter was never wrong: nothing in the runtime emitted the diff
 parts it was counting, so the entire review path was unreachable and the
 `workspace_apply_hunks` tool could not be reviewed before it ran. The producer
 now exists — you see the real hunks, with their line numbers, at the moment the
-approval is asked for.
+approval is asked for. Accepting a subset works too: the hunks you tick travel
+with the approval decision and the runtime narrows the call to them, so a
+selection that ends up empty is refused rather than silently applied whole.
 
 **An approval you cannot answer disappears.** Deciding on a request whose run had
 already finished left "This request was already decided" under a live Approve
@@ -39,6 +41,13 @@ terminal lifecycle is written.
 **Tool durations are measured.** Every tool row read "—". Each call is now timed
 from the same marker the run driver uses for in-flight state, so the two cannot
 disagree.
+
+**Offline mode covers autocomplete.** Turning offline mode on refused a chat Run
+against a cloud model and did not refuse ghost text or ⌘K against the same model,
+so the highest-frequency provider call in the app was the one that still left the
+machine. Every provider call now goes through the checked transport, and the test
+that proves it drives the editor's route over HTTP rather than trusting the
+wiring — a guarantee nothing exercises is the defect this release is about.
 
 **The bundled MCP servers start.** `--mcp-server docs` exited with
 `ModuleNotFoundError` in the packaged build: PyInstaller's `--collect-submodules`
@@ -75,6 +84,13 @@ each step commits, the sidecar readiness wait — is unchanged.
 Setup can also be re-run from Settings → Settings → First-time setup, without
 claiming the app was never set up.
 
+The model step can now finish itself. With **Enable model catalog** on, three
+curated models — a 7B coder, an 8B general model, and a 1.5B for modest hardware —
+download from inside first run into the same registry Settings → Models writes to.
+The setting is off by default, so the shipped step is still the manual `.gguf`
+picker; with the catalog off there is no download control at all, only the line
+that names the setting which would add one.
+
 ## Fixed: settings that did nothing
 
 Appearance held three controls in component state. Reduce motion and density did
@@ -94,19 +110,19 @@ an in-memory fallback, so a saved preference is a saved preference everywhere.
 
 Named rather than omitted, so a limitation is not mistaken for a bug:
 
-- **Per-hunk apply is not wired.** You review the hunks and approve or reject the
-  whole call; accepting a subset needs the selection to travel with the approval
-  decision, which is not built yet.
 - **On the Assistant view, the Explorer, the bottom dock and the right rail are
   hidden.** The dock's content belongs in a rail beside the conversation column,
   which is the next surface to build. Switching to the editor brings all three
   back.
-- **The model catalog is not in first run.** The setup step offers a manual
-  `.gguf` picker and links out; in-app download stays in Settings → Models.
+- **The model catalog is off by default**, so a first run that does not turn it on
+  needs a `.gguf` you already have. It is a setting rather than a default because
+  it reaches Hugging Face, and that is a choice to make deliberately.
 - **One theme.** A light theme needs a second measured contrast set.
-- **`cargo clippy` and `cargo fmt` are red** on files this release does not
-  touch. The test suites are the gate: 1780 frontend tests, 588 runtime tests,
-  269 Rust tests, and the packaging suite all pass.
+- **`cargo clippy` is red** on files this release does not touch — six warnings from
+  a toolchain that moved after that code was written, none of them in code this
+  release changes. `cargo fmt` is clean. The test suites are the gate: 1985
+  frontend tests, 660 runtime tests, 332 Rust tests, and the packaging suite all
+  pass.
 
 ## Verification
 

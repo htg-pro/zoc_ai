@@ -29,11 +29,13 @@ export interface UsageRowProps {
   usage: Pick<UsagePart, "inputTokens" | "outputTokens" | "estimatedCostCents" | "tokensPerSecond">;
   /** The model the Run ran on, from its lifecycle part or its message metadata. */
   model?: string;
+  /** How long the Run took, once it has settled (ui-rebuild UR10.3). */
+  durationMs?: number | null;
   className?: string;
 }
 
-export function UsageRow({ usage, model, className }: UsageRowProps) {
-  const figures = usageFiguresOf(usage, model);
+export function UsageRow({ usage, model, durationMs, className }: UsageRowProps) {
+  const figures = usageFiguresOf(usage, model, durationMs);
 
   return (
     <div

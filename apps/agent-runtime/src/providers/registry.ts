@@ -24,6 +24,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { createXai } from "@ai-sdk/xai";
 import type { LanguageModel } from "ai";
+import { readFileSync } from "node:fs";
 
 import { ErrorCode, HttpError, envelope } from "../http/errors.ts";
 
@@ -36,7 +37,54 @@ const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
   "0:0:0:0:0:0:0:1",
 ]);
 
+/**
+ * Where a llama.cpp server lives when nobody has said otherwise.
+ *
+ * A *default*, not a fact about the running server: ui-rebuild UR10.1 has
+ * Desktop_Core ask the OS for a port per resident model, so 8080 now only
+ * describes a server the user started by hand, or a browser preview with no
+ * Desktop_Core behind it. `residentLocalBaseUrl` is consulted first.
+ */
 export const DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1";
+
+/** Desktop_Core's published llama.cpp runtime state, as much of it as matters here. */
+interface PublishedLlamaState {
+  readonly base_url?: unknown;
+}
+
+/**
+ * The endpoint of the resident local model, as published by Desktop_Core.
+ *
+ * ui-rebuild UR10.1: the port is allocated by the OS per resident model, so a
+ * request that carries no `baseUrl` cannot be answered from a constant. The
+ * editor routes are the case that makes this necessary rather than merely
+ * tidy — their bodies are `z.strictObject`s with no `baseUrl` field by
+ * deliberate design (`editor-routes.ts`), so completion and inline-edit have no
+ * way to name a port and would be pinned to 8080 for good.
+ *
+ * Read per call, never cached: the file is rewritten on every load, unload and
+ * unexpected exit, and this process outlives all of them. `base_url` is absent
+ * until a server reaches `Ready`, so "no endpoint" and "not ready yet" are the
+ * same answer here, and both fall through to the default — which then fails as
+ * unreachable, the honest outcome for a server that cannot answer.
+ */
+export function residentLocalBaseUrl(): string | null {
+  const statePath = process.env.ZOC_STUDIO_LLAMACPP_STATE_PATH;
+  if (statePath === undefined || statePath.length === 0) return null;
+  let published: PublishedLlamaState;
+  try {
+    published = JSON.parse(readFileSync(statePath, "utf8")) as PublishedLlamaState;
+  } catch {
+    // No file yet, or one caught half-written: a Run is not the place to fail
+    // over a missing status file.
+    return null;
+  }
+  const base = published.base_url;
+  if (typeof base !== "string" || base.length === 0) return null;
+  // Desktop_Core reports the server's origin; the OpenAI-compatible paths hang
+  // off `/v1`, matching `DEFAULT_LOCAL_BASE_URL`.
+  return `${base.replace(/\/+$/, "")}/v1`;
+}
 
 /**
  * Refuse any non-loopback base URL, at configuration time.
@@ -188,11 +236,12 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     local: true,
     capabilities: { tools: true, vision: false, reasoning: false, search: false },
     // R13.4/R13.5: no key, and the baseURL is loopback-only, so no request can
-    // leave the machine.
+    // leave the machine. The port comes from the request, else from what
+    // Desktop_Core has published, else the well-known default (UR10.1).
     resolve: ({ baseUrl, modelId, fetch }) =>
       createOpenAICompatible({
         name: "local-llamacpp",
-        baseURL: assertLoopback(baseUrl ?? DEFAULT_LOCAL_BASE_URL),
+        baseURL: assertLoopback(baseUrl ?? residentLocalBaseUrl() ?? DEFAULT_LOCAL_BASE_URL),
         ...(fetch === undefined ? {} : { fetch }),
       })(modelId),
   },

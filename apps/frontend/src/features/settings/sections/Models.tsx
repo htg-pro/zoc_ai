@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   CircleAlert,
   CheckCircle2,
@@ -14,24 +14,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
-import { MOCK_PROVIDERS } from "@/lib/mock-data";
 import {
   deriveNameFromPath,
   loadLocalModels,
-  loadTaskDefaults,
   makeModelId,
   saveLocalModels,
-  saveTaskDefaults,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_N_GPU_LAYERS,
   DEFAULT_N_THREADS,
@@ -52,17 +42,8 @@ import { contextWindowFor, localModelFromDownload } from "@/lib/model-catalog-re
 import { ModelCatalog } from "./ModelCatalog";
 import { useApp } from "@/lib/store";
 
-const TASKS = [
-  { key: "chat", label: "Chat / general", default: "qwen2.5-coder-32b" },
-  { key: "edit", label: "Code editing", default: "qwen2.5-coder-32b" },
-  { key: "review", label: "Code review", default: "claude-3-5-sonnet" },
-  { key: "test", label: "Test generation", default: "gpt-4o-mini" },
-  { key: "explain", label: "Explanations", default: "gpt-4o-mini" },
-];
-
 export function ModelsSection() {
   const [localModels, setLocalModels] = useState<LocalModel[]>(() => loadLocalModels());
-  const [defaults, setDefaults] = useState<Record<string, string>>(() => loadTaskDefaults());
   const llamaStatus = useApp((s) => s.llamaCppStatus);
   const selectedModel = useApp((s) => s.selectedModel);
   const setSelectedModel = useApp((s) => s.setSelectedModel);
@@ -77,7 +58,6 @@ export function ModelsSection() {
 
   // Persist on every change so the user doesn't have to hit a global "Save".
   useEffect(() => saveLocalModels(localModels), [localModels]);
-  useEffect(() => saveTaskDefaults(defaults), [defaults]);
 
   useEffect(() => {
     void desktopConfigGet().then((cfg) => setCatalogEnabled(cfg.catalog_enabled ?? false));
@@ -102,33 +82,6 @@ export function ModelsSection() {
       dispose?.();
     };
   }, []);
-
-  const providerModels = useMemo(
-    () =>
-      MOCK_PROVIDERS.flatMap((p) =>
-        p.models.map((m) => ({
-          id: m.model_id,
-          name: m.display_name,
-          provider: p.display_name,
-        })),
-      ),
-    [],
-  );
-
-  const localOptions = useMemo(
-    () =>
-      localModels.map((m) => ({
-        id: m.id,
-        name: m.name,
-        provider: "llama.cpp (local)",
-      })),
-    [localModels],
-  );
-
-  const allOptions = useMemo(
-    () => [...localOptions, ...providerModels],
-    [localOptions, providerModels],
-  );
 
   const addLocalModel = useCallback((model: LocalModel) => {
     setLocalModels((prev) => {
@@ -176,14 +129,6 @@ export function ModelsSection() {
       void disconnectLocalModel();
     }
     setLocalModels((prev) => prev.filter((m) => m.id !== id));
-    setDefaults((prev) => {
-      // If a task was pointing at the deleted model, clear the override so
-      // the Select falls back to its hardcoded default instead of showing
-      // a dangling value.
-      const next: Record<string, string> = {};
-      for (const [k, v] of Object.entries(prev)) if (v !== id) next[k] = v;
-      return next;
-    });
   };
 
   return (
@@ -191,8 +136,8 @@ export function ModelsSection() {
       <header>
         <h1 className="text-lg font-semibold tracking-tight">Models</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Pick a default model for each task type. The agent honours these unless overridden in a
-          session.
+          Add the local models this machine can run, and pick which one a session uses from the
+          panel&rsquo;s model picker.
         </p>
       </header>
 
@@ -249,39 +194,6 @@ export function ModelsSection() {
           </TabsContent>
         )}
       </Tabs>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Defaults per task</CardTitle>
-          <CardDescription>Falls back to chat default if a task is unset.</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-3">
-          {TASKS.map((t) => {
-            const value = defaults[t.key] ?? t.default;
-            return (
-              <div key={t.key} className="grid grid-cols-[10rem_1fr] items-center gap-3">
-                <Label>{t.label}</Label>
-                <Select
-                  value={value}
-                  onValueChange={(v) => setDefaults((prev) => ({ ...prev, [t.key]: v }))}
-                >
-                  <SelectTrigger className="h-8">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {allOptions.map((m) => (
-                      <SelectItem key={m.id} value={m.id}>
-                        {m.name}
-                        <span className="ml-2 text-[10px] text-muted-foreground">{m.provider}</span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            );
-          })}
-        </CardContent>
-      </Card>
     </div>
   );
 }

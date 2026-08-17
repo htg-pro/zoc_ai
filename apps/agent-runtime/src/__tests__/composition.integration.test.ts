@@ -32,6 +32,13 @@ import { createAdmission } from "../http/admission.ts";
 import { createRequestListener } from "../main.ts";
 import { buildRuntimeRoutes, defaultRoute } from "../composition.ts";
 import { SlotManager } from "../agent/run-store.ts";
+import {
+  COMMIT_MESSAGE_MAX_TOKENS,
+  COMMIT_MESSAGE_SYSTEM,
+  SUMMARISE_SYSTEM,
+  type AuxGenerate,
+  type AuxTaskRequest,
+} from "../agent/aux-generate.ts";
 import type { RuntimeEnv } from "../main.ts";
 
 const TOKEN = "composition-token-0123456789abc";
@@ -272,3 +279,186 @@ describe("Slot admission through the composed table", () => {
     expect(positions.filter((position) => position === 1)).toHaveLength(1);
   });
 });
+
+// ── The routed auxiliary generator, as the runtime actually calls it ──────────
+//
+// ui-rebuild task 11.8 (UR10.2, UR10.3). Both callers of `task-routing.ts` live in
+// this file, and both are the "machinery with no caller" failure mode that §10's
+// header describes twice already: the policy module and the aux generator have their
+// own green tests whether or not composition consults them. These drive the composed
+// table and assert the injected generator was reached with the right task class —
+// the mock is not a stand-in for the assertion, it is the thing asserted (UR12.3).
+
+/** The generator, recording what the runtime asked it for. */
+function recordingAux(modelId = "the-cheaper-one"): AuxGenerate & { calls: AuxTaskRequest[] } {
+  const calls: AuxTaskRequest[] = [];
+  const aux = async (request: AuxTaskRequest) => {
+    calls.push(request);
+    return {
+      text: "a folded summary of earlier turns",
+      provider: request.selected.provider,
+      modelId,
+      reason: "cheaper-on-provider" as const,
+      durationMs: 1234,
+      usage: { inputTokens: 900, outputTokens: 40 },
+    };
+  };
+  return Object.assign(aux, { calls });
+}
+
+describe("[Guard] the commit-message route runs through the policy (UR10.2, UR10.3)", () => {
+  it("hands the Session's model in as the routing input and reports the one that ran", async () => {
+    const aux = recordingAux("gpt-4o-mini");
+    await listen(buildRuntimeRoutes({ env, auxGenerate: aux }));
+
+    const { status, body } = await call("POST", "/v1/commit-message", {
+      diff: "@@ -1 +1 @@\n-old\n+new",
+      branch: "main",
+      provider: "openai",
+      model: "gpt-4o",
+    });
+
+    expect(status).toBe(200);
+    expect(body).toEqual({
+      message: "a folded summary of earlier turns",
+      model: "gpt-4o-mini",
+      durationMs: 1234,
+    });
+
+    expect(aux.calls).toHaveLength(1);
+    const asked = aux.calls[0] as AuxTaskRequest;
+    expect(asked.taskClass).toBe("commit-message");
+    // The *selected* model, unresolved and unrouted: the route must not pick a model
+    // itself, or the policy has a second caller nobody audits.
+    expect(asked.selected).toEqual({ provider: "openai", modelId: "gpt-4o" });
+    expect(asked.system).toBe(COMMIT_MESSAGE_SYSTEM);
+    expect(asked.prompt).toContain("Staged changes on main:");
+    expect(asked.prompt).toContain("+new");
+    expect(asked.maxOutputTokens).toBe(COMMIT_MESSAGE_MAX_TOKENS);
+  });
+
+  it("uses a real generator over the vault when none is injected", async () => {
+    // No `auxGenerate`, no key: the refusal proves the default is a live generator
+    // resolving a credential, and not a stub that would answer 200 with nothing.
+    await listen(defaultRoute(env));
+
+    const { status, body } = await call("POST", "/v1/commit-message", {
+      diff: "@@ -1 +1 @@",
+      provider: "openai",
+      model: "gpt-4o",
+    });
+
+    expect(status).toBe(400);
+    expect(body.code).toBe("no_key_configured");
+  });
+});
+
+describe("[Guard] the automatic fold runs on the routed model (R34.1, UR10.3)", () => {
+  /** `turns` stored turns of roughly `chars` each, as legacy flat records. */
+  function transcript(turns: number, chars: number): readonly unknown[] {
+    return Array.from({ length: turns }, (_unused, index) => ({
+      id: `m${index}`,
+      role: index % 2 === 0 ? "user" : "assistant",
+      content: "lorem ipsum dolor ".repeat(Math.ceil(chars / 18)),
+    }));
+  }
+
+  async function drive(aux: AuxGenerate): Promise<string> {
+    // A local model needs no key, so the Run gets past `plan` and into the stream. The
+    // provider transport then answers 400 — a non-retryable status, so the answer call
+    // fails at once rather than spending the SDK's backoff on a closed port. What is
+    // under test happens strictly before it: the fold runs on entry to the stream.
+    await listen(
+      buildRuntimeRoutes({
+        env,
+        auxGenerate: aux,
+        loadTranscript: async () => transcript(20, 2_000),
+        providerFetchImpl: async () =>
+          new Response(JSON.stringify({ error: { message: "no model loaded" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          }),
+      }),
+    );
+
+    const submitted = await call("POST", "/v1/runs", {
+      sessionId: "s-fold",
+      prompt: "carry on",
+      mode: "agent",
+      permissionMode: "ask",
+      modelRef: {
+        provider: "local-llamacpp",
+        modelId: "qwen2.5-coder",
+        baseUrl: "http://127.0.0.1:1/v1",
+      },
+    });
+    expect(submitted.status).toBe(200);
+
+    const response = await fetch(
+      `http://127.0.0.1:${port}/v1/runs/${String(submitted.body.runId)}/stream`,
+      { headers: { authorization: `Bearer ${TOKEN}` } },
+    );
+    expect(response.status).toBe(200);
+    return response.text();
+  }
+
+  it("emits a compaction part carrying the model that folded it and how long it took", async () => {
+    const aux = recordingAux("summariser-model");
+    const frames = await drive(aux);
+
+    // UR10.2: the fold asked for the summarisation class, on the Session's *resolved*
+    // model — this is the assertion that the `RunContext.compaction` key is not just
+    // present but wired to the routed generator.
+    expect(aux.calls.map((entry) => entry.taskClass)).toEqual(["summarisation"]);
+    const asked = aux.calls[0] as AuxTaskRequest;
+    expect(asked.selected).toEqual({
+      provider: "local-llamacpp",
+      modelId: "qwen2.5-coder",
+      baseUrl: "http://127.0.0.1:1/v1",
+    });
+    expect(asked.system).toBe(SUMMARISE_SYSTEM);
+    expect(asked.prompt).toContain("<user>");
+
+    const part = compactionPartIn(frames);
+    expect(part.summary).toBe("a folded summary of earlier turns");
+    // UR10.3, and the link this guard exists for: `compaction.ts` has no model of its
+    // own, so these two fields reach the transcript only if the port reports them and
+    // `fold` writes them through.
+    expect(part.model).toBe("summariser-model");
+    expect(part.durationMs).toBe(1234);
+    expect(part.contextTokensAfter).toBeLessThan(part.contextTokensBefore);
+  });
+
+  it("leaves the history alone when the summariser fails (R34.9)", async () => {
+    const failing: AuxGenerate = async () => {
+      throw new Error("provider refused the summary");
+    };
+    const frames = await drive(failing);
+
+    // No compaction part at all: a failed fold must not write a record claiming turns
+    // were folded, because the next Run would pin a summary that does not exist.
+    expect(frames).not.toContain('"type":"compaction"');
+    // And the Run still ran: the fold is an optimisation, not a precondition.
+    expect(frames).toContain('"state":"running"');
+  });
+});
+
+/** The one compaction part in an SSE body, as the wire carries it. */
+function compactionPartIn(frames: string): {
+  summary: string;
+  model?: string | null;
+  durationMs?: number | null;
+  contextTokensBefore: number;
+  contextTokensAfter: number;
+} {
+  for (const line of frames.split("\n")) {
+    if (!line.startsWith("data: ")) continue;
+    const payload = JSON.parse(line.slice("data: ".length)) as {
+      data?: { type?: string };
+    };
+    if (payload.data?.type === "compaction") {
+      return payload.data as unknown as ReturnType<typeof compactionPartIn>;
+    }
+  }
+  throw new Error(`no compaction part in the stream:\n${frames.slice(0, 2_000)}`);
+}

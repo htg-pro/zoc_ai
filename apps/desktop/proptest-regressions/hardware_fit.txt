@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b6f15dd545933833ace2eb2ef45a208a43911258a2f7633488dd6c9f090b2baf # shrinks to incoming_gb = 0.5, sizes = [32.208443072216596, 37.72348854404459], avail = None, vram = None, layers = 0
+cc 8ef7bcda2f2a7831ade8a75c6b0c5da8cdc3b22ee4b81f8174869a8dcba0c644 # shrinks to incoming_gb = 17.608086790603636, sizes = [0.5], avail = None, vram = Some(0.0), layers = 99

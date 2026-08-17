@@ -26,6 +26,7 @@ import {
 } from "@/features/chat/historical-rows";
 import {
   formatCostCents,
+  formatRunDuration,
   formatTokenRate,
   formatTokens,
   usageFiguresOf,
@@ -195,12 +196,36 @@ describe("Feature: zoc-agent-chat-rebuild, 16.3 UsageRow omits an absent figure 
     expect(container.querySelector("[data-zoc-usage-figure='model']")).toBeNull();
   });
 
+  // ui-rebuild UR10.3: the second half of "which model ran it and how long it took". The
+  // duration is a cell like any other, so R13.10's absence rule covers it — a Run still
+  // streaming has no wall time yet, and `0ms` would claim it was instant.
+  it("shows the Run's wall time beside the model once the Run has settled (UR10.3)", () => {
+    const { container } = render(
+      <UsageRow usage={usage()} model="claude-opus-5" durationMs={1238} />,
+    );
+    expect(container.querySelector("[data-zoc-usage-figure='duration']")?.textContent).toBe("1.2s");
+  });
+
+  it("omits the duration while the Run is still streaming, rather than showing 0ms (UR10.3)", () => {
+    const { container } = render(<UsageRow usage={usage()} model="m" durationMs={null} />);
+    expect(container.querySelector("[data-zoc-usage-figure='duration']")).toBeNull();
+    // The model half survives on its own: the line is not all-or-nothing.
+    expect(container.querySelector("[data-zoc-usage-figure='model']")?.textContent).toBe("m");
+  });
+
   it("names every shown figure in speech rather than punctuation", () => {
     const { container } = render(<UsageRow usage={usage()} model="claude-opus-5" />);
     const label = container.querySelector("[data-zoc-row='usage']")?.getAttribute("aria-label");
     expect(label).toBe(
       "Run usage: 12.4k input tokens, 843 output tokens, estimated cost 4.2¢, model claude-opus-5, 24.7 tokens per second",
     );
+
+    // The duration is spoken too, from the same figure list — the label cannot disagree with the
+    // line about which cells the row has.
+    const settled = render(<UsageRow usage={usage()} model="claude-opus-5" durationMs={1238} />);
+    expect(
+      settled.container.querySelector("[data-zoc-row='usage']")?.getAttribute("aria-label"),
+    ).toContain("model claude-opus-5, took 1.2s,");
   });
 
   it("formats token counts exactly below a thousand and abbreviated above, with no trailing zero", () => {
@@ -234,9 +259,32 @@ describe("Feature: zoc-agent-chat-rebuild, 16.3 UsageRow omits an absent figure 
     expect(formatTokenRate(Number.POSITIVE_INFINITY)).toBeNull();
   });
 
+  it("formats a Run's wall time in the reasoning row's unit, and refuses an absent one", () => {
+    // Same function as the reasoning row's elapsed readout, so the two never disagree about
+    // what `1238` reads as.
+    expect(formatRunDuration(1238)).toBe("1.2s");
+    expect(formatRunDuration(420)).toBe("420ms");
+    expect(formatRunDuration(94_000)).toBe("1m 34s");
+    expect(formatRunDuration(null)).toBeNull();
+    expect(formatRunDuration(undefined)).toBeNull();
+    // A negative or non-finite duration is a clock that went backwards; there is no figure to
+    // show, and `0ms` would be a claim rather than an absence.
+    expect(formatRunDuration(-1)).toBeNull();
+    expect(formatRunDuration(Number.NaN)).toBeNull();
+  });
+
   it("keeps the figure order stable, so the line does not reflow between Runs", () => {
     const keys = usageFiguresOf(usage(), "m").map((figure) => figure.key);
     expect(keys).toEqual(["input", "output", "cost", "model", "rate"]);
+    // UR10.3's two halves read together: the duration sits immediately after the model.
+    expect(usageFiguresOf(usage(), "m", 1238).map((figure) => figure.key)).toEqual([
+      "input",
+      "output",
+      "cost",
+      "model",
+      "duration",
+      "rate",
+    ]);
   });
 });
 
@@ -257,6 +305,35 @@ describe("Feature: zoc-agent-chat-rebuild, 16.3 CompactionRow is a record, not a
     expect(
       container.querySelector("[data-zoc-compaction-trigger]")?.getAttribute("aria-label"),
     ).toBe("Folded 3 earlier turns, 48.2k → 6.1k tokens");
+  });
+
+  // ui-rebuild UR10.3: the fold is a task with its own routed model, so the record says which
+  // one wrote the summary and how long it took — collapsed, without expanding.
+  it("names the summariser and its wall time on the collapsed line (UR10.2, UR10.3)", () => {
+    const { container } = render(
+      <CompactionRow compaction={compaction({ model: "claude-haiku-4-5", durationMs: 1238 })} />,
+    );
+    expect(container.querySelector("[data-zoc-compaction-model]")?.textContent).toBe(
+      "claude-haiku-4-5 · 1.2s",
+    );
+    expect(
+      container.querySelector("[data-zoc-compaction-trigger]")?.getAttribute("aria-label"),
+    ).toBe("Folded 3 earlier turns, 48.2k → 6.1k tokens, summarised by claude-haiku-4-5 · 1.2s");
+  });
+
+  it("omits the attribution entirely for a record written before the fields existed (UR10.3)", () => {
+    const { container } = render(<CompactionRow compaction={compaction()} />);
+    expect(container.querySelector("[data-zoc-compaction-model]")).toBeNull();
+  });
+
+  it("shows the model alone rather than a bare duration, because a duration with no model misattributes the fold", () => {
+    const withoutDuration = render(<CompactionRow compaction={compaction({ model: "haiku" })} />);
+    expect(
+      withoutDuration.container.querySelector("[data-zoc-compaction-model]")?.textContent,
+    ).toBe("haiku");
+
+    const withoutModel = render(<CompactionRow compaction={compaction({ durationMs: 1238 })} />);
+    expect(withoutModel.container.querySelector("[data-zoc-compaction-model]")).toBeNull();
   });
 
   it("reveals the folded turn list and the summary on expansion (R34.3)", () => {

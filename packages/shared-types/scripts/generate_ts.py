@@ -523,13 +523,21 @@ def generated_files() -> dict[Path, str]:
 
     Both `main()` and `check_drift()` read this, so registering a module is one
     edit rather than two that can disagree.
+
+    Every value is normalised to end with exactly one newline. The generators join
+    their lines without a trailing one, so `index.ts` was emitted with no final
+    newline while the pre-commit `end-of-file-fixer` hook added one — two gates in
+    permanent disagreement, where committing satisfied the hook and broke
+    `schema:check` and regenerating did the reverse. Normalising here rather than in
+    each generator keeps the registry the one place that decides.
     """
-    return {
+    emitted = {
         ROOT / "typescript" / "src" / "index.ts": generate_index_typescript(),
         ROOT / "typescript" / "src" / "agent-events.ts": generate_agent_events_typescript(),
         ROOT / "typescript" / "src" / "message-parts.ts": generate_message_parts_typescript(),
         ROOT / "typescript" / "src" / "model-catalog.ts": generate_model_catalog_typescript(),
     }
+    return {path: content.rstrip("\n") + "\n" for path, content in emitted.items()}
 
 
 def check_drift() -> bool:

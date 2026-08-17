@@ -24,7 +24,7 @@ mod worktree;
 use std::sync::Arc;
 
 use crate::fs_commands::WatcherState;
-use crate::llama_server::LlamaServerSupervisor;
+use crate::llama_server::LlamaPool;
 use crate::share::ShareState;
 use crate::sidecar::{AgentRuntimeSupervisor, AgentStatus, AgentSupervisor};
 use crate::workspace::WorkspaceState;
@@ -53,7 +53,9 @@ pub fn run() {
         Arc::new(AgentRuntimeSupervisor::default());
     let watcher: Arc<WatcherState> = Arc::new(WatcherState::default());
     let workspace: Arc<WorkspaceState> = Arc::new(WorkspaceState::default());
-    let llama_server: Arc<LlamaServerSupervisor> = Arc::new(LlamaServerSupervisor::default());
+    // UR10.1: one supervisor per resident model, not one global server. The
+    // single-model default lives in `llamacpp_load`, not here.
+    let llama_server: Arc<LlamaPool> = Arc::new(LlamaPool::default());
     let net_guard: Arc<net_guard::NetGuard> = Arc::new(net_guard::NetGuard::from_process());
     let guarded_updater: Arc<updater::GuardedUpdaterState> =
         Arc::new(updater::GuardedUpdaterState::default());

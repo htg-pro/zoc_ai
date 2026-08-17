@@ -43,3 +43,21 @@ export async function resolveActiveModelRequestContext(): Promise<ActiveModelReq
 
   return { provider, model, baseUrl: getProvider(provider)?.baseUrl ?? null };
 }
+
+/**
+ * The active Session's pinned background model, ready for the wire — ui-rebuild UR10.4.
+ *
+ * Here rather than in each caller because it is the same read as above and has the same trap: the
+ * renderer's local provider id is not the runtime's, and a pin the runtime cannot resolve fails the
+ * auxiliary call outright instead of falling back to the policy's own choice.
+ *
+ * `null` for a Session on Automatic, which is most of them — and the value must then be *omitted*
+ * from the request rather than filled in from the selection, or the policy reads a pin the user never
+ * set and stops looking for a cheaper model.
+ */
+export function activeSessionModelPin(): { provider: string; modelId: string } | null {
+  const state = useApp.getState();
+  const pin = state.modelPins[state.activeSessionId];
+  if (pin === undefined) return null;
+  return { provider: wireProviderId(pin.provider), modelId: pin.modelId };
+}

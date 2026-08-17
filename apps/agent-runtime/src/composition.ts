@@ -55,6 +55,15 @@ import {
   type ZocUIMessage,
 } from "./agent/build-agent.ts";
 import { createEditorGenerator } from "./agent/editor-generate.ts";
+import {
+  buildCommitMessagePrompt,
+  buildSummarisePrompt,
+  COMMIT_MESSAGE_MAX_TOKENS,
+  COMMIT_MESSAGE_SYSTEM,
+  createAuxGenerator,
+  SUMMARISE_SYSTEM,
+  type AuxGenerate,
+} from "./agent/aux-generate.ts";
 import { CompletionCache } from "./agent/editor-inference.ts";
 import { createRunErrorClassifier } from "./agent/error-taxonomy.ts";
 import { createTokenRateMeter } from "./agent/token-rate.ts";
@@ -89,9 +98,11 @@ import {
   isLocalProvider,
   resolveModel,
   routingChainFor,
+  type ModelRef,
   type ModelRoutingPolicy,
 } from "./providers/registry.ts";
 import { estimateCostCentsFor } from "./providers/pricing.ts";
+import { routeTask } from "./providers/task-routing.ts";
 import { buildToolDescriptors, type ToolDescriptor } from "./tools/registry.ts";
 import { WEB_SEARCH_PERMISSION_TOOL } from "./tools/web-search.ts";
 import { createProposePlanTool } from "./tools/plan.ts";
@@ -131,6 +142,12 @@ export interface RuntimeDeps {
   readonly now?: () => Date;
   /** Process-level routing order; absent means the user's selected model only. */
   readonly routingPolicy?: ModelRoutingPolicy | null;
+  /**
+   * The routed auxiliary generator (UR10.2). Defaults to a real one over the
+   * vault; a test supplies its own so the summarisation route can be asserted
+   * without a provider.
+   */
+  readonly auxGenerate?: AuxGenerate;
 }
 
 /** Everything one Run needs that is scoped to that Run alone. */
@@ -445,6 +462,10 @@ export function buildRuntimeRoutes(
   // with a correctly-configured vault sitting behind it. `env.token` is the surviving
   // copy, so the source is built from the scrubbed environment plus that one field.
   const secrets = secretSourceFromEnv({ ...process.env, ZOC_RUNTIME_TOKEN: env.token });
+  // One generator for every auxiliary task class (UR10.2). Built here, next to the
+  // secret source, because it is the only other thing in the runtime that resolves a
+  // credential per call, and it goes through the same guarded transport a Run does.
+  const auxGenerate = deps.auxGenerate ?? createAuxGenerator({ secrets, fetch: providerFetch });
   const store = new RunStore();
   const slots = deps.slots ?? new SlotManager();
   const manager = new RunManager({
@@ -473,15 +494,22 @@ export function buildRuntimeRoutes(
         // Resolution happens here, before admission, because a missing key or an unknown
         // provider is something the caller must be told *now* — whereas reading history
         // and dispatching belong inside `open`, which a queued Run does not reach.
+        //
+        // Routed rather than taken verbatim so all three of UR10.2's classes come from
+        // one policy. `reasoning` returns the selection unchanged — the picker *is* the
+        // user's reasoning choice (UR10.4), so the request carries no pin for this class
+        // and there is nothing here for one to override. The policy still honours one if
+        // a caller ever supplies it; this route cannot produce one, by schema.
+        const modelRef = routeTask("reasoning", { selected: request.modelRef }).model;
         const offlineEnabled = await effectiveOffline(workspace);
-        if (offlineEnabled && !isLocalProvider(request.modelRef.provider)) {
+        if (offlineEnabled && !isLocalProvider(modelRef.provider)) {
           throw HttpError.conflict(
             ErrorCode.OFFLINE,
             "Offline mode is on, so cloud model requests are unavailable.",
           );
         }
 
-        const configuredChain = routingChainFor(request.modelRef, deps.routingPolicy).filter(
+        const configuredChain = routingChainFor(modelRef, deps.routingPolicy).filter(
           (candidate) => deps.routingPolicy?.available?.[modelRefKey(candidate)] !== false,
         );
         const localChain = configuredChain.filter((candidate) =>
@@ -490,7 +518,7 @@ export function buildRuntimeRoutes(
         const chain = offlineEnabled
           ? localChain.length > 0
             ? localChain
-            : [request.modelRef]
+            : [modelRef]
           : configuredChain;
         const routingPolicy =
           deps.routingPolicy === undefined || deps.routingPolicy === null
@@ -505,8 +533,8 @@ export function buildRuntimeRoutes(
           ),
         );
         const resolved = resolveModel({
-          model: request.modelRef,
-          apiKey: apiKeys[request.modelRef.provider] ?? null,
+          model: modelRef,
+          apiKey: apiKeys[modelRef.provider] ?? null,
           policy: routingPolicy,
           apiKeys,
           fetch: providerFetch,
@@ -566,13 +594,40 @@ export function buildRuntimeRoutes(
       // R6.2's inference path, live. The request names the model and the runtime resolves the key,
       // which is the whole of R7.8 for the editor — see `agent/editor-generate.ts` for why the
       // "no selected model" premise the old stub carried was wrong.
-      generate: createEditorGenerator({ secrets }),
+      //
+      // `providerFetch` for the same reason the auxiliary generator takes it (UR8.1, task 12.6):
+      // ghost text and ⌘K are provider calls on whatever model the editor names, and this one is
+      // made on every keystroke. Omitting it left offline mode enforced everywhere but here.
+      generate: createEditorGenerator({ secrets, fetch: providerFetch }),
     },
     compaction: {
       hasActiveRun: (sessionId) => manager.hasActiveRun(sessionId),
       // A manual fold needs the Session's stored history to fold. Same gap, same shape of
       // answer: 404 rather than a fold over nothing.
       prepare: async () => null,
+    },
+    commitMessage: {
+      // UR10.2's third class. The route holds the diff and this holds the policy, so
+      // the panel's Generate button cannot pick its own model — it names the Session's
+      // selection and gets back whichever model the policy sent the work to. A pin on
+      // the request overrides that choice (UR10.4) and is still refused if it would
+      // widen egress, which is why it goes through `routeTask` rather than around it.
+      generate: async (request) => {
+        const outcome = await auxGenerate({
+          taskClass: "commit-message",
+          selected: { provider: request.provider, modelId: request.modelId },
+          ...(request.pin === undefined ? {} : { pins: { "commit-message": request.pin } }),
+          system: COMMIT_MESSAGE_SYSTEM,
+          prompt: buildCommitMessagePrompt({ diff: request.diff, branch: request.branch }),
+          maxOutputTokens: COMMIT_MESSAGE_MAX_TOKENS,
+          signal: request.signal,
+        });
+        return {
+          message: outcome.text,
+          model: outcome.modelId,
+          durationMs: outcome.durationMs,
+        };
+      },
     },
     permissions: {
       approvalsFor: (runId) => approvalsByRun.get(runId) ?? null,
@@ -676,6 +731,19 @@ export function buildRuntimeRoutes(
       };
 
       let scope: RunScope | null = null;
+      // The Session's effective model, as the routing policy's input. Built from the
+      // *resolved* model rather than the request so a fallback substitution carries
+      // through to the fold as well; `baseUrl` only travels when the provider did not
+      // change, because a port is a fact about one provider's endpoint (UR10.1).
+      const sessionModel: ModelRef = {
+        provider: resolved.spec.id,
+        modelId: resolved.modelId,
+        ...(request.modelRef.baseUrl === undefined ||
+        request.modelRef.baseUrl === null ||
+        resolved.spec.id !== request.modelRef.provider
+          ? {}
+          : { baseUrl: request.modelRef.baseUrl }),
+      };
       const context: RunContext = {
         runId: binding.runId,
         sessionId: binding.sessionId,
@@ -705,6 +773,36 @@ export function buildRuntimeRoutes(
           });
           approvalsByRun.set(binding.runId, scope.approvals);
           return { descriptors: scope.descriptors, providerTools: scope.providerTools };
+        },
+        // R34.1's automatic fold, finally supplied. Every piece of it existed —
+        // `compactIfNeeded`, the threshold, the writer, the pin the next Run reads —
+        // and the one missing part was this key, so a Session grew until the provider
+        // refused it. The summariser is the routed auxiliary generator, so the fold
+        // runs on the cheapest model on the *same* provider (UR10.2) and reports
+        // which one it was (UR10.3) — unless this Session pinned a summariser, which
+        // the request carries and the policy prefers over its own arithmetic (UR10.4).
+        compaction: {
+          summarise: async (input) => {
+            const outcome = await auxGenerate({
+              taskClass: "summarisation",
+              selected: sessionModel,
+              ...(request.pins === undefined ? {} : { pins: request.pins }),
+              system: SUMMARISE_SYSTEM,
+              prompt: buildSummarisePrompt(input),
+              maxOutputTokens: input.maxTokens,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+            });
+            return {
+              text: outcome.text,
+              usage: outcome.usage,
+              model: outcome.modelId,
+              durationMs: outcome.durationMs,
+            };
+          },
+          // Cancelling the Run cancels its fold: the summariser is a provider call
+          // made inside the Run's own stream, so a Run the user stopped must not
+          // leave one in flight.
+          ...(binding.signal === undefined ? {} : { signal: binding.signal }),
         },
         // A real meter, not the null one: this is the answer stream, which is the one
         // thing Token_Rate is allowed to describe (R13.8).

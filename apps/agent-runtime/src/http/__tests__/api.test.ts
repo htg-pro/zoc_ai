@@ -43,6 +43,9 @@ function deps(): ApiDeps {
         })(),
     },
     compaction: { hasActiveRun: () => false, prepare: vi.fn(async () => null) },
+    commitMessage: {
+      generate: vi.fn(async () => ({ message: "Fix it", model: "gpt-4o-mini", durationMs: 12 })),
+    },
     permissions: { approvalsFor: () => null, auditEntries: () => [] },
     mcp: {
       offline: vi.fn(async () => false),
@@ -73,6 +76,7 @@ const EXPECTED: ReadonlyArray<readonly [string, string]> = [
   ["GET", "/v1/models/gpt-4o/benchmark"],
   ["POST", "/v1/sessions/s1/compact"],
   ["POST", "/v1/sessions/s1/title"],
+  ["POST", "/v1/commit-message"],
   ["POST", "/v1/completions"],
   ["POST", "/v1/inline-edit"],
   ["GET", "/v1/mcp/servers"],
