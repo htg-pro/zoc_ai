@@ -127,6 +127,12 @@ def scan_history() -> list[str]:
             parts = meta.split()
             if len(parts) < 3:
                 continue
+            # `mode type sha`. A submodule is `160000 commit <sha>` and that commit
+            # lives in the *submodule's* object store, not here — `cat-file` on it
+            # aborts, which took the whole history scan down with it rather than
+            # skipping one entry. Only blobs have content to scan.
+            if parts[1] != "blob":
+                continue
             sha = parts[2]
             if sha in seen_blobs:
                 continue
