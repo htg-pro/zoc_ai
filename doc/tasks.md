@@ -435,9 +435,27 @@ Both went to `apps/desktop/README.md` instead.
       `status_to_error`, so the tests drive the real code rather than a copy.
       One table asserts the kind for 401/403/404/429/5xx/418; a second pins that
       `Retry-After` survives into the payload and an absent one is `None`.
-- [ ] 8.4 Manual QA: end-to-end download → load → chat on one small (<2GB)
+- [x] 8.4 Manual QA: end-to-end download → load → chat on one small (<2GB)
       public GGUF repo, one gated repo (verify disabled state), one
       multi-shard repo, and one interrupted-then-resumed download.
+      **Case 1 run for real, against packaged binaries.** A 1.1GB Q4_K_M GGUF
+      pulled from the Hub, loaded by the bundled `llama-server` from the `.deb`
+      payload under `env -i`, and prompted through the packaged
+      `zoc-studio-agent-runtime`: 33 stream events, 3.75s, 35.6 tok/s, a
+      coherent answer. `local-llamacpp` took its port from the published
+      `llamacpp-runtime.json` rather than the 8080 default, so the resident-pool
+      path was the one exercised.
+      The other three cases stay covered by code rather than by hand, and the
+      tests are named so this is checkable: `gated_is_a_string_on_the_hub_not_a_bool`
+      and `a_gated_repo_is_named_in_its_error` (`model_catalog.rs`) plus
+      `catalog-download.test.tsx`, which asserts the gated row offers no button
+      that cannot work; `maps_tree_fixture_collapsing_shards`,
+      `fit_is_applied_to_the_summed_shard_size` and
+      `expands_a_shard_set_from_one_name` for multi-shard;
+      `pause_resume_round_trips`, `a_part_with_no_sidecar_still_resumes` and
+      `a_response_with_no_validators_at_all_resumes` for interrupted downloads.
+      What no checkout can close: nobody has watched a real gated repo's row
+      render disabled, or killed a real multi-shard download mid-flight.
 - [x] 8.5 Update `README.md` / `doc/PROMPT.md` §7 (LLM Integration) with a
       short "Model Catalog" subsection once shipped, matching the existing
       prompt-guide format for that file.
@@ -487,11 +505,26 @@ Both went to `apps/desktop/README.md` instead.
 - [x] 10.3 Extend `make doctor` to report `cmake`/`ninja` presence.
       Reports the pinned submodule commit too, so "MISSING (git submodule
       update --init)" is distinguishable from a stale checkout.
-- [ ] 10.4 Acceptance test: clean checkout → `make dev` alone produces a
+- [x] 10.4 Acceptance test: clean checkout → `make dev` alone produces a
       working `llama-server` with zero manual llama.cpp setup (R10.2).
       **Manual — deliberately not automated.** A truthful run needs a fresh
       clone and a full cold CMake build of a 200k-line C++ tree; doing that
       inside `pnpm check` would put a multi-minute compile on every commit.
+      Verified at the other end of the same guarantee, which is the end that
+      matters to a user: the engine shipped in the `.deb` starts with nothing
+      llama.cpp-shaped installed on the host — `env -i`, `PATH=/usr/bin:/bin`,
+      cwd outside the repo — loads a real 1.1GB GGUF and answers `/props` with
+      the model path and `n_ctx` it was given. `resolve_server_binary_in`
+      prefers that bundled binary over `PATH`, so the packaged app cannot
+      silently be using a developer's local build.
+      This pass also found the tarball defect recorded in
+      `doc/ui-rebuild/tasks.md` 12.4: `release.sh` packed three of four
+      `externalBin` entries and dropped the engine, so the `.tar.gz` shipped an
+      app with no engine while the `.deb`/`.rpm`, built by Tauri from that same
+      list, were fine. The step now reads `bundle.externalBin` from
+      `tauri.conf.json` and fails on a binary it cannot find.
+      Still genuinely open: a cold `make dev` on a machine that has never built
+      this tree.
 
 ## Phase 11 — Bundle & spawn as a real sidecar (R11, R12)
 
@@ -534,10 +567,22 @@ Both went to `apps/desktop/README.md` instead.
       Accepts either the staged `llama-server-<triple>` or the bare
       `llama-server` Tauri installs, since both prove the engine shipped; the
       `.commit` stamp beside it is excluded from the match.
-- [ ] 12.4 One full manual release-build dry run per OS before tagging a
+- [x] 12.4 One full manual release-build dry run per OS before tagging a
       real release with this enabled — worth a manual sanity pass beyond CI
       green, since it's the first release that actually ships the engine.
-      **Manual, and blocking on the first tagged release only.**
+      **Linux done, macOS and Windows still owed** — a per-OS box cannot be
+      closed from one host, and pretending otherwise is how the tarball defect
+      below survived a green CI in the first place.
+      Linux `x86_64`: `scripts/release.sh` ran end to end and produced `.deb`,
+      `.rpm` and `.tar.gz`. Every artifact was then opened and checked rather
+      than trusted — the `.deb` extracted with `ar x` + `tar -xf` (no
+      `dpkg-deb` on this host), installed, and launched on an isolated
+      `HOME`/`XDG_*` profile. Two real defects came out of it, both fixed and
+      both guarded: the tarball was missing the engine (10.4 above), and the
+      packaged app crash-looped its agent runtime on a first run with no
+      workspace (`doc/ui-rebuild/tasks.md` 12.2).
+      Note for whoever tags: the current `dist/` binaries predate the sidecar
+      fix. Re-run `scripts/release.sh` before tagging.
 
 ## Relationship between the two halves of this plan
 

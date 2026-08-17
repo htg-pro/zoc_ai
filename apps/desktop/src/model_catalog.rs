@@ -3450,6 +3450,12 @@ mod tests {
         #[test]
         fn a_matching_etag_appends() {
             // The happy path R5.3 exists for: same file, resume where we left off.
+            // Also the *real* shape: measured against
+            // `huggingface.co/.../resolve/main/*.gguf` on 2026-08-17, the Hub's CDN
+            // answers with `accept-ranges: bytes`, a strong `ETag` (the file's
+            // sha256) and **no** `Last-Modified`, and the ranged retry is a `206`
+            // carrying that same `ETag`. So this exact combination is the live
+            // resume path and the `Last-Modified` arm below is never reached.
             assert_eq!(
                 resume_decision(
                     Some(&sidecar(Some("\"abc\""), None)),

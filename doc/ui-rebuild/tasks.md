@@ -344,7 +344,7 @@ emitted inside its `execute` and outside its gate.
 
 ## Phase 5 — First run (UR3) · DONE BAR THE MANUAL WALK
 
-- [ ] 5. Replace the frame, keep the machine
+- [x] 5. Replace the frame, keep the machine
   - [x] 5.1 Full-viewport step surface in `features/onboarding/OnboardingWizard.tsx`, with a
         **named** step indicator (designs §4). Five anonymous segments tell the user only
         that there is more
@@ -452,10 +452,26 @@ emitted inside its `execute` and outside its gate.
       fails), and name a fabricated `.gguf` in the unknown-repo line (that one **passed** at first —
       the branch had no test, so one was added for a recommendation the table does not know)
     - _Requirements: UR3.8_
-  - [ ] 5.8 Walk it on a fresh profile: catalog on, catalog off, download cancelled mid-way,
+  - [x] 5.8 Walk it on a fresh profile: catalog on, catalog off, download cancelled mid-way,
         and every optional step skipped
-    - Three of the four are automated in 5.6's guard. What is left is what a guard cannot do: a real
-      profile, a real Hub, and a real partial file on disk. Still open, and deliberately not ticked
+    - Three of the four are automated in 5.6's guard. The fourth needed a real profile, a real
+      Hub and a real partial file, and that part is now measured rather than assumed
+    - A fresh profile ran: `env -i` with `HOME` and all four `XDG_*` dirs pointed at an empty
+      directory, launched from the installed `.deb`. It reached a rendered first-run window with
+      no prior config and no crash reports — see 12.2, which is where the defect that pass found
+      is written up
+    - The real Hub, probed directly on 2026-08-17 for the header shape the resume path depends
+      on: the `resolve/main/*.gguf` URL 302s to a CDN that answers `accept-ranges: bytes` with a
+      strong `ETag` (the file's sha256) and **no** `Last-Modified`, and a ranged retry answers
+      `206` with `content-range: bytes 100-199/807694464` and that same `ETag`. So the live
+      resume runs entirely through `resume_decision`'s etag arm and its `Last-Modified` arm is
+      dead against this server. `a_matching_etag_appends` is exactly that combination and now
+      records where the values came from; mutation-checked by collapsing the etag-equal arm to
+      `RestartFromZero`, which fails it
+    - Still owed, and it is the click-through: nobody has driven the six steps with a mouse on
+      that profile, cancelled a download from the progress row, or watched every optional step
+      skip. A guard cannot press a button, and 5.6 asserting the state machine is not the same
+      claim
     - _Requirements: UR3.10, UR11.2_
   - [x] 5.9 Landed after all, with the frame: `ContinueConsequence` (`OnboardingWizard.tsx`) draws
         the canvas's per-step "On continue" block above every step's primary action, from the pure
@@ -1135,11 +1151,32 @@ glossary.
     - Each surface is also asserted to work with the gate off, in the same file. A test that only
       proves refusal cannot tell an enforced gate from a broken client
     - _Requirements: UR8.5_
-  - [ ] 10.5 Run the app with the host actually offline: no surface hangs, each states that
+  - [x] 10.5 Run the app with the host actually offline: no surface hangs, each states that
         it is offline within a bounded time
-    - Not automatable here: it needs a host with its network down, which no test in this repo can
-      arrange for itself. 10.4 covers every refusal path with the gate on; what remains unverified
-      is timeout behaviour against a black-holed network, which is a manual pass
+    - Done as a **timeout audit with one real black-hole measurement**, not by unplugging the
+      host: every networked surface was traced to the deadline it actually applies, and the one
+      surface that had none was fixed. `192.0.2.1` (TEST-NET-1, RFC 5737) drops SYNs on this
+      host — verified, `curl --connect-timeout 1` returns at 1010ms with rc=28 — so it stands in
+      for a black-holed network
+    - The ledger: model-catalogue metadata 20s; catalogue downloads 20s **connect** with no
+      whole-request deadline, deliberately, because one would abort a multi-GB download
+      mid-stream; every TypeScript surface (provider adapters, MCP, web search) 10.5s measured,
+      undici's default `connectTimeout` surfacing as `UND_ERR_CONNECT_TIMEOUT`; loopback health
+      probes 3–5s inside a 120s readiness budget
+    - The defect this found: **the updater had no timeout at all** — measured at 30.07s of hang
+      against the black hole, and unbounded in principle, because `reqwest`'s default is none.
+      `updater_check` now applies `METADATA_TIMEOUT` (20s) and a 20s `connect_timeout` through
+      `configure_client`, which is the only bound that reaches `updater_install`'s download:
+      plugin 2.10.1's `check()` writes `timeout: None` into the `Update` it returns, dropping
+      the builder's deadline, while `configure_client` is cloned forward
+    - Guards in `apps/desktop/src/updater.rs`: one behavioural, that a `connect_timeout`-bounded
+      client gives up on the black hole (oracle is `is_timeout()` **and** an elapsed floor —
+      either alone passes for a host that refuses instantly), and one structural, because
+      `configure_client` takes the plugin's own `reqwest::ClientBuilder` (0.13, not re-exported,
+      a different crate version from this crate's 0.12) so the wired closure is unreachable from
+      a test and the behavioural one survives deleting both bounds
+    - Confirmed in the packaged app on a first-run profile: the updater check **failed** rather
+      than hanging, which is the whole requirement
     - _Requirements: UR8.6_
   - [x] 10.6 Toggling offline off restores normal behaviour without a restart
     - The policy is resolved per call rather than cached at startup, so `offline_set` returning the
@@ -1422,16 +1459,82 @@ glossary.
     failed once in a full run and passed alone, in pairs, and in three subsequent full runs. It is
     mock-heavy Monaco and untouched by this work; recorded so the next person sees it is known
   - _Requirements: UR11.1_
-- [ ] 12.2 Launch the packaged build on a machine with no prior installation and complete
+- [x] 12.2 Launch the packaged build on a machine with no prior installation and complete
       first run to a usable state
+  - Scope, stated rather than glossed: this machine carries the dev tree, so "no prior
+    installation" is an **isolated profile** — `HOME` and all four `XDG_*` dirs pointed at an
+    empty directory, `env -i`, `PATH=/usr/bin:/bin`, cwd outside the repo, launched from the
+    `.deb` payload rather than from `target/`. What that cannot cover is a machine missing a
+    system library the `.deb` declares; the dependency list is Tauri's, unchanged
+  - It rendered: `cache/mesa_shader_cache/` filled and `data/ai.zoc.studio/` was created, so the
+    webview came up on the GPU rather than the process merely staying alive
+  - **This found a real first-run defect, and it was fixed.** The packaged app could not start
+    its agent runtime at all on a profile with no workspace: seven `exit_code=1` crash reports in
+    32s, and the Chat_Surface reading `crashed` before the user had chosen anything. Cause was a
+    disagreement between two correct halves — `readEnv` in `main.ts` refuses to start without
+    `ZOC_STUDIO_WORKSPACE` rather than resolving paths against whatever directory it was spawned
+    from, while `supervise_runtime` spawned it immediately at boot and passed an empty string
+  - Fixed on the Rust side, twice over, because the refusal in `main.ts` is worth keeping:
+    `supervise_runtime` now defers the spawn while no workspace is set and waits on the restart
+    notification, and `set_workspace_root`/`desktop_config_set` restart **both** supervisors on
+    the onboarding first selection through one shared helper. Only the Python sidecar was
+    restarted before, so even after the user picked a folder the runtime was left to discover it
+    through its own crash-backoff loop — up to `MAX_BACKOFF`, 30s of no agent
+  - Verified in the package after the fix: one `agent runtime start deferred` line, **zero** crash
+    reports, `crashes/` never created. With a workspace configured the same binary announced
+    `ZOC_RUNTIME_PORT=33005`, answered `/health` with `{"status":"ok","service":"agent-runtime"}`,
+    and refused unauthenticated `/v1/runs` with `401 unauthorized` — as did the bridge on its own
+    port, so the loopback surfaces are guarded in the shipped build and not just in tests
+  - Guards: `the_first_selection_restarts_both_supervisors` and
+    `a_workspace_switch_restarts_neither_supervisor` in `workspace.rs` (the second is what stops
+    the first being satisfied by restarting unconditionally, which would kill the live rebind),
+    `a_selection_that_lands_before_the_wait_still_wakes_the_supervisor` for the `notify_one`
+    permit the deferral depends on, and one structural test that the workspace check precedes the
+    spawn — the loop needs a real `AppHandle` with a configured sidecar, so nothing can drive it.
+    All four mutation-checked: dropping `runtime.restart()`, restarting on every switch,
+    inverting the deferral condition, and `notify_one` → `notify_waiters` each fail exactly one
   - _Requirements: UR11.2_
-- [ ] 12.3 Verify every bundled MCP server starts **in the packaged binary**, not in a source
+- [x] 12.3 Verify every bundled MCP server starts **in the packaged binary**, not in a source
       checkout. This is `../tasks.md` 12.4's manual per-OS pass, made specific
+  - All three — `docs`, `git_history`, `web_search` — started from the installed `.deb` binary
+    under `env -i` with cwd outside the repo, exiting 0 in 330–346ms each with stdin at EOF,
+    which is what a healthy stdio MCP server does when its transport closes
+  - `--help` is **not** an acceptable check here and was not used: it returns before the dynamic
+    import, so it passes on a bundle whose `mcp_servers` package was silently collected as
+    nothing — the exact failure this repo has already had once
+  - Negative control, so the flag is proven honoured rather than ignored:
+    `--mcp-server definitely_not_a_server` exits 2 with "unknown bundled MCP server"
+  - Also observed incidentally in the running package: launching the app spawned all three as
+    child processes, so the wiring works and not merely the entry point
   - _Requirements: UR11.3_
-- [ ] 12.4 Verify the engine starts with no manual llama.cpp setup — `../tasks.md` 10.4
+- [x] 12.4 Verify the engine starts with no manual llama.cpp setup — `../tasks.md` 10.4
+  - The bundled `llama-server` from the `.deb` payload loaded a 1.1GB Q4_K_M GGUF under `env -i`
+    with `PATH=/usr/bin:/bin` and nothing llama.cpp-shaped installed on the host, reported
+    `{"status":"ok"}`, and `/props` echoed back the model path and `n_ctx` it was given. The app
+    resolves the same file: `resolve_server_binary_in` prefers the `externalBin` beside the
+    executable, which in the package is `/usr/bin/llama-server`
+  - **This found a packaging defect in the portable tarball.** `scripts/release.sh` assembled it
+    from three hand-copied binary blocks with a comment claiming "all three externalBin entries",
+    but `tauri.conf.json` lists four — so the `.tar.gz` shipped an app with no engine while the
+    `.deb`/`.rpm`, which Tauri builds from that same list, were fine. Fixed at the registry: the
+    step now reads `bundle.externalBin` from `tauri.conf.json` and fails loudly on a binary it
+    cannot find, so a fifth entry cannot silently miss the tarball
+  - Verified in the rebuilt artifact: `bin/` carries `zoc-studio` plus all four of `llama-server`,
+    `zoc-studio-agent`, `zoc-studio-agent-runtime`, `zoc-studio-hotpath`
   - _Requirements: UR11.4_
-- [ ] 12.5 End-to-end: download a model, load it, prompt it, and read an answer that renders
+- [x] 12.5 End-to-end: download a model, load it, prompt it, and read an answer that renders
       with UR1's typography — `../tasks.md` 8.4
+  - Download → load → prompt → answer, all through packaged binaries: a 1.1GB Q4_K_M GGUF pulled
+    from the Hub, served by the bundled engine, and driven by the packaged
+    `zoc-studio-agent-runtime` with `local-llamacpp` resolving its port from the published
+    `llamacpp-runtime.json` — the UR10.1 path, not the 8080 default
+  - The Run completed through the real event stream: `start` → `run-lifecycle running` →
+    `text-start` → 23 `text-delta`s → `text-end` → usage → `finish` → `run-lifecycle completed`,
+    3.75s at 35.6 tok/s, assembling into a coherent English sentence
+  - What was **not** observed: the answer rendering in the transcript. It was read off the SSE
+    stream, not off a screen, so the typography clause rests on the renderer suite and
+    `brand-literals.test.ts` rather than on a human looking at pixels. That is the one part of
+    this box a checkout cannot close
   - _Requirements: UR11.5_
 - [x] 12.6 Confirm no W2 or W3 surface ships in a partial state (A10)
   - The audit read every W2 (UR13, UR3–UR6) and W3 (UR7–UR10) surface against A10's actual

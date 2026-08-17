@@ -15,7 +15,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::sidecar::AgentSupervisor;
+use crate::sidecar::{AgentRuntimeSupervisor, AgentSupervisor};
 
 /// Shared, mutable handle to the active workspace root. Filesystem and
 /// patch commands take this as `tauri::State` and reject any operation
@@ -333,6 +333,26 @@ fn is_onboarding_selection(previous: &Option<PathBuf>, next: &Option<PathBuf>) -
     previous.is_none() && next.is_some()
 }
 
+/// Restart **both** supervisors on the one transition that needs it.
+///
+/// Agent_Runtime was missing from this: only the Python sidecar was restarted, so
+/// the runtime was left to discover the new root through its own crash-backoff
+/// loop — up to `MAX_BACKOFF` (30s) with no agent after the user picked a folder,
+/// on top of the crash reports that loop was writing. One helper rather than a
+/// pair of calls at each writer, so a supervisor cannot be added to one and
+/// forgotten at the other (ui-rebuild 12.2).
+fn restart_on_onboarding_selection(
+    previous: &Option<PathBuf>,
+    next: &Option<PathBuf>,
+    python: &AgentSupervisor,
+    runtime: &AgentRuntimeSupervisor,
+) {
+    if is_onboarding_selection(previous, next) {
+        python.restart();
+        runtime.restart();
+    }
+}
+
 #[tauri::command]
 pub fn desktop_config_get(state: tauri::State<'_, Arc<WorkspaceState>>) -> DesktopConfig {
     let cfg = load_config();
@@ -345,6 +365,7 @@ pub fn desktop_config_get(state: tauri::State<'_, Arc<WorkspaceState>>) -> Deskt
 pub fn desktop_config_set(
     state: tauri::State<'_, Arc<WorkspaceState>>,
     supervisor: tauri::State<'_, Arc<AgentSupervisor>>,
+    runtime: tauri::State<'_, Arc<AgentRuntimeSupervisor>>,
     config: DesktopConfig,
 ) -> Result<DesktopConfig, String> {
     // Canonicalize before persisting so the stored value and the in-memory root
@@ -373,11 +394,9 @@ pub fn desktop_config_set(
     state.set(next.clone());
     // R1.2: the gateway re-reads desktop.json on every request, so a workspace
     // *switch* rebinds without a restart. Only the onboarding first-selection
-    // restarts the sidecar (permitted); the env fallback the respawn passes is
+    // restarts the sidecars (permitted); the env fallback the respawn passes is
     // no longer required for a rebind.
-    if is_onboarding_selection(&previous, &next) {
-        supervisor.restart();
-    }
+    restart_on_onboarding_selection(&previous, &next, &supervisor, &runtime);
     Ok(config)
 }
 
@@ -480,6 +499,7 @@ fn canonical_workspace_root(raw: &str) -> Result<PathBuf, String> {
 pub fn set_workspace_root(
     state: tauri::State<'_, Arc<WorkspaceState>>,
     supervisor: tauri::State<'_, Arc<AgentSupervisor>>,
+    runtime: tauri::State<'_, Arc<AgentRuntimeSupervisor>>,
     root: Option<String>,
 ) -> Result<(), String> {
     let next = match root {
@@ -493,9 +513,7 @@ pub fn set_workspace_root(
     // new root to the sidecar through the environment.
     persist_workspace_root(next.as_deref())?;
     // Only the onboarding first-selection restarts; a later switch rebinds live.
-    if is_onboarding_selection(&previous, &next) {
-        supervisor.restart();
-    }
+    restart_on_onboarding_selection(&previous, &next, &supervisor, &runtime);
     Ok(())
 }
 
@@ -746,6 +764,7 @@ pub fn telemetry_clear() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidecar::AgentPhase;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_workspace(label: &str) -> PathBuf {
@@ -769,6 +788,63 @@ mod tests {
         assert!(!is_onboarding_selection(&a, &b)); // switch → no restart
         assert!(!is_onboarding_selection(&a, &None)); // clear → no restart
         assert!(!is_onboarding_selection(&None, &None)); // nothing → no restart
+    }
+
+    /// Two supervisors that both look healthy, so a helper that restarts nothing
+    /// fails these tests instead of passing on a default value that already reads
+    /// `starting`.
+    fn healthy_pair() -> (AgentSupervisor, AgentRuntimeSupervisor) {
+        let python = AgentSupervisor::default();
+        let runtime = AgentRuntimeSupervisor::default();
+        {
+            let mut status = python.status.lock();
+            status.status = AgentPhase::Running;
+            status.running = true;
+        }
+        {
+            let mut status = runtime.status.lock();
+            status.status = AgentPhase::Running;
+            status.running = true;
+        }
+        (python, runtime)
+    }
+
+    /// `[Guard]` ui-rebuild 12.2: the first selection restarts **both** supervisors.
+    ///
+    /// The runtime one was omitted, so on a first run the TS runtime only picked up
+    /// the new root when its crash-backoff loop next fired — up to 30s of no agent
+    /// after the folder was chosen.
+    #[test]
+    fn the_first_selection_restarts_both_supervisors() {
+        let (python, runtime) = healthy_pair();
+
+        restart_on_onboarding_selection(&None, &Some(PathBuf::from("/a")), &python, &runtime);
+
+        assert_eq!(python.current().status, AgentPhase::Starting);
+        assert_eq!(
+            runtime.current().status,
+            AgentPhase::Starting,
+            "the runtime supervisor was left to find the workspace by crashing"
+        );
+        assert!(!runtime.current().running);
+    }
+
+    /// `[Guard]` the other half: a *switch* restarts neither (R1.2). Without this,
+    /// the test above is satisfied by restarting unconditionally, which would drop
+    /// the live rebind and take the chat surface down on every project change.
+    #[test]
+    fn a_workspace_switch_restarts_neither_supervisor() {
+        let (python, runtime) = healthy_pair();
+
+        restart_on_onboarding_selection(
+            &Some(PathBuf::from("/a")),
+            &Some(PathBuf::from("/b")),
+            &python,
+            &runtime,
+        );
+
+        assert!(python.current().running);
+        assert!(runtime.current().running);
     }
 
     /// A config file in a temp directory, so nothing here reads or writes `$HOME`.

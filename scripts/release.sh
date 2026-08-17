@@ -142,49 +142,45 @@ elif [ -f target/release/zoc-studio-hotpath.exe ]; then
 fi
 
 # 5b. Linux: build a portable .tar.gz from the release binaries. Tauri v2 has
-# no built-in tar.gz target, so we pack the desktop binary + hotpath + BOTH
-# sidecars (the Python Gateway `zoc-studio-agent` and the Node Agent_Runtime
-# `zoc-studio-agent-runtime`) into a single archive that runs without a
-# package manager. All three externalBin entries in tauri.conf.json must be
-# present here, or the packaged app fails with "failed to spawn agent
-# runtime: No such file or directory" the moment it tries to run Ask/Plan/
-# Agent, even though the .deb/.rpm bundles (built separately by Tauri itself)
-# are unaffected.
+# no built-in tar.gz target, so we pack the desktop binary plus every
+# externalBin into a single archive that runs without a package manager.
+#
+# The externalBin list is READ FROM tauri.conf.json rather than written out
+# here. It used to be three hand-copied blocks, and when the llama.cpp engine
+# became the fourth entry this step was not updated — so the tarball shipped an
+# app with no engine to start, while the .deb/.rpm bundles (built by Tauri
+# itself, from the same list) were fine. A missing entry fails at runtime with
+# "No such file or directory" the moment the app reaches for it, which no
+# build-time check here would have caught.
 if [ "$(uname -s)" = "Linux" ] && [ -f target/release/zoc-studio ]; then
   TARBALL="dist/installers/zoc-studio-${VERSION}-linux-x86_64.tar.gz"
   STAGE="$(mktemp -d)"
   PKG_DIR="${STAGE}/zoc-studio-${VERSION}"
   mkdir -p "${PKG_DIR}/bin"
   cp -a target/release/zoc-studio "${PKG_DIR}/bin/"
-  if [ -f target/release/zoc-studio-hotpath ]; then
-    cp -a target/release/zoc-studio-hotpath "${PKG_DIR}/bin/"
-  fi
-  SIDECAR_SRC=""
-  if [ -f target/release/zoc-studio-agent${HP_SUFFIX} ]; then
-    SIDECAR_SRC="target/release/zoc-studio-agent${HP_SUFFIX}"
-  elif [ -f "apps/desktop/binaries/zoc-studio-agent-${TRIPLE}${HP_SUFFIX}" ]; then
-    SIDECAR_SRC="apps/desktop/binaries/zoc-studio-agent-${TRIPLE}${HP_SUFFIX}"
-  fi
-  if [ -z "$SIDECAR_SRC" ]; then
-    echo "!! Expected sidecar binary at target/release/zoc-studio-agent${HP_SUFFIX} or apps/desktop/binaries/zoc-studio-agent-${TRIPLE}${HP_SUFFIX}." >&2
-    exit 1
-  fi
-  cp -a "$SIDECAR_SRC" "${PKG_DIR}/bin/zoc-studio-agent${HP_SUFFIX}"
-  RUNTIME_SRC=""
-  if [ -f target/release/zoc-studio-agent-runtime${HP_SUFFIX} ]; then
-    RUNTIME_SRC="target/release/zoc-studio-agent-runtime${HP_SUFFIX}"
-  elif [ -f "apps/desktop/binaries/zoc-studio-agent-runtime-${TRIPLE}${HP_SUFFIX}" ]; then
-    RUNTIME_SRC="apps/desktop/binaries/zoc-studio-agent-runtime-${TRIPLE}${HP_SUFFIX}"
-  fi
-  if [ -z "$RUNTIME_SRC" ]; then
-    echo "!! Expected agent-runtime binary at target/release/zoc-studio-agent-runtime${HP_SUFFIX} or apps/desktop/binaries/zoc-studio-agent-runtime-${TRIPLE}${HP_SUFFIX}." >&2
-    exit 1
-  fi
-  cp -a "$RUNTIME_SRC" "${PKG_DIR}/bin/zoc-studio-agent-runtime${HP_SUFFIX}"
-  chmod +x "${PKG_DIR}/bin/zoc-studio" \
-    "${PKG_DIR}/bin/zoc-studio-agent${HP_SUFFIX}" \
-    "${PKG_DIR}/bin/zoc-studio-agent-runtime${HP_SUFFIX}" \
-    "${PKG_DIR}/bin/zoc-studio-hotpath${HP_SUFFIX}" 2>/dev/null || true
+  while IFS= read -r name; do
+    BIN_SRC=""
+    if [ -f "target/release/${name}${HP_SUFFIX}" ]; then
+      BIN_SRC="target/release/${name}${HP_SUFFIX}"
+    elif [ -f "apps/desktop/binaries/${name}-${TRIPLE}${HP_SUFFIX}" ]; then
+      BIN_SRC="apps/desktop/binaries/${name}-${TRIPLE}${HP_SUFFIX}"
+    fi
+    if [ -z "$BIN_SRC" ]; then
+      echo "!! ${name} is an externalBin in tauri.conf.json but is missing from both" >&2
+      echo "!! target/release/${name}${HP_SUFFIX} and" >&2
+      echo "!! apps/desktop/binaries/${name}-${TRIPLE}${HP_SUFFIX}." >&2
+      exit 1
+    fi
+    cp -a "$BIN_SRC" "${PKG_DIR}/bin/${name}${HP_SUFFIX}"
+    chmod +x "${PKG_DIR}/bin/${name}${HP_SUFFIX}" 2>/dev/null || true
+  done < <(python3 -c "
+import json
+with open('apps/desktop/tauri.conf.json', encoding='utf-8') as handle:
+    conf = json.load(handle)
+for entry in conf['bundle']['externalBin']:
+    print(entry.rsplit('/', 1)[-1])
+")
+  chmod +x "${PKG_DIR}/bin/zoc-studio" 2>/dev/null || true
   # Each executable is already present under bin/. Do not duplicate the staged
   # externalBin directory: it doubles the compressed payload and can exceed
   # Git hosting's per-file size limit without adding runtime functionality.

@@ -45,7 +45,12 @@ const choiceWith = (requiresKey: boolean, hasKey: boolean): fc.Arbitrary<ModelCh
     .record({
       provider: fc.constantFrom("anthropic", "openai", "groq", "local-llamacpp"),
       providerLabel: fc.constantFrom("Anthropic", "OpenAI", "Groq", "Local"),
-      modelId: fc.hexaString({ minLength: 3, maxLength: 12 }),
+      // Prefixed, because a bare hex id makes line 114 flaky rather than strict: the alphabet is
+      // 0-9a-f, so a 3-character draw of "eed" is a substring of "n-eed-s an API key" and the
+      // property fails on a seed that found no defect at all. The prefix cannot occur in prose, so
+      // the assertion still fails for the only reason it is there — a reason string that names the
+      // model — and now fails only for that reason.
+      modelId: fc.hexaString({ minLength: 3, maxLength: 12 }).map((hex) => `zoc-${hex}`),
       label: fc.stringMatching(/^[A-Za-z][A-Za-z0-9 .-]{2,20}$/),
       local: fc.boolean(),
       fit: fc.option(fit, { nil: undefined }),

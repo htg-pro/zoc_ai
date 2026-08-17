@@ -875,6 +875,33 @@ pub fn supervise_runtime<R: Runtime>(
             if *rx.borrow() {
                 break;
             }
+            // A first run has no workspace yet, and Agent_Runtime refuses to start
+            // without one (`readEnv` in main.ts) rather than resolving relative
+            // paths against whatever directory it happened to be spawned from — a
+            // refusal worth keeping. Spawning into it anyway is a crash loop:
+            // measured on a never-launched profile, seven exits with code 1 and
+            // seven crash reports in 32s, leaving the Chat_Surface reading
+            // `crashed` before the user had chosen anything (ui-rebuild 12.2).
+            // Wait for the choice instead — both onboarding writers call
+            // `restart()`, and a `notify_one` that lands before this await stores
+            // a permit, so a selection cannot slip between the check and the wait.
+            if app.state::<Arc<WorkspaceState>>().get().is_none() {
+                tracing::info!("agent runtime start deferred: no workspace selected yet");
+                {
+                    let mut status = sup.status.lock();
+                    status.port = None;
+                    status.running = false;
+                    status.last_error = None;
+                    status.status = AgentPhase::Starting;
+                }
+                let _ = app.emit("runtime://status", sup.current());
+                backoff = MIN_BACKOFF;
+                tokio::select! {
+                    _ = sup.restart_notify.notified() => {}
+                    _ = rx.changed() => { break; }
+                }
+                continue;
+            }
             match runtime_spawn_once(&app, &sup, &python, &log_path).await {
                 Ok(mut spawned) => {
                     {
@@ -999,6 +1026,8 @@ async fn runtime_spawn_once<R: Runtime>(
     cmd = cmd.env("ZOC_WORKSPACE_SERVICES_URL", services_url);
 
     let workspace = app.state::<Arc<WorkspaceState>>();
+    // Always `Some` in practice: the supervisor above defers the spawn entirely
+    // while the root is unset, because the child exits 1 on an empty value.
     let root = workspace
         .get()
         .map(|root| root.to_string_lossy().to_string())
@@ -1510,5 +1539,58 @@ mod tests {
         assert!(loss.intentional);
         assert_eq!(loss.exit_code, None);
         assert_eq!(loss.reason, "workspace changed");
+    }
+
+    /// `[Guard]` ui-rebuild 12.2, the mechanism the deferred start relies on.
+    ///
+    /// The supervisor checks the workspace, finds none, then awaits the restart
+    /// notification. A selection landing in that gap must not be lost — `Notify`
+    /// stores one permit for a `notify_one` with no waiter, so the later `notified()`
+    /// returns immediately. If that were not true the app would sit deferred forever
+    /// on the exact interleaving a first run is most likely to hit: the user picking
+    /// a folder while the supervisor is still starting up.
+    #[tokio::test]
+    async fn a_selection_that_lands_before_the_wait_still_wakes_the_supervisor() {
+        let sup = AgentRuntimeSupervisor::default();
+
+        sup.restart();
+
+        tokio::time::timeout(Duration::from_millis(500), sup.restart_notify.notified())
+            .await
+            .expect("the restart permit was dropped, so the deferral never ends");
+    }
+
+    /// `[Guard]` ui-rebuild 12.2, the wiring. Structural for the same reason
+    /// `updater.rs` has one: the loop needs a real `AppHandle` with a configured
+    /// sidecar binary, so no test can drive it, and the behavioural test above keeps
+    /// passing if the deferral is deleted.
+    ///
+    /// The failure it locks down was measured, not theorised: with the check absent,
+    /// a first-run profile produced seven `exit_code=1` crash reports in 32s because
+    /// `readEnv` refuses an empty `ZOC_STUDIO_WORKSPACE`. Order matters as much as
+    /// presence — a check *after* the spawn would still crash-loop.
+    #[test]
+    fn the_runtime_loop_checks_the_workspace_before_it_spawns() {
+        let source = include_str!("sidecar.rs");
+        let wiring = source
+            .split("mod tests")
+            .next()
+            .expect("the module has a body before its tests");
+        let loop_body = wiring
+            .split("pub fn supervise_runtime")
+            .nth(1)
+            .expect("the runtime supervisor is still in this module");
+
+        let deferral = loop_body
+            .find("if app.state::<Arc<WorkspaceState>>().get().is_none()")
+            .expect("the runtime spawns without checking for a workspace again");
+        let spawn = loop_body
+            .find("runtime_spawn_once(&app")
+            .expect("the loop still spawns the runtime");
+
+        assert!(
+            deferral < spawn,
+            "the workspace check must run before the spawn, not after it"
+        );
     }
 }
