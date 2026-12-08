@@ -171,10 +171,9 @@ const KNOWN_ARCH: &[&str] = &["x64", "arm64", "s390x"];
 pub fn parse_asset_name(name: &str) -> Option<ParsedAsset> {
     let (stem, archive) = if let Some(stem) = name.strip_suffix(".tar.gz") {
         (stem, Archive::TarGz)
-    } else if let Some(stem) = name.strip_suffix(".zip") {
-        (stem, Archive::Zip)
     } else {
-        return None;
+        let stem = name.strip_suffix(".zip")?;
+        (stem, Archive::Zip)
     };
 
     let (build, tail) = stem.strip_prefix("llama-")?.split_once("-bin-")?;

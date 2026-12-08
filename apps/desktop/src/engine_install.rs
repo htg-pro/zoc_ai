@@ -360,10 +360,8 @@ fn find_named(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
         let path = entry.path();
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => subdirectories.push(path),
-            Ok(kind) if kind.is_file() => {
-                if path.file_name().is_some_and(|found| found == name) {
-                    return Some(path);
-                }
+            Ok(kind) if kind.is_file() && path.file_name().is_some_and(|found| found == name) => {
+                return Some(path);
             }
             _ => {}
         }
