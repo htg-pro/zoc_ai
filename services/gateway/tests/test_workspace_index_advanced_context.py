@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import os
+import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import zocai_gateway.workspace_index as workspace_index_module
@@ -54,6 +58,24 @@ def test_load_embedder_falls_back_after_any_model_load_failure(monkeypatch) -> N
     assert embedder.info.kind == "hash"
     assert embedder.info.dim == 256
     assert embedder.info.is_fallback is True
+
+
+def test_fastembed_configuration_is_cache_only_even_when_the_runtime_is_online(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    embed = Mock(return_value=_FakeFastEmbedModel())
+    monkeypatch.setitem(sys.modules, "fastembed", SimpleNamespace(TextEmbedding=embed))
+    assert isinstance(load_embedder(), FastEmbedEmbedder)
+    embed.assert_called_once_with(
+        model_name="BAAI/bge-small-en-v1.5",
+        providers=["CPUExecutionProvider"],
+        local_files_only=True,
+    )
+
+    embed.side_effect = ValueError("weights not found in the configured cache")
+    assert isinstance(load_embedder(), _HashEmbedder)
+    assert embed.call_count == 2
 
 
 def test_document_embedding_runs_off_the_event_loop(tmp_path: Path) -> None:
@@ -250,6 +272,8 @@ def test_persisted_index_reopens_without_rescan_and_preserves_order(
 def test_real_fastembed_loads_when_optional_dependency_is_present() -> None:
     if importlib.util.find_spec("fastembed") is None:
         pytest.skip("optional fastembed dependency is not installed")
+    if not os.environ.get("FASTEMBED_CACHE_PATH"):
+        pytest.skip("point FASTEMBED_CACHE_PATH to provisioned local model weights")
 
     embedder = FastEmbedEmbedder()
     vector = embedder.embed_query("semantic index smoke test")

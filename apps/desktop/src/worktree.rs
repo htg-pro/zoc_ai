@@ -27,21 +27,28 @@
 //!
 //! ## The `--force` and the `-D` are deliberate, and bounded
 //!
-//! [`remove_with`] passes `--force` to `worktree remove` and `-D` to `branch`, because
+//! [`remove_recorded_with`] passes `--force` to `worktree remove` and `-D` to `branch`, because
 //! an abandoned Run is abandoned *with* its uncommitted work and git otherwise refuses
 //! to discard it. Both are confined to a path this module built and a branch under
 //! `zoc/run/`, which is why [`validate_run_id`] refuses anything that is not a plain
 //! name: a `run_id` of `../..` would point that `--force` at the user's own checkout.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::git::{ensure_repository, GitError, GitRunner, SystemGitRunner};
+#[cfg(test)]
+use crate::git::SystemGitRunner;
+use crate::git::{ensure_repository, GitError, GitRunner};
 use crate::workspace::{ensure_within_root, WorkspaceState};
+mod automatic_git;
+pub(crate) use automatic_git::WorktreeGit;
+#[cfg(test)]
+pub(crate) mod recovery_tests;
+pub mod review;
 
 /// Where a Run's worktree lives, relative to the main checkout.
 const WORKTREE_DIR: &str = ".zoc/worktrees";
@@ -87,6 +94,7 @@ impl Isolation {
 /// What a merge back did, or refused to do.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
+#[cfg(test)]
 pub enum MergeOutcome {
     /// The Run wrote nothing, so there is nothing to merge.
     Nothing,
@@ -106,36 +114,292 @@ pub enum MergeOutcome {
 /// worktrees themselves survive on disk and are recoverable through `git worktree list`.
 #[derive(Default)]
 pub struct RunRoots {
-    bound: Mutex<HashMap<String, Isolation>>,
+    state: Mutex<RunRootState>,
+}
+
+#[derive(Default)]
+struct RunRootState {
+    bound: HashMap<String, Isolation>,
+    owners: HashMap<String, String>,
+    read_only: HashSet<String>,
+    retired: HashSet<String>,
+    effects: HashMap<String, usize>,
+    workspaces: HashMap<String, WorkspaceRef>,
+}
+
+/// Decimal strings retain Unix file identity without JavaScript integer rounding.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceRef {
+    pub owner_run_id: String,
+    pub root: String,
+    pub branch: String,
+    pub base: Option<String>,
+    pub device: String,
+    pub inode: String,
+    pub common_git_dir: String,
+    pub head_commit: String,
+}
+
+#[derive(Serialize)]
+pub struct RestoredIsolation {
+    #[serde(flatten)]
+    pub isolation: Isolation,
+    pub workspace: WorkspaceRef,
+}
+
+pub struct RunEffectLease<'a> {
+    roots: &'a RunRoots,
+    run_id: String,
+}
+
+impl Drop for RunEffectLease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.roots.state.lock();
+        if let Some(count) = state.effects.get_mut(&self.run_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.effects.remove(&self.run_id);
+            }
+        }
+    }
 }
 
 impl RunRoots {
     /// Record an isolation. A degraded one is deliberately **not** stored — there is
     /// nothing to resolve against but the main root, and storing it would mean
     /// `root_for` had to know the difference.
+    #[cfg(test)]
     pub fn bind(&self, isolation: &Isolation) {
         if !isolation.isolated {
             return;
         }
-        self.bound
-            .lock()
+        let mut state = self.state.lock();
+        state
+            .bound
             .insert(isolation.run_id.clone(), isolation.clone());
+        state
+            .owners
+            .insert(isolation.run_id.clone(), isolation.run_id.clone());
+        state.read_only.remove(&isolation.run_id);
+        state.retired.remove(&isolation.run_id);
     }
 
+    #[cfg(test)]
     pub fn unbind(&self, run_id: &str) -> Option<Isolation> {
-        self.bound.lock().remove(run_id)
+        let mut state = self.state.lock();
+        let isolation = state.bound.remove(run_id);
+        if isolation.is_some() {
+            state.retired.insert(run_id.to_string());
+            state.read_only.insert(run_id.to_string());
+        }
+        isolation
     }
 
     /// The root this Run's paths resolve against, or `None` when it is not isolated.
     pub fn root_for(&self, run_id: &str) -> Option<PathBuf> {
-        self.bound
+        if self.validate_identity(run_id).is_err() {
+            return None;
+        }
+        self.state
             .lock()
+            .bound
             .get(run_id)
             .map(|i| PathBuf::from(&i.root))
     }
 
     pub fn get(&self, run_id: &str) -> Option<Isolation> {
-        self.bound.lock().get(run_id).cloned()
+        self.state.lock().bound.get(run_id).cloned()
+    }
+
+    pub fn owner_for(&self, run_id: &str) -> Option<String> {
+        self.state.lock().owners.get(run_id).cloned()
+    }
+
+    pub fn is_read_only(&self, run_id: &str) -> bool {
+        self.state.lock().read_only.contains(run_id)
+    }
+
+    pub fn is_retired(&self, run_id: &str) -> bool {
+        self.state.lock().retired.contains(run_id)
+    }
+
+    pub fn has_isolation(&self, run_id: &str) -> bool {
+        let state = self.state.lock();
+        state.bound.contains_key(run_id) || state.retired.contains(run_id)
+    }
+
+    pub(crate) fn validate_main(&self, main: &Path, run_id: &str) -> Result<(), GitError> {
+        let state = self.state.lock();
+        if let Some(binding) = state.bound.get(run_id) {
+            let owner = state
+                .owners
+                .get(run_id)
+                .ok_or_else(|| recovery_error("Missing worktree owner."))?;
+            if Path::new(&binding.root) != worktree_path(main, owner) {
+                return Err(recovery_error(
+                    "The run belongs to another selected workspace.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_identity(&self, run_id: &str) -> Result<(), String> {
+        let recorded = self.state.lock().workspaces.get(run_id).cloned();
+        if let Some(recorded) = recorded {
+            let path = Path::new(&recorded.root);
+            let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+            let (device, inode) =
+                directory_identity(&metadata).map_err(|error| format!("{error:?}"))?;
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || device != recorded.device
+                || inode != recorded.inode
+                || path.canonicalize().map_err(|error| error.to_string())? != path
+            {
+                return Err("The isolated workspace directory changed after admission.".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// A handoff cannot overlap a command or staged file mutation.
+    pub fn begin_effect(&self, run_id: &str) -> Result<RunEffectLease<'_>, String> {
+        let mut state = self.state.lock();
+        if state.read_only.contains(run_id) || state.retired.contains(run_id) {
+            return Err(
+                "This recovered run is read-only; start an explicitly authorized continuation."
+                    .into(),
+            );
+        }
+        *state.effects.entry(run_id.to_string()).or_default() += 1;
+        Ok(RunEffectLease {
+            roots: self,
+            run_id: run_id.to_string(),
+        })
+    }
+
+    fn restore(
+        &self,
+        isolation: &Isolation,
+        request: &RestoreWorktree<'_>,
+        captured: &WorkspaceRef,
+    ) -> Result<(), GitError> {
+        let historical = [request.owner, request.previous, request.checkpoint_run];
+        let mut state = self.state.lock();
+        if historical.iter().any(|&id| {
+            state.retired.contains(id)
+                || state
+                    .owners
+                    .get(id)
+                    .is_some_and(|owner| owner != request.owner)
+                || state
+                    .bound
+                    .get(id)
+                    .is_some_and(|binding| binding.root != isolation.root)
+        }) {
+            return Err(recovery_error(
+                "The checkpoint refers to a retired or different worktree.",
+            ));
+        }
+        if let Some(existing) = state.bound.get(&isolation.run_id) {
+            if existing == isolation
+                && state
+                    .owners
+                    .get(&isolation.run_id)
+                    .is_some_and(|value| value == request.owner)
+                && state.read_only.contains(&isolation.run_id) == request.read_only
+                && state.workspaces.get(&isolation.run_id) == Some(captured)
+            {
+                return Ok(());
+            }
+            return Err(recovery_error(
+                "The new run identity already owns another workspace or access mode.",
+            ));
+        }
+        if state.retired.contains(&isolation.run_id) {
+            return Err(recovery_error(
+                "A retired run identity cannot be reused for continuation.",
+            ));
+        }
+        let aliases: Vec<String> = state
+            .bound
+            .iter()
+            .filter(|(_, value)| value.root == isolation.root)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if aliases
+            .iter()
+            .map(String::as_str)
+            .chain(historical)
+            .chain([request.run_id])
+            .any(|id| state.effects.get(id).copied().unwrap_or(0) > 0)
+        {
+            return Err(recovery_error(
+                "A previous command or file mutation is still draining. Wait before continuing.",
+            ));
+        }
+        if aliases
+            .iter()
+            .any(|alias| !state.read_only.contains(alias) && !historical.contains(&alias.as_str()))
+        {
+            return Err(recovery_error(
+                "Another writing attempt still owns this worktree.",
+            ));
+        }
+        for alias in aliases {
+            state.read_only.insert(alias);
+        }
+        // Cold recovery has no in-memory bindings. Historical IDs must resolve to
+        // the retained tree on reads and refuse effects even after a native restart.
+        for id in historical {
+            state.read_only.insert(id.to_string());
+            state
+                .bound
+                .entry(id.to_string())
+                .or_insert_with(|| Isolation {
+                    run_id: id.to_string(),
+                    ..isolation.clone()
+                });
+            state
+                .owners
+                .insert(id.to_string(), request.owner.to_string());
+            state.workspaces.insert(id.to_string(), captured.clone());
+        }
+        state
+            .bound
+            .insert(isolation.run_id.clone(), isolation.clone());
+        state
+            .owners
+            .insert(isolation.run_id.clone(), request.owner.to_string());
+        state
+            .workspaces
+            .insert(isolation.run_id.clone(), captured.clone());
+        if request.read_only {
+            state.read_only.insert(isolation.run_id.clone());
+        }
+        Ok(())
+    }
+
+    fn bind_initial(&self, isolation: &Isolation, captured: &WorkspaceRef) -> Result<(), GitError> {
+        let mut state = self.state.lock();
+        if state.bound.contains_key(&isolation.run_id) || state.retired.contains(&isolation.run_id)
+        {
+            return Err(recovery_error(
+                "The run identity already has an isolated workspace.",
+            ));
+        }
+        state
+            .bound
+            .insert(isolation.run_id.clone(), isolation.clone());
+        state
+            .owners
+            .insert(isolation.run_id.clone(), isolation.run_id.clone());
+        state
+            .workspaces
+            .insert(isolation.run_id.clone(), captured.clone());
+        Ok(())
     }
 }
 
@@ -144,7 +408,261 @@ impl RunRoots {
 /// The single place the two cases meet: an isolated Run gets its worktree, everything
 /// else gets the main checkout. Callers pass the Run's id and never choose.
 pub fn root_for_run(workspace: &WorkspaceState, roots: &RunRoots, run_id: &str) -> Option<PathBuf> {
-    roots.root_for(run_id).or_else(|| workspace.get())
+    let main = workspace.get()?;
+    if roots.is_retired(run_id) {
+        return None;
+    }
+    roots.validate_main(&main, run_id).ok()?;
+    match roots.root_for(run_id) {
+        Some(root) => Some(root),
+        None if roots.has_isolation(run_id) => None,
+        None => Some(main),
+    }
+}
+
+fn recovery_error(message: impl Into<String>) -> GitError {
+    GitError::CommandFailed {
+        subcommand: "worktree recovery".into(),
+        output: message.into(),
+    }
+}
+
+fn commit_id(value: &str) -> Result<String, GitError> {
+    let value = value.trim();
+    if !matches!(value.len(), 40 | 64)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(recovery_error("Git returned an invalid checkpoint commit."));
+    }
+    Ok(value.to_string())
+}
+
+fn safe_worktree_path(main: &Path, owner: &str, must_exist: bool) -> Result<PathBuf, GitError> {
+    validate_run_id(owner)?;
+    let main = main
+        .canonicalize()
+        .map_err(|error| recovery_error(error.to_string()))?;
+    let mut path = main.clone();
+    for part in [".zoc", "worktrees", owner] {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(recovery_error(
+                    "The retained worktree path is a symlink or is not a directory.",
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !must_exist => {}
+            Err(error) => {
+                return Err(recovery_error(format!(
+                    "The retained worktree is unavailable: {error}"
+                )))
+            }
+        }
+    }
+    if must_exist
+        && path
+            .canonicalize()
+            .map_err(|error| recovery_error(error.to_string()))?
+            != path
+    {
+        return Err(recovery_error("The retained worktree path changed."));
+    }
+    Ok(path)
+}
+
+fn absolute_git_path(root: &Path, value: &str) -> Result<PathBuf, GitError> {
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    if value.is_empty() {
+        return Err(recovery_error("Git returned an empty repository path."));
+    }
+    let path = PathBuf::from(value);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    path.canonicalize()
+        .map_err(|error| recovery_error(error.to_string()))
+}
+
+fn directory_identity(metadata: &std::fs::Metadata) -> Result<(String, String), GitError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((metadata.dev().to_string(), metadata.ino().to_string()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Err(recovery_error(
+            "Native directory identity is unavailable on this platform.",
+        ))
+    }
+}
+
+/// Inspect disk registration and native identity. No create, bind, reset or fallback.
+pub fn capture_with<R: GitRunner>(
+    runner: &R,
+    main: &Path,
+    roots: &RunRoots,
+    run_id: &str,
+    expected: Option<&WorkspaceRef>,
+) -> Result<WorkspaceRef, GitError> {
+    validate_run_id(run_id)?;
+    if roots.is_retired(run_id) {
+        return Err(recovery_error("This worktree was removed."));
+    }
+    roots.validate_main(main, run_id)?;
+    roots.validate_identity(run_id).map_err(recovery_error)?;
+    let owner = roots
+        .owner_for(run_id)
+        .unwrap_or_else(|| run_id.to_string());
+    let path = safe_worktree_path(main, &owner, true)?;
+    let common = absolute_git_path(main, &runner.run(main, &["rev-parse", "--git-common-dir"])?)?;
+    let registration = automatic_git::registered_git_dir(&path, &common)?;
+    let metadata =
+        std::fs::symlink_metadata(&path).map_err(|error| recovery_error(error.to_string()))?;
+    let (device, inode) = directory_identity(&metadata)?;
+    let registered = runner.run(main, &["worktree", "list", "--porcelain", "-z"])?;
+    let record = registered
+        .split("\0\0")
+        .find(|record| {
+            record
+                .split('\0')
+                .next()
+                .and_then(|field| field.strip_prefix("worktree "))
+                .is_some_and(|value| Path::new(value) == path)
+        })
+        .ok_or_else(|| {
+            recovery_error(
+                "The retained directory is not a registered worktree of this repository.",
+            )
+        })?;
+    let worktree_common = absolute_git_path(
+        &path,
+        &runner.run(&path, &["rev-parse", "--git-common-dir"])?,
+    )?;
+    if common != worktree_common {
+        return Err(recovery_error(
+            "The retained worktree belongs to another repository.",
+        ));
+    }
+    let branch = runner
+        .run(&path, &["symbolic-ref", "--short", "HEAD"])?
+        .trim()
+        .to_string();
+    if branch != branch_name(&owner) {
+        return Err(recovery_error(
+            "The retained worktree no longer has its recorded owner branch.",
+        ));
+    }
+    let head = commit_id(&runner.run(&path, &["rev-parse", "--verify", "HEAD"])?)?;
+    let registered_branch = format!("branch refs/heads/{branch}");
+    let registered_head = format!("HEAD {head}");
+    if !record.split('\0').any(|field| field == registered_branch)
+        || !record.split('\0').any(|field| field == registered_head)
+    {
+        return Err(recovery_error(
+            "The branch or commit differs from the registered worktree. Refresh its checkpoint.",
+        ));
+    }
+    let main_head = commit_id(&runner.run(main, &["rev-parse", "--verify", "HEAD"])?)?;
+    let base = match expected.and_then(|value| value.base.as_deref()) {
+        Some(base) if commit_id(base).is_ok() => commit_id(&runner.run(
+            main,
+            &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+        )?)?,
+        _ => commit_id(&runner.run(main, &["merge-base", &head, &main_head])?)?,
+    };
+    let captured = WorkspaceRef {
+        owner_run_id: owner,
+        root: path.display().to_string(),
+        branch,
+        base: Some(base),
+        device,
+        inode,
+        common_git_dir: common.display().to_string(),
+        head_commit: head,
+    };
+    if expected.is_some_and(|previous| {
+        previous.owner_run_id != captured.owner_run_id
+            || previous.root != captured.root
+            || previous.branch != captured.branch
+            || previous.device != captured.device
+            || previous.inode != captured.inode
+            || previous.common_git_dir != captured.common_git_dir
+    }) {
+        return Err(recovery_error(
+            "The retained worktree identity differs from its saved checkpoint.",
+        ));
+    }
+    safe_worktree_path(main, &captured.owner_run_id, true)?;
+    let current = std::fs::symlink_metadata(&captured.root)
+        .map_err(|error| recovery_error(error.to_string()))?;
+    if directory_identity(&current)? != (captured.device.clone(), captured.inode.clone())
+        || automatic_git::registered_git_dir(&path, &common)? != registration
+    {
+        return Err(recovery_error(
+            "The retained directory changed during inspection.",
+        ));
+    }
+    Ok(captured)
+}
+
+pub(crate) struct RestoreWorktree<'a> {
+    pub run_id: &'a str,
+    pub owner: &'a str,
+    pub previous: &'a str,
+    pub checkpoint_run: &'a str,
+    pub read_only: bool,
+    pub expected: Option<&'a WorkspaceRef>,
+}
+
+pub(crate) fn restore_with<R: GitRunner>(
+    runner: &R,
+    main: &Path,
+    roots: &RunRoots,
+    request: RestoreWorktree<'_>,
+) -> Result<RestoredIsolation, GitError> {
+    let RestoreWorktree {
+        run_id,
+        owner,
+        previous,
+        checkpoint_run,
+        expected,
+        ..
+    } = request;
+    validate_run_id(run_id)?;
+    validate_run_id(owner)?;
+    validate_run_id(previous)?;
+    validate_run_id(checkpoint_run)?;
+    if [owner, previous, checkpoint_run].contains(&run_id) {
+        return Err(recovery_error(
+            "Continuation requires a fresh run identity.",
+        ));
+    }
+    if expected.is_some_and(|value| value.owner_run_id != owner) {
+        return Err(recovery_error(
+            "The checkpoint names another workspace owner.",
+        ));
+    }
+    let captured = capture_with(runner, main, roots, owner, expected)?;
+    let isolation = Isolation {
+        run_id: run_id.into(),
+        root: captured.root.clone(),
+        branch: Some(captured.branch.clone()),
+        base: captured.base.clone(),
+        isolated: true,
+        reason: None,
+    };
+    roots.restore(&isolation, &request, &captured)?;
+    Ok(RestoredIsolation {
+        isolation,
+        workspace: captured,
+    })
 }
 
 /// Confine one path to the root that Run resolves against — where UR9.1 and UR9.2 are
@@ -230,28 +748,41 @@ fn base_of<R: GitRunner>(runner: &R, main_root: &Path) -> Result<String, GitErro
 /// `--git-common-dir` rather than `.git`, because the main root may itself be a linked
 /// worktree, where `.git` is a file and `info/exclude` is somewhere else entirely.
 fn exclude_worktree_dir<R: GitRunner>(runner: &R, main_root: &Path) {
+    use zoc_studio_hotpath::transaction::{Transaction, TransactionError};
+
     let Ok(common) = runner.run(main_root, &["rev-parse", "--git-common-dir"]) else {
         return;
     };
-    let common = common.trim();
-    if common.is_empty() {
+    let Ok(common) = absolute_git_path(main_root, &common) else {
+        return;
+    };
+    let Ok(original) = review::snapshot(&common, "info/exclude") else {
+        return;
+    };
+    let mut next = original.clone().unwrap_or_default();
+    if next
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == b".zoc/")
+    {
         return;
     }
-    let info = main_root.join(common).join("info");
-    let exclude = info.join("exclude");
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|line| line.trim() == ".zoc/") {
-        return;
+    if !next.is_empty() && !next.ends_with(b"\n") {
+        next.push(b'\n');
     }
-    if std::fs::create_dir_all(&info).is_err() {
-        return;
-    }
-    let mut next = existing;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
-    }
-    next.push_str(".zoc/\n");
-    let _ = std::fs::write(&exclude, next);
+    next.extend_from_slice(b".zoc/\n");
+    let path = common.join("info/exclude");
+    let mut transaction = Transaction::new();
+    transaction.add_write(&path, next);
+    let _ = transaction.commit_checked(|| {
+        if review::snapshot(&common, "info/exclude").ok().as_ref() == Some(&original) {
+            Ok(())
+        } else {
+            Err(TransactionError {
+                path,
+                source: std::io::Error::other("Git exclude rules changed while updating them."),
+            })
+        }
+    });
 }
 
 /// Create (or re-adopt) the worktree for one Run — UR9.1, UR9.6.
@@ -288,9 +819,18 @@ pub fn create_with<R: GitRunner>(
         Err(other) => return Err(other),
     }
 
+    let toplevel = runner.run(main_root, &["rev-parse", "--show-toplevel"])?;
+    if absolute_git_path(main_root, &toplevel)?
+        != main_root
+            .canonicalize()
+            .map_err(|error| recovery_error(error.to_string()))?
+    {
+        return Err(recovery_error("Select the Git repository root to isolate this run. A worktree would also include files outside the selected folder."));
+    }
     let base = base_of(runner, main_root)?;
     let path = worktree_path(main_root, run_id);
     let branch = branch_name(run_id);
+    safe_worktree_path(main_root, run_id, false)?;
     // Before the directory exists, and on the adopt path too, so a checkout that got its
     // worktrees before this existed is still repaired.
     exclude_worktree_dir(runner, main_root);
@@ -309,14 +849,12 @@ pub fn create_with<R: GitRunner>(
     // that is a crash leftover, and guessing which of the two it is would be worse than
     // saying so.
     if path.exists() {
+        capture_with(runner, main_root, &RunRoots::default(), run_id, None)?;
         return Ok(isolated);
     }
 
     let path_arg = path.display().to_string();
-    runner.run(
-        main_root,
-        &["worktree", "add", "-b", &branch, &path_arg, &base],
-    )?;
+    runner.add_worktree(main_root, &branch, &path_arg, &base)?;
     Ok(isolated)
 }
 
@@ -325,10 +863,12 @@ pub fn create_with<R: GitRunner>(
 /// The worktree has its own index (`.git/worktrees/<name>/index`), so this touches
 /// nothing in the main checkout — and it is what makes created and deleted files show
 /// up in a diff at all, which `git diff <base>` alone would miss for an untracked file.
+#[cfg(test)]
 fn stage_all<R: GitRunner>(runner: &R, worktree: &Path) -> Result<(), GitError> {
     runner.run(worktree, &["add", "-A"]).map(|_| ())
 }
 
+#[cfg(test)]
 fn ensure_worktree(path: &Path, run_id: &str) -> Result<(), GitError> {
     if path.exists() {
         return Ok(());
@@ -340,6 +880,7 @@ fn ensure_worktree(path: &Path, run_id: &str) -> Result<(), GitError> {
 }
 
 /// The Run's diff against the base — UR9.3's "before anything merges back".
+#[cfg(test)]
 pub fn diff_with<R: GitRunner>(
     runner: &R,
     main_root: &Path,
@@ -353,6 +894,7 @@ pub fn diff_with<R: GitRunner>(
     runner.run(&path, &["diff", "--cached", base, "--"])
 }
 
+#[cfg(test)]
 fn names_from<R: GitRunner>(runner: &R, root: &Path, args: &[&str]) -> Vec<String> {
     runner
         .run(root, args)
@@ -371,6 +913,7 @@ fn names_from<R: GitRunner>(runner: &R, root: &Path, args: &[&str]) -> Vec<Strin
 /// checkout mid-merge would be a second failure mode for the user to get out of, and
 /// UR9.4's "leave the main checkout untouched" is the same promise on the abandon path;
 /// the honest thing is to name the files and change nothing.
+#[cfg(test)]
 pub fn merge_with<R: GitRunner>(
     runner: &R,
     main_root: &Path,
@@ -425,25 +968,28 @@ pub fn merge_with<R: GitRunner>(
 
 /// Remove one Run's worktree and branch — UR9.4.
 ///
-/// Idempotent: an already-removed worktree still prunes and still deletes the branch, so
-/// abandoning twice is not an error the surface has to explain.
-pub fn remove_with<R: GitRunner>(
+/// A retry cleans up a remaining owner branch without pruning other registered worktrees.
+fn remove_recorded_with<R: GitRunner>(
     runner: &R,
     main_root: &Path,
     run_id: &str,
+    expected: Option<&WorkspaceRef>,
 ) -> Result<(), GitError> {
     validate_run_id(run_id)?;
-    let path = worktree_path(main_root, run_id);
+    let path = safe_worktree_path(main_root, run_id, false)?;
     let path_arg = path.display().to_string();
     if path.exists() {
+        capture_with(runner, main_root, &RunRoots::default(), run_id, expected)?;
         runner.run(main_root, &["worktree", "remove", "--force", &path_arg])?;
     }
-    runner.run(main_root, &["worktree", "prune"]).ok();
-    // Best effort: a branch that was already merged and deleted, or never created
-    // because the add failed, must not turn an abandon into a failure.
-    runner
-        .run(main_root, &["branch", "-D", &branch_name(run_id)])
-        .ok();
+    let branch = branch_name(run_id);
+    if !runner
+        .run(main_root, &["branch", "--list", &branch])?
+        .trim()
+        .is_empty()
+    {
+        runner.run(main_root, &["branch", "-D", &branch])?;
+    }
     Ok(())
 }
 
@@ -462,8 +1008,26 @@ pub fn isolate_run(
     roots: &RunRoots,
     run_id: &str,
 ) -> Result<Isolation, GitError> {
-    let isolation = create_with(&SystemGitRunner, &main_root(workspace)?, run_id)?;
-    roots.bind(&isolation);
+    let main = workspace.root.lock();
+    isolate_at(main.as_deref().ok_or(GitError::NoWorkspace)?, roots, run_id)
+}
+
+pub fn isolate_at(main: &Path, roots: &RunRoots, run_id: &str) -> Result<Isolation, GitError> {
+    if roots.is_retired(run_id) {
+        return Err(recovery_error(
+            "A retired run identity cannot create a new worktree.",
+        ));
+    }
+    if let Some(existing) = roots.get(run_id) {
+        roots.validate_main(main, run_id)?;
+        roots.validate_identity(run_id).map_err(recovery_error)?;
+        return Ok(existing);
+    }
+    let isolation = create_with(&WorktreeGit, main, run_id)?;
+    if isolation.isolated {
+        let captured = capture_with(&WorktreeGit, main, roots, run_id, None)?;
+        roots.bind_initial(&isolation, &captured)?;
+    }
     Ok(isolation)
 }
 
@@ -477,33 +1041,6 @@ pub fn worktree_create(
     isolate_run(&workspace, &roots, &run_id)
 }
 
-/// The Run's diff, for the review surface UR9.3 puts in front of the merge.
-///
-/// The base comes from the binding, because that is what the worktree was branched
-/// from. An unbound Run — a worktree that survived a restart — falls back to the
-/// worktree's own `HEAD`, which is the same commit until something is committed there.
-#[tauri::command]
-pub fn worktree_diff(
-    workspace: tauri::State<'_, Arc<WorkspaceState>>,
-    roots: tauri::State<'_, Arc<RunRoots>>,
-    run_id: String,
-) -> Result<String, GitError> {
-    let base = roots
-        .get(&run_id)
-        .and_then(|i| i.base)
-        .unwrap_or_else(|| "HEAD".to_string());
-    diff_with(&SystemGitRunner, &main_root(&workspace)?, &run_id, &base)
-}
-
-/// Merge the reviewed Run back, staged — UR9.3, UR9.7.
-#[tauri::command]
-pub fn worktree_merge(
-    workspace: tauri::State<'_, Arc<WorkspaceState>>,
-    run_id: String,
-) -> Result<MergeOutcome, GitError> {
-    merge_with(&SystemGitRunner, &main_root(&workspace)?, &run_id)
-}
-
 /// Abandon the Run: its worktree and branch go, the main checkout is untouched — UR9.4.
 #[tauri::command]
 pub fn worktree_remove(
@@ -511,14 +1048,179 @@ pub fn worktree_remove(
     roots: tauri::State<'_, Arc<RunRoots>>,
     run_id: String,
 ) -> Result<(), GitError> {
-    remove_with(&SystemGitRunner, &main_root(&workspace)?, &run_id)?;
-    roots.unbind(&run_id);
+    let main = workspace.root.lock();
+    abandon_at(
+        main.as_deref().ok_or(GitError::NoWorkspace)?,
+        &roots,
+        &run_id,
+    )
+}
+
+fn abandon_at(main: &Path, roots: &RunRoots, run_id: &str) -> Result<(), GitError> {
+    roots.validate_main(main, run_id)?;
+    let mut state = roots.state.lock();
+    if state.retired.contains(run_id) {
+        return Ok(());
+    }
+    let owner = state
+        .owners
+        .get(run_id)
+        .map(String::as_str)
+        .unwrap_or(run_id);
+    if state.read_only.contains(run_id)
+        && state.owners.iter().any(|(id, other_owner)| {
+            other_owner == owner && !state.read_only.contains(id) && !state.retired.contains(id)
+        })
+    {
+        return Err(recovery_error(
+            "A newer writing attempt owns this worktree.",
+        ));
+    }
+    let aliases: Vec<_> = state
+        .owners
+        .iter()
+        .filter(|(_, value)| value.as_str() == owner)
+        .map(|(id, _)| id.clone())
+        .collect();
+    if aliases
+        .iter()
+        .map(String::as_str)
+        .chain([run_id])
+        .any(|id| state.effects.contains_key(id))
+    {
+        return Err(recovery_error(
+            "Wait for active commands and file changes before removing this worktree.",
+        ));
+    }
+    remove_recorded_with(&WorktreeGit, main, owner, state.workspaces.get(run_id))?;
+    for id in aliases.into_iter().chain([run_id.to_string()]) {
+        state.bound.remove(&id);
+        state.workspaces.remove(&id);
+        state.retired.insert(id.clone());
+        state.read_only.insert(id);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_recovery_restores_real_git_worktree_after_roots_restart() {
+        let repo = temp_repo();
+        let old = RunRoots::default();
+        let isolated = isolate_at(repo.path(), &old, "run_1").expect("isolate");
+        let saved =
+            capture_with(&SystemGitRunner, repo.path(), &old, "run_1", None).expect("capture");
+        std::fs::write(
+            Path::new(&isolated.root).join("a.txt"),
+            "retained edited bytes\n",
+        )
+        .expect("edit");
+        let fresh = RunRoots::default();
+        let restored = restore_with(
+            &SystemGitRunner,
+            repo.path(),
+            &fresh,
+            RestoreWorktree {
+                run_id: "continued_run",
+                owner: "run_1",
+                previous: "run_1",
+                checkpoint_run: "run_1",
+                read_only: false,
+                expected: Some(&saved),
+            },
+        )
+        .expect("restore");
+        assert_eq!(restored.workspace.root, isolated.root);
+        assert_eq!(fresh.owner_for("continued_run").as_deref(), Some("run_1"));
+        assert_eq!(
+            std::fs::read(Path::new(&restored.workspace.root).join("a.txt")).unwrap(),
+            b"retained edited bytes\n"
+        );
+        assert_ne!(
+            std::fs::read(repo.path().join("a.txt")).unwrap(),
+            b"retained edited bytes\n"
+        );
+    }
+
+    #[test]
+    fn native_recovery_abandon_respects_handoff_and_retires_all_aliases() {
+        let repo = temp_repo();
+        let main = repo.path();
+        let roots = RunRoots::default();
+        let original = isolate_at(main, &roots, "first").unwrap();
+        let saved = capture_with(&WorktreeGit, main, &roots, "first", None).unwrap();
+        restore_with(
+            &WorktreeGit,
+            main,
+            &roots,
+            RestoreWorktree {
+                run_id: "second",
+                owner: "first",
+                previous: "first",
+                checkpoint_run: "first",
+                read_only: false,
+                expected: Some(&saved),
+            },
+        )
+        .unwrap();
+        assert!(abandon_at(main, &roots, "first").is_err());
+        let lease = roots.begin_effect("second").unwrap();
+        assert!(abandon_at(main, &roots, "second").is_err());
+        assert!(Path::new(&original.root).exists());
+        drop(lease);
+        abandon_at(main, &roots, "second").unwrap();
+        assert!(!Path::new(&original.root).exists());
+        let workspace = WorkspaceState::default();
+        workspace.set(Some(main.to_path_buf()));
+        for id in ["first", "second"] {
+            assert!(root_for_run(&workspace, &roots, id).is_none());
+            assert!(roots.begin_effect(id).is_err());
+            assert!(isolate_at(main, &roots, id).is_err());
+            abandon_at(main, &roots, id).unwrap();
+        }
+        assert!(main.join("a.txt").is_file());
+    }
+
+    #[test]
+    fn native_recovery_scopes_isolation_to_the_selected_repository() {
+        let first = temp_repo();
+        let other = temp_repo();
+        let nested = first.path().join("selected-folder");
+        std::fs::create_dir(&nested).unwrap();
+        let roots = RunRoots::default();
+        assert!(isolate_at(&nested, &roots, "task").is_err());
+        assert!(!nested.join(".zoc").exists());
+        isolate_at(first.path(), &roots, "task").unwrap();
+        assert!(isolate_at(other.path(), &roots, "task").is_err());
+        assert!(abandon_at(other.path(), &roots, "task").is_err());
+        let workspace = WorkspaceState::default();
+        workspace.set(Some(other.path().to_path_buf()));
+        assert!(root_for_run(&workspace, &roots, "task").is_none());
+        assert!(confine_for_run(&workspace, &roots, "task", Path::new("a.txt")).is_err());
+    }
+
+    // Feature: zoc-agent-chat-rebuild R10.2 — legacy renderer APIs cannot bypass hunk review.
+    #[test]
+    fn renderer_cannot_call_legacy_diff_or_merge() {
+        let handlers = include_str!("lib.rs");
+        let manifest = include_str!("../build.rs");
+        let capability = include_str!("../capabilities/default.json");
+        for legacy in ["diff", "merge"] {
+            assert!(!handlers.contains(&format!("worktree::worktree_{legacy},")));
+            assert!(!manifest.contains(&format!("\"worktree_{legacy}\"")));
+            assert!(!capability.contains(&format!("\"allow-worktree-{legacy}\"")));
+        }
+        for command in ["preview", "apply"] {
+            assert!(handlers.contains(&format!("worktree::review::worktree_review_{command},")));
+            assert!(manifest.contains(&format!("\"worktree_review_{command}\"")));
+            assert!(capability.contains(&format!("\"allow-worktree-review-{command}\"")));
+        }
+    }
+
+    type FakeAnswer = dyn Fn(&[&str]) -> Result<String, GitError> + Send + Sync;
 
     /// A runner that records what it was asked and answers from a script.
     ///
@@ -528,7 +1230,7 @@ mod tests {
     /// whether two Runs can collide.
     struct FakeRunner {
         calls: Mutex<Vec<Vec<String>>>,
-        answer: Box<dyn Fn(&[&str]) -> Result<String, GitError> + Send + Sync>,
+        answer: Box<FakeAnswer>,
     }
 
     impl FakeRunner {
@@ -562,7 +1264,7 @@ mod tests {
     }
 
     /// A real repository with one commit, which is the minimum `worktree add` needs.
-    fn temp_repo() -> tempfile::TempDir {
+    pub(super) fn temp_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("temp");
         let root = dir.path();
         git(root, &["init", "-q", "."]);
@@ -595,7 +1297,7 @@ mod tests {
     #[test]
     fn remove_refuses_a_traversing_run_id_too() {
         let runner = FakeRunner::new(|_| Ok(String::new()));
-        assert!(remove_with(&runner, Path::new("/tmp/nope"), "../..").is_err());
+        assert!(remove_recorded_with(&runner, Path::new("/tmp/nope"), "../..", None).is_err());
         assert!(runner.calls().is_empty());
     }
 
@@ -796,12 +1498,13 @@ mod tests {
         // why `remove` passes `--force`.
         std::fs::write(PathBuf::from(&isolation.root).join("scratch.txt"), "wip\n").expect("write");
 
-        remove_with(&SystemGitRunner, root, "run_1").expect("remove");
+        remove_recorded_with(&SystemGitRunner, root, "run_1", None).expect("remove");
         assert!(!Path::new(&isolation.root).exists());
         assert!(!git(root, &["branch", "--list", "zoc/run/run_1"]).contains("zoc/run/run_1"));
         // UR9.4: the main checkout is untouched, and a second abandon is not an error.
         assert_eq!(git(root, &["status", "--porcelain"]).trim(), "");
-        remove_with(&SystemGitRunner, root, "run_1").expect("removing twice is not an error");
+        remove_recorded_with(&SystemGitRunner, root, "run_1", None)
+            .expect("removing twice is not an error");
     }
 
     // ── [Guard] task 11.2 / UR9.2 ─────────────────────────────────────────────

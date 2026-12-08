@@ -31,10 +31,16 @@
  *     and exactly backwards.
  */
 
-/** The two fence characters CommonMark allows, and the minimum run length. */
-const FENCE_RE = /^(\s{0,3})(`{3,}|~{3,})(.*)$/;
+/* The three fence primitives below are exported for `./blocks.ts`, which splits an answer into
+ * the blocks 02-main-screens.md §2.6 draws and needs to know exactly where a fence starts and
+ * ends. Re-declaring this regex there would be a second CommonMark fence rule to keep in step
+ * with this one — and the two disagreeing is the kind of bug that only shows up on a `~~~~`
+ * fence nobody tests. Nothing outside this directory should reach for them. */
 
-interface OpenFence {
+/** The two fence characters CommonMark allows, and the minimum run length. */
+export const FENCE_RE = /^(\s{0,3})(`{3,}|~{3,})(.*)$/;
+
+export interface OpenFence {
   /** The run that opened it — a closer must be at least this long, of the same char. */
   readonly marker: string;
   /** Whether the opening line ended with a newline, so the closer knows if one is needed. */
@@ -55,7 +61,7 @@ function lines(text: string): { readonly rows: string[]; readonly endsWithNewlin
 }
 
 /** Whether `line` closes `fence` — same character, at least as long, nothing after it. */
-function closesFence(line: string, fence: OpenFence): boolean {
+export function closesFence(line: string, fence: OpenFence): boolean {
   const match = FENCE_RE.exec(line);
   if (match === null) return false;
   const run = match[2] ?? "";

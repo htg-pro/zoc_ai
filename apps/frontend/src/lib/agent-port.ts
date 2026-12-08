@@ -28,7 +28,9 @@ export async function waitForHealth(port: number): Promise<void> {
   throw new Error(`Agent sidecar port ${port} did not pass /health: ${lastError ?? "timed out"}`);
 }
 
-async function waitForDesktopAgentPort(initialStatus: Awaited<ReturnType<typeof agentStatus>> = null): Promise<number> {
+async function waitForDesktopAgentPort(
+  initialStatus: Awaited<ReturnType<typeof agentStatus>> = null,
+): Promise<number> {
   const deadline = Date.now() + PORT_WAIT_MS;
   let lastError: string | null = null;
   let status = initialStatus;

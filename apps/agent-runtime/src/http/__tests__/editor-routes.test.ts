@@ -203,7 +203,7 @@ describe("POST /v1/inline-edit", () => {
     expect(events).toEqual([
       { event: "token", data: { text: "async function" } },
       { event: "token", data: { text: " f() {}" } },
-      { event: "done", data: { text: "async function f() {}" } },
+      { event: "done", data: { text: "async function f() {}", complete: true } },
     ]);
   });
 
@@ -212,7 +212,10 @@ describe("POST /v1/inline-edit", () => {
     // cosmetic — but the `done` carries what Monaco will actually apply.
     chunks = ["```ts\n", "async function f() {}", "\n```"];
     const { events } = await sse("/v1/inline-edit", edit);
-    expect(events.at(-1)).toEqual({ event: "done", data: { text: "async function f() {}" } });
+    expect(events.at(-1)).toEqual({
+      event: "done",
+      data: { text: "async function f() {}", complete: true },
+    });
   });
 
   it("sends no stop sequence, so a blank line cannot truncate the edit", async () => {
@@ -232,7 +235,7 @@ describe("POST /v1/inline-edit", () => {
     failAfter = 0;
     const { status, events } = await sse("/v1/inline-edit", edit);
     expect(status).toBe(200);
-    expect(events).toEqual([{ event: "done", data: { text: "" } }]);
+    expect(events).toEqual([{ event: "done", data: { text: "", complete: false } }]);
   });
 
   it("requires an instruction", async () => {

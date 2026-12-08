@@ -10,7 +10,18 @@
  * registry, e.g. "mod+shift+p") or `null` to explicitly *unbind* a command's
  * default. A command with no entry uses its registry default.
  */
-import type { Command } from "./commands";
+/**
+ * The minimum a bindable thing has, which is all four functions below ever read.
+ *
+ * Typed structurally rather than as `lib/commands.ts`'s `Command` so 06-polish.md §6.2's registry
+ * (`keyboard/shortcuts.ts`, whose entries carry `keys` rather than `keybinding`) can use the same
+ * override store — one persisted map of user chords, not two. `lib/commands.ts`'s `Command` satisfies
+ * this by shape.
+ */
+export interface Bindable {
+  id: string;
+  keybinding?: string;
+}
 
 export type KeybindingOverrides = Record<string, string | null>;
 
@@ -28,11 +39,15 @@ function storage(): Storage | null {
 export function isValidChord(chord: string): boolean {
   if (!chord) return false;
   const parts = chord.split("+");
-  const mods = new Set(["mod", "shift", "alt"]);
+  const mods = new Set(["mod", "ctrl", "shift", "alt"]);
   const keys = parts.filter((p) => !mods.has(p));
   if (keys.length !== 1 || keys[0].length === 0) return false;
   // Every modifier must be recognized.
-  return parts.every((p) => mods.has(p) || p === keys[0]);
+  return (
+    parts.at(-1) === keys[0] &&
+    new Set(parts).size === parts.length &&
+    parts.every((p) => mods.has(p) || p === keys[0])
+  );
 }
 
 export function sanitizeOverrides(raw: unknown): KeybindingOverrides {
@@ -69,7 +84,7 @@ export function saveOverrides(overrides: KeybindingOverrides): void {
 
 /** The effective chord for a command: override (incl. explicit unbind) wins. */
 export function effectiveKeybinding(
-  cmd: Command,
+  cmd: Bindable,
   overrides: KeybindingOverrides = loadOverrides(),
 ): string | undefined {
   if (cmd.id in overrides) return overrides[cmd.id] ?? undefined;
@@ -99,7 +114,7 @@ export function resetAllOverrides(): void {
  * Returns a map chord → commandIds, sorted, including only real conflicts.
  */
 export function detectConflicts(
-  commands: Command[],
+  commands: readonly Bindable[],
   overrides: KeybindingOverrides = loadOverrides(),
 ): { chord: string; commandIds: string[] }[] {
   const byChord = new Map<string, string[]>();
@@ -120,7 +135,7 @@ export function detectConflicts(
 
 /** True when assigning `chord` to `commandId` would collide with another command. */
 export function wouldConflict(
-  commands: Command[],
+  commands: readonly Bindable[],
   commandId: string,
   chord: string,
   overrides: KeybindingOverrides = loadOverrides(),

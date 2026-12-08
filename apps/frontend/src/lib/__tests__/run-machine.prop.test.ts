@@ -18,14 +18,7 @@ import {
   runReducer,
 } from "../run-machine";
 
-const LIFECYCLES: RunLifecycle[] = [
-  "idle",
-  "running",
-  "paused",
-  "stopped",
-  "completed",
-  "error",
-];
+const LIFECYCLES: RunLifecycle[] = ["idle", "running", "paused", "stopped", "completed", "error"];
 
 const arbAction: fc.Arbitrary<RunAction> = fc.oneof(
   fc
@@ -45,9 +38,7 @@ const arbAction: fc.Arbitrary<RunAction> = fc.oneof(
   fc.constant({ type: "stop" as const }),
   fc.constant({ type: "done" as const }),
   fc.string({ maxLength: 8 }).map((d) => ({ type: "error" as const, detail: d })),
-  fc
-    .string({ maxLength: 8 })
-    .map((d) => ({ type: "stream-lost" as const, detail: d })),
+  fc.string({ maxLength: 8 }).map((d) => ({ type: "stream-lost" as const, detail: d })),
   fc.string({ maxLength: 8 }).map((t) => ({ type: "queue" as const, text: t })),
 );
 
@@ -213,7 +204,12 @@ describe("run-machine", () => {
   });
 
   it("review lifecycle: running → awaiting_review → applied clears the run id", () => {
-    let state: RunState = runReducer(INITIAL_RUN_STATE, { type: "start", runId: "r1", boundMessageId: "m1", at: 0 });
+    let state: RunState = runReducer(INITIAL_RUN_STATE, {
+      type: "start",
+      runId: "r1",
+      boundMessageId: "m1",
+      at: 0,
+    });
     state = runReducer(state, { type: "await-review" });
     expect(state.lifecycle).toBe("awaiting_review");
     expect(state.runId).toBe("r1"); // kept so review controls can reference it
@@ -226,7 +222,12 @@ describe("run-machine", () => {
   });
 
   it("review lifecycle: awaiting_review → discarded is terminal and clears the run id", () => {
-    let state: RunState = runReducer(INITIAL_RUN_STATE, { type: "start", runId: "r2", boundMessageId: "m2", at: 0 });
+    let state: RunState = runReducer(INITIAL_RUN_STATE, {
+      type: "start",
+      runId: "r2",
+      boundMessageId: "m2",
+      at: 0,
+    });
     state = runReducer(state, { type: "await-review" });
     state = runReducer(state, { type: "discard" });
     expect(state.lifecycle).toBe("discarded");
@@ -238,7 +239,12 @@ describe("run-machine", () => {
     // await-review only acts on an active run.
     expect(runReducer(INITIAL_RUN_STATE, { type: "await-review" }).lifecycle).toBe("idle");
     // apply/discard only act from awaiting_review.
-    const running = runReducer(INITIAL_RUN_STATE, { type: "start", runId: "r3", boundMessageId: "m3", at: 0 });
+    const running = runReducer(INITIAL_RUN_STATE, {
+      type: "start",
+      runId: "r3",
+      boundMessageId: "m3",
+      at: 0,
+    });
     expect(runReducer(running, { type: "apply" }).lifecycle).toBe("running");
     expect(runReducer(running, { type: "discard" }).lifecycle).toBe("running");
   });
@@ -275,33 +281,34 @@ describe("run-machine: run/message association (Property 1)", () => {
     })
     .chain((ids) =>
       fc
-        .tuple(
-          ...ids.map(() => fc.integer({ min: 0, max: 5 })),
-        )
-        .map((orders) =>
-          ids.map((id, i) => ({ id, order: orders[i] as number })),
-        ),
+        .tuple(...ids.map(() => fc.integer({ min: 0, max: 5 })))
+        .map((orders) => ids.map((id, i) => ({ id, order: orders[i] as number }))),
     );
 
   it("Property 1: after start, boundMessageId is the last-appended user message (ties → highest id)", () => {
     fc.assert(
-      fc.property(arbUserMessages, fc.hexaString({ minLength: 1, maxLength: 6 }), fc.nat(), (messages, runId, at) => {
-        // The caller resolves the bound message from the appended user messages.
-        const expectedBoundId = resolveBoundMessageId(messages);
+      fc.property(
+        arbUserMessages,
+        fc.hexaString({ minLength: 1, maxLength: 6 }),
+        fc.nat(),
+        (messages, runId, at) => {
+          // The caller resolves the bound message from the appended user messages.
+          const expectedBoundId = resolveBoundMessageId(messages);
 
-        const state = runReducer(INITIAL_RUN_STATE, {
-          type: "start",
-          runId,
-          boundMessageId: expectedBoundId,
-          at,
-        });
+          const state = runReducer(INITIAL_RUN_STATE, {
+            type: "start",
+            runId,
+            boundMessageId: expectedBoundId,
+            at,
+          });
 
-        expect(state.lifecycle).toBe("running");
-        expect(state.boundMessageId).toBe(expectedBoundId);
+          expect(state.lifecycle).toBe("running");
+          expect(state.boundMessageId).toBe(expectedBoundId);
 
-        // boundMessageId must resolve to exactly one of the appended messages.
-        expect(messages.some((m) => m.id === state.boundMessageId)).toBe(true);
-      }),
+          // boundMessageId must resolve to exactly one of the appended messages.
+          expect(messages.some((m) => m.id === state.boundMessageId)).toBe(true);
+        },
+      ),
       { numRuns: 300 },
     );
   });
@@ -358,17 +365,13 @@ describe("run-machine — Property 3: single active run", () => {
         boundMessageId,
         at,
       })),
-    fc
-      .string({ maxLength: 8 })
-      .map((d) => ({ type: "start-failed" as const, detail: d })),
+    fc.string({ maxLength: 8 }).map((d) => ({ type: "start-failed" as const, detail: d })),
     fc.constant({ type: "pause" as const }),
     fc.constant({ type: "resume" as const }),
     fc.constant({ type: "stop" as const }),
     fc.constant({ type: "done" as const }),
     fc.string({ maxLength: 8 }).map((d) => ({ type: "error" as const, detail: d })),
-    fc
-      .string({ maxLength: 8 })
-      .map((d) => ({ type: "stream-lost" as const, detail: d })),
+    fc.string({ maxLength: 8 }).map((d) => ({ type: "stream-lost" as const, detail: d })),
     fc.string({ maxLength: 8 }).map((t) => ({ type: "queue" as const, text: t })),
     fc.constant({ type: "await-review" as const }),
     fc.constant({ type: "apply" as const }),
@@ -377,8 +380,7 @@ describe("run-machine — Property 3: single active run", () => {
   );
 
   // Count of active runs represented by a single RunState: 1 when active, else 0.
-  const activeRunCount = (state: RunState): number =>
-    isActive(state.lifecycle) ? 1 : 0;
+  const activeRunCount = (state: RunState): number => (isActive(state.lifecycle) ? 1 : 0);
 
   it("holds at most one active run, and start yields exactly that one", () => {
     fc.assert(

@@ -14,6 +14,7 @@ const snap = (over: Partial<HardwareSnapshot> = {}): HardwareSnapshot => ({
   ram_total_gb: 32,
   gpu_vram_used_mb: 2048,
   gpu_vram_total_mb: 8192,
+  gpu_temp_c: 55,
   llm_tokens_per_second: null,
   llm_inference_active: false,
   ...over,

@@ -39,10 +39,12 @@ from shared_schema.message_parts import (
     PlanFile,
     PlanPart,
     ReasoningPart,
+    RunActivityPart,
     RunLifecyclePart,
     RunState,
     SourceKind,
     SourcePart,
+    SteeringPart,
     TextPart,
     ToolErrorPart,
     ToolInputPart,
@@ -259,6 +261,38 @@ REPRESENTATIVE: list[tuple[str, dict[str, Any], type]] = [
     ("error", ERROR, ErrorPart),
     ("source", SOURCE, SourcePart),
     ("compaction", COMPACTION, CompactionPart),
+    ("steering", part(type="steering", steeringId="steer_1", text="Run the focused check", status="queued"), SteeringPart),
+    (
+        "run-activity",
+        part(
+            type="run-activity",
+            activityId="hook_1",
+            progress={
+                "kind": "hook",
+                "command": "lint",
+                "event": "PreToolUse",
+                "toolName": "workspace_read",
+                "state": "blocked",
+                "exitCode": 1,
+                "timedOut": False,
+            },
+        ),
+        RunActivityPart,
+    ),
+    (
+        "run-activity",
+        part(
+            type="run-activity",
+            activityId="run_child",
+            progress={
+                "kind": "subagent",
+                "childRunId": "run_child",
+                "label": "Parser",
+                "state": "running",
+            },
+        ),
+        RunActivityPart,
+    ),
 ]
 
 
@@ -298,7 +332,7 @@ def test_part_type_alias_matches_the_union_exactly() -> None:
     union_members = get_args(get_args(MessagePart)[0])
     from_models = {get_args(m.model_fields["type"].annotation)[0] for m in union_members}
     assert from_models == set(get_args(PartType))
-    assert len(union_members) == 13
+    assert len(union_members) == 15
 
 
 def test_snake_case_attribute_names_are_accepted() -> None:

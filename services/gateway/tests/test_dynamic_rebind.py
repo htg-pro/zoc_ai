@@ -46,9 +46,9 @@ def test_desktop_config_change_rebinds_without_restart(
     dir_b.mkdir()
     _write_root(cfg, dir_a)
 
-    # Production-style construction: no workspace_root override (as launch.py now
-    # calls create_app). The binder resolves the active root per request.
-    with TestClient(create_app()) as client:
+    # No workspace_root override: the workspace-service binder resolves the
+    # active root per request. The deterministic seam avoids canonical inference.
+    with TestClient(create_app(drive=False)) as client:
         first = client.get("/v1/agent/runtime").json()
         assert first["workspace_root"].endswith("workspace_a")
 
@@ -76,7 +76,7 @@ def test_launch_env_is_a_fallback_not_the_immutable_override(
     monkeypatch.setenv("ZOC_STUDIO_WORKSPACE", str(env_dir))
     _write_root(cfg, cfg_a)
 
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(drive=False)) as client:
         # Desktop config takes precedence over the env fallback.
         assert client.get("/v1/agent/runtime").json()["workspace_root"].endswith("cfg_a")
         # Changing the config still rebinds even though the env var is set — proof
@@ -95,7 +95,7 @@ def test_env_only_workspace_resolves_when_no_config(
     env_dir.mkdir()
     monkeypatch.setenv("ZOC_STUDIO_WORKSPACE", str(env_dir))
 
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(drive=False)) as client:
         assert client.get("/v1/agent/runtime").json()["workspace_root"].endswith("env_only")
 
 

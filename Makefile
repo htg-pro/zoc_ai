@@ -22,8 +22,8 @@ doctor:
 	@printf "pyinstaller (release only): "; uv run python -c "import PyInstaller; print(PyInstaller.__version__)" 2>/dev/null || echo "MISSING (uv pip install pyinstaller — only needed for release)"
 	@echo ""
 	@echo "==> Language servers (Monaco LSP):"
-	@printf "pyright-langserver        : "; pyright-langserver --version 2>/dev/null || echo "MISSING (uv pip install pyright)"
-	@printf "typescript-language-server: "; typescript-language-server --version 2>/dev/null || echo "MISSING (npm install -g typescript-language-server typescript)"
+	@printf "pyright-langserver        : "; pyright-langserver --version 2>/dev/null || echo "MISSING (uv pip install $$(python3 scripts/install_manifest.py --pypi-spec pyright))"
+	@printf "typescript-language-server: "; typescript-language-server --version 2>/dev/null || echo "MISSING (npm install -g $$(python3 scripts/install_manifest.py --npm-spec typescript-language-server) $$(python3 scripts/install_manifest.py --npm-spec typescript))"
 	@printf "rust-analyzer             : "; rust-analyzer --version 2>/dev/null || echo "MISSING (rustup component add rust-analyzer)"
 	@echo ""
 	@echo "==> Linux runtime deps (Tauri webview):"
@@ -52,7 +52,7 @@ lint:
 
 typecheck:
 	pnpm -r typecheck
-	uv run mypy services/gateway/src packages/shared-types/python
+	uv run mypy services/gateway/src packages/shared-types/python python/zocai_evolution/src python/zocai_migration/src
 
 fmt:
 	pnpm -r format

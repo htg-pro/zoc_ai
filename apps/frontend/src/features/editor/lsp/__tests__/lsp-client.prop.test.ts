@@ -1,12 +1,6 @@
 // Feature: monaco-lsp-integration, Property 7: Single language client per server
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
-
-const resolveWorkspaceServicesEndpoint = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/workspace-services-endpoint", () => ({ resolveWorkspaceServicesEndpoint }));
-
-/** The resolver returns `{port, baseUrl}`; keep the two consistent so a URL assertion means something. */
-const endpoint = (port: number) => ({ port, baseUrl: `http://127.0.0.1:${String(port)}` });
 
 import { createLspClient, type ManagedLanguageClient } from "../lsp-client";
 import type { LspSocket } from "../lsp-connection";
@@ -16,19 +10,12 @@ const SERVERS: ServerName[] = ["typescript-language-server", "pyright", "rust-an
 
 /** A fake socket that auto-fires `onopen` as a microtask once the connection
  *  assigns its handler, so the client builds deterministically after a flush. */
-class AutoOpenSocket implements LspSocket {
-  private _onopen: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: ((event: { code: number }) => void) | null = null;
-  onerror: (() => void) | null = null;
+class AutoOpenSocket extends EventTarget implements LspSocket {
   send = vi.fn();
   close = vi.fn();
-  get onopen(): (() => void) | null {
-    return this._onopen;
-  }
-  set onopen(handler: (() => void) | null) {
-    this._onopen = handler;
-    if (handler) queueMicrotask(() => this._onopen?.());
+  constructor() {
+    super();
+    queueMicrotask(() => this.dispatchEvent(new Event("open")));
   }
 }
 
@@ -40,11 +27,6 @@ interface FakeClient extends ManagedLanguageClient {
 
 /** Drain all pending microtasks (the whole start→connect→build→start chain). */
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
-
-beforeEach(() => {
-  resolveWorkspaceServicesEndpoint.mockReset();
-  resolveWorkspaceServicesEndpoint.mockResolvedValue(endpoint(9999));
-});
 
 describe("lsp-client", () => {
   it("Property 7: at most one client per server; one build per start-transition", async () => {

@@ -41,6 +41,65 @@ import {
 
 const RUNS = { numRuns: 200 } as const;
 
+describe("enforced workspace protections (R11.2, R11.6)", () => {
+  it.each(["ask", "auto"] as const)(
+    "asks before unsandboxed execution in %s mode",
+    async (permissionMode) => {
+      const { writer } = recordingWriter();
+      const request = vi.fn(async () => ({ decision: "reject" as const, scope: "call" as const }));
+      const execute = vi.fn(async () => ({ ok: true }));
+      const ctx: GateContext = {
+        runId: "run-1",
+        mode: "agent",
+        permissionMode,
+        policy: { ...DEFAULT_PERMISSION_CONFIG, trust: "trusted", runMode: "sandboxed" },
+        workspaceRoot: "/work/proj",
+        planApproval: { approved: false, planId: null, approvedAt: null },
+        planPaths: new Set(),
+        writer,
+        broker: { request },
+        grants: createGrantLedger(),
+        audit: createAuditLog(),
+      };
+      const result = await createGate(ctx)("workspace_run_command", "execute", execute)({
+        command: "node",
+        args: ["-e", "process.exit(0)"],
+      });
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(execute).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ refused: true, code: "permission_denied" });
+      expect(
+        describeAction("execute", "workspace_run_command", { command: "node" }).sandboxable,
+      ).toBe(false);
+    },
+  );
+
+  it("keeps restricted workspaces blocked in auto mode", async () => {
+    const { writer } = recordingWriter();
+    const request = vi.fn(async () => ({ decision: "approve" as const, scope: "call" as const }));
+    const execute = vi.fn(async () => ({ ok: true }));
+    const ctx: GateContext = {
+      runId: "run-1",
+      mode: "agent",
+      permissionMode: "auto",
+      policy: DEFAULT_PERMISSION_CONFIG,
+      workspaceRoot: "/work/proj",
+      planApproval: { approved: false, planId: null, approvedAt: null },
+      planPaths: new Set(),
+      writer,
+      broker: { request },
+      grants: createGrantLedger(),
+      audit: createAuditLog(),
+    };
+    const result = await createGate(ctx)("workspace_run_command", "execute", execute)({
+      command: "node",
+    });
+    expect(request).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ refused: true, code: "permission_denied" });
+  });
+});
+
 interface Recorded {
   modeRefusals: Array<{ tool: string; code: string }>;
   toolRefusals: Array<{ tool: string; reason: string }>;
@@ -60,12 +119,13 @@ function recordingWriter(): { writer: GateWriter; log: Recorded } {
   const writer: GateWriter = {
     modeRefusal: (tool, code) => log.modeRefusals.push({ tool, code }),
     toolRefusal: (tool, reason) => log.toolRefusals.push({ tool, reason }),
-    approvalRequest: (request) =>
+    approvalRequest: (request) => {
       log.approvalRequests.push({
         toolName: request.toolName,
         reason: request.reason,
         paths: request.paths,
-      }),
+      });
+    },
     approvalTimeout: (tool) => log.timeouts.push(tool),
     awaitingApproval: (planId) => log.awaiting.push(planId),
   };
@@ -427,17 +487,55 @@ describe("Property 17: a grant covers exactly its scope (R11.7)", () => {
     expect(offeredScopesFor("write")).toContain("workspace");
   });
 
-  it("records nothing for a call-scope grant", () => {
+  it("cannot turn a display-only action into a reusable grant", () => {
     const ledger = createGrantLedger();
     const request = { kind: "terminal" as const, name: "pnpm test" };
     ledger.record(request, "call");
     expect(ledger.covers(request)).toBe(false);
     ledger.record(request, "run");
-    expect(ledger.covers(request)).toBe(true);
+    expect(ledger.covers(request)).toBe(false);
+    ledger.record({ ...request, name: 'Allow python?\nArguments: ["approved.py"]' }, "workspace");
+    expect(ledger.covers(request)).toBe(false);
   });
 });
 
 describe("forced approval (R11.5, R11.6)", () => {
+  it("keeps main-workspace application behind approval even with trusted auto/all", async () => {
+    const { writer, log } = recordingWriter();
+    let executed = false;
+    const ctx: GateContext = {
+      runId: "r1",
+      mode: "agent",
+      permissionMode: "auto",
+      policy: { ...DEFAULT_PERMISSION_CONFIG, trust: "trusted", runMode: "all" },
+      workspaceRoot: "/workspace",
+      planApproval: { approved: true, planId: "p1", approvedAt: "now" },
+      planPaths: new Set(["src/a.ts"]),
+      writer,
+      broker: { request: async () => ({ decision: "reject", scope: "call" }) },
+      grants: createGrantLedger(),
+      audit: createAuditLog(),
+      requireMainWorkspaceApproval: true,
+    };
+    const execute = createGate(ctx)("workspace_apply_hunks", "write", async () => {
+      executed = true;
+      return { ok: true };
+    });
+    await execute({ files: [{ path: "src/a.ts", action: "modify" }] });
+    expect(executed).toBe(false);
+    expect(log.approvalRequests[0]).toMatchObject({ reason: "main-workspace" });
+  });
+
+  it("requires approval for new external access independently of auto/all", () => {
+    const request = describeAction("mcp", "mcp_cloud_write", {});
+    expect(
+      forcedApprovalReasonFor(request, "mcp", {
+        planPaths: new Set(),
+        requireExternalApproval: true,
+      }),
+    ).toBe("external-access");
+  });
+
   it("forces a prompt for any out-of-plan path in a batch", () => {
     const request = describeAction("write", "workspace_apply_hunks", {
       files: [
@@ -815,7 +913,10 @@ describe("audit log", () => {
 
 describe("ui-rebuild UR2.5.8: the gate narrows an approved call to the selection", () => {
   /** A gate in `ask` mode over a write, so every call raises an approval the broker answers. */
-  function narrowingGate(outcome: { hunkIds: string[]; acceptedFiles: string[] } | undefined) {
+  function narrowingGate(
+    outcome: { proposalId?: string; hunkIds: string[]; acceptedFiles: string[] } | undefined,
+    proposalIdentity?: () => string,
+  ) {
     const { writer, log } = recordingWriter();
     const seen: unknown[] = [];
     const ctx: GateContext = {
@@ -850,6 +951,7 @@ describe("ui-rebuild UR2.5.8: the gate narrows an approved call to the selection
         return { ok: true };
       },
       {
+        ...(proposalIdentity ? { proposalIdentity } : {}),
         // Stands in for `narrowToSelection`: keeps whatever the selection named, and refuses when
         // that is nothing. The real function has its own suite; what is under test here is that the
         // gate calls it at the right moment and honours `null`.
@@ -885,5 +987,132 @@ describe("ui-rebuild UR2.5.8: the gate narrows an approved call to the selection
     const { execute, seen } = narrowingGate(undefined);
     await execute({ keep: ["a", "b", "c"] });
     expect(seen).toEqual([{ keep: ["a", "b", "c"] }]);
+  });
+
+  it("refuses regenerated or missing proposal identities before any write", async () => {
+    for (const selection of [
+      undefined,
+      { proposalId: "older", hunkIds: ["a"], acceptedFiles: [] },
+    ]) {
+      const { execute, seen } = narrowingGate(selection, () => "current");
+      expect(await execute({ keep: ["a", "b"] })).toMatchObject({
+        ok: false,
+        code: "proposal_mismatch",
+      });
+      expect(seen).toEqual([]);
+    }
+    const current = narrowingGate(
+      { proposalId: "current", hunkIds: ["b"], acceptedFiles: [] },
+      () => "current",
+    );
+    expect(await current.execute({ keep: ["a", "b"] })).toMatchObject({ ok: true });
+    expect(current.seen).toEqual([{ keep: ["b"] }]);
+  });
+});
+
+describe("P2 item 17: the gate is the hooks runner's only producer", () => {
+  /** A gate whose hooks report whatever the test wants, recording the order things happened in. */
+  function hookedGate(pre: { blocked: boolean; reason?: string }) {
+    const order: string[] = [];
+    const { writer, log } = recordingWriter();
+    const ctx: GateContext = {
+      runId: "run_1",
+      mode: "agent",
+      // `auto`, so no approval is involved: what is under test is where the hook sits relative to
+      // `execute`, not the prompt.
+      permissionMode: "auto",
+      policy: { ...DEFAULT_PERMISSION_CONFIG, trust: "trusted" },
+      workspaceRoot: "/work/proj",
+      planApproval: { approved: false, planId: null, approvedAt: null },
+      planPaths: new Set(["src/a.ts"]),
+      writer,
+      broker: {
+        async request() {
+          return { decision: "approve", scope: "call" };
+        },
+      },
+      grants: createGrantLedger(),
+      audit: createAuditLog(),
+      hooks: {
+        preToolUse: async (toolName) => {
+          order.push(`pre:${toolName}`);
+          return pre;
+        },
+        postToolUse: async (toolName) => {
+          order.push(`post:${toolName}`);
+        },
+      },
+    };
+    const execute = createGate(ctx)("workspace_write_files", "write", async () => {
+      order.push("execute");
+      return { ok: true };
+    });
+    return { execute, order, log };
+  }
+
+  it("runs the pre-hook before execute and the post-hook after it", async () => {
+    const { execute, order } = hookedGate({ blocked: false });
+    const result = (await execute({ files: [{ path: "src/a.ts", action: "modify" }] })) as Record<
+      string,
+      unknown
+    >;
+    expect(result.ok).toBe(true);
+    expect(order).toEqual(["pre:workspace_write_files", "execute", "post:workspace_write_files"]);
+  });
+
+  it("refuses with the hook's reason, and never runs the tool or the post-hook", async () => {
+    const { execute, order, log } = hookedGate({ blocked: true, reason: "lint failed: src/a.ts" });
+    const result = (await execute({ files: [{ path: "src/a.ts", action: "modify" }] })) as Record<
+      string,
+      unknown
+    >;
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("hook_blocked");
+    // The model gets the hook's own words, because a refusal it cannot read is one it will retry
+    // identically.
+    expect(result.message).toBe("lint failed: src/a.ts");
+    expect(order).toEqual(["pre:workspace_write_files"]);
+    expect(log.toolRefusals).toEqual([
+      { tool: "workspace_write_files", reason: "lint failed: src/a.ts" },
+    ]);
+  });
+
+  it("fires no hook for a call the policy refused, so a hook cannot widen the gate", async () => {
+    const order: string[] = [];
+    const { writer } = recordingWriter();
+    const ctx: GateContext = {
+      runId: "run_1",
+      mode: "agent",
+      permissionMode: "deny",
+      policy: { ...DEFAULT_PERMISSION_CONFIG, trust: "trusted" },
+      workspaceRoot: "/work/proj",
+      planApproval: { approved: false, planId: null, approvedAt: null },
+      planPaths: new Set<string>(),
+      writer,
+      broker: {
+        async request() {
+          return { decision: "approve", scope: "call" };
+        },
+      },
+      grants: createGrantLedger(),
+      audit: createAuditLog(),
+      hooks: {
+        preToolUse: async () => {
+          order.push("pre");
+          return { blocked: false };
+        },
+        postToolUse: async () => {
+          order.push("post");
+        },
+      },
+    };
+    const execute = createGate(ctx)("workspace_write_files", "write", async () => ({ ok: true }));
+    const result = (await execute({ files: [{ path: "src/a.ts", action: "modify" }] })) as Record<
+      string,
+      unknown
+    >;
+    expect(result.ok).toBe(false);
+    // Arbitrary shell must not run for a call that was never going to happen.
+    expect(order).toEqual([]);
   });
 });

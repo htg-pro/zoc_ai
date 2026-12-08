@@ -148,9 +148,9 @@ def test_a_message_without_an_id_or_role_is_refused(store: TranscriptStore) -> N
 def test_one_unreadable_record_costs_that_record_only(store: TranscriptStore) -> None:
     store.replace_messages("s1", [ui_message("m1", "user"), ui_message("m2")])
     path = store.root / "s1" / "messages.json"
-    records = json.loads(path.read_text(encoding="utf-8"))
-    records.insert(1, {"role": "assistant", "parts": []})  # no id
-    path.write_text(json.dumps(records), encoding="utf-8")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["messages"].insert(1, {"role": "assistant", "parts": []})  # no id
+    path.write_text(json.dumps(payload), encoding="utf-8")
 
     assert [record["id"] for record in store.list_messages("s1")] == ["m1", "m2"]
 
@@ -306,7 +306,9 @@ def test_put_then_get_restores_the_transcript(client: TestClient) -> None:
     session_id = create_session(client)
     messages = [ui_message("m1", "user"), ui_message("m2")]
 
-    put = client.put(f"/v1/sessions/{session_id}/messages", json={"messages": messages})
+    put = client.put(
+        f"/v1/sessions/{session_id}/messages", json={"messages": messages, "expectedRevision": 0}
+    )
     assert put.status_code == 200, put.text
 
     got = client.get(f"/v1/sessions/{session_id}/messages")
@@ -320,7 +322,8 @@ def test_post_appends_one_message(client: TestClient) -> None:
     session_id = create_session(client)
 
     response = client.post(
-        f"/v1/sessions/{session_id}/messages", json={"message": ui_message("m1", "user")}
+        f"/v1/sessions/{session_id}/messages",
+        json={"message": ui_message("m1", "user"), "expectedRevision": 0},
     )
 
     assert response.status_code == 201, response.text
@@ -341,11 +344,14 @@ def test_an_unknown_session_is_a_404_on_all_three(client: TestClient) -> None:
 
 def test_an_unusable_message_is_a_422_rather_than_a_partial_write(client: TestClient) -> None:
     session_id = create_session(client)
-    client.put(f"/v1/sessions/{session_id}/messages", json={"messages": [ui_message("m1", "user")]})
+    client.put(
+        f"/v1/sessions/{session_id}/messages",
+        json={"messages": [ui_message("m1", "user")], "expectedRevision": 0},
+    )
 
     bad = client.put(
         f"/v1/sessions/{session_id}/messages",
-        json={"messages": [ui_message("m2"), {"role": "assistant"}]},
+        json={"messages": [ui_message("m2"), {"role": "assistant"}], "expectedRevision": 1},
     )
 
     assert bad.status_code == 422
@@ -357,7 +363,10 @@ def test_an_unusable_message_is_a_422_rather_than_a_partial_write(client: TestCl
 
 def test_an_archived_session_still_answers_its_transcript(client: TestClient) -> None:
     session_id = create_session(client)
-    client.put(f"/v1/sessions/{session_id}/messages", json={"messages": [ui_message("m1", "user")]})
+    client.put(
+        f"/v1/sessions/{session_id}/messages",
+        json={"messages": [ui_message("m1", "user")], "expectedRevision": 0},
+    )
 
     archived = client.patch(f"/v1/sessions/{session_id}", json={"status": "closed"})
     assert archived.status_code == 200

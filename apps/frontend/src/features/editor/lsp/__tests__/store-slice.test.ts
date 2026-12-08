@@ -14,10 +14,10 @@ describe("serverStates slice (R5.7)", () => {
   it("setServerState updates the slice synchronously (no debounce/timer)", () => {
     useApp.getState().setServerState("pyright", "starting");
     // Readable immediately on the very next line — no awaiting, no timers.
-    expect(useApp.getState().serverStates.get("pyright")).toBe("starting");
+    expect(useApp.getState().serverStates.get("pyright")?.state).toBe("starting");
 
     useApp.getState().setServerState("pyright", "connected");
-    expect(useApp.getState().serverStates.get("pyright")).toBe("connected");
+    expect(useApp.getState().serverStates.get("pyright")?.state).toBe("connected");
   });
 
   it("replaces the Map reference on each write so selectors re-render", () => {
@@ -26,8 +26,8 @@ describe("serverStates slice (R5.7)", () => {
     useApp.getState().setServerState("rust-analyzer", "error");
     const after = useApp.getState().serverStates;
     expect(after).not.toBe(before); // new reference
-    expect(after.get("pyright")).toBe("starting"); // prior entry preserved
-    expect(after.get("rust-analyzer")).toBe("error");
+    expect(after.get("pyright")?.state).toBe("starting"); // prior entry preserved
+    expect(after.get("rust-analyzer")?.state).toBe("error");
   });
 
   it("removeServer drops the entry synchronously (R5.6)", () => {

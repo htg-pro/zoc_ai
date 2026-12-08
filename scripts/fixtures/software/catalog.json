@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "fixtures": [
+    {
+      "id": "typescript-bugfix",
+      "language": "typescript",
+      "workflow": "bugfix",
+      "modified": ["src/checkout.ts"],
+      "created": [],
+      "baselineNeedle": "line totals round half up",
+      "testCount": 10,
+      "objective": "Fix cent rounding for discounted checkout lines: round each valid line half up, sum rounded invoice lines, preserve exact cents at Number.MAX_SAFE_INTEGER, and reject unsafe integer amounts or unsafe gross multiplication. Change only src/checkout.ts."
+    },
+    {
+      "id": "typescript-refactor",
+      "language": "typescript",
+      "workflow": "refactor",
+      "modified": ["src/checkout.ts", "src/invoice.ts"],
+      "created": ["src/pricing.ts"],
+      "baselineNeedle": "pricing.js",
+      "testCount": 11,
+      "objective": "Extract shared Line and priceLine pricing policy into src/pricing.ts. Make checkout.quote and invoice.invoiceTotal delegate to priceLine; preserve exact half-up integer cents, including Number.MAX_SAFE_INTEGER, and input/gross validation. Change only src/checkout.ts, src/invoice.ts and create src/pricing.ts."
+    },
+    {
+      "id": "python-bugfix",
+      "language": "python",
+      "workflow": "bugfix",
+      "modified": ["src/inventory.py"],
+      "created": [],
+      "baselineNeedle": "test_duplicate_overbooking_is_atomic",
+      "testCount": 8,
+      "objective": "Fix inventory reservations by aggregating duplicate SKU quantities before validating all stock. Failed reservations must leave every SKU unchanged. Preserve positive integer quantity validation and one-shot iterator support. Change only src/inventory.py."
+    },
+    {
+      "id": "python-refactor",
+      "language": "python",
+      "workflow": "refactor",
+      "modified": ["src/inventory.py", "src/estimate.py"],
+      "created": ["src/policy.py"],
+      "baselineNeedle": "No module named 'policy'",
+      "testCount": 9,
+      "objective": "Create policy.aggregate_requests in src/policy.py and delegate both Inventory.reserve and estimate to it. Preserve duplicate aggregation, atomic reservation failure and input validation. Change only src/inventory.py, src/estimate.py and create src/policy.py."
+    },
+    {
+      "id": "rust-bugfix",
+      "language": "rust",
+      "workflow": "bugfix",
+      "modified": ["src/lib.rs"],
+      "created": [],
+      "baselineNeedle": "cursor_excludes_the_previously_seen_event",
+      "testCount": 8,
+      "objective": "Fix exclusive event pagination: an after cursor excludes that sequence, including u64::MAX without overflow. Preserve page limits, empty input and cloned return values. Change only src/lib.rs."
+    },
+    {
+      "id": "rust-refactor",
+      "language": "rust",
+      "workflow": "refactor",
+      "modified": ["src/lib.rs", "src/export.rs"],
+      "created": ["src/cursor.rs"],
+      "baselineNeedle": "could not find `cursor`",
+      "testCount": 9,
+      "objective": "Create public cursor::select in src/cursor.rs and delegate both page and export_after to this shared exclusive selection policy. Preserve limits, no cursor overflow and immutable input. Change only src/lib.rs, src/export.rs and create src/cursor.rs."
+    }
+  ]
+}

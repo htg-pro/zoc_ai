@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "replace-with-model-engine-hardware-fixture-id",
+  "model": {
+    "path": "/opt/zoc-qualification/supplied-model.gguf",
+    "sha256": "REPLACE_WITH_USER_SUPPLIED_MODEL_SHA256",
+    "label": "replace-with-exact-model-name-and-quantization"
+  },
+  "expectedBackend": "vulkan",
+  "expectedCpuModel": "REPLACE_WITH_EXACT_PROC_CPUINFO_MODEL_NAME",
+  "performanceHardwareSha256": "REPLACE_WITH_CANONICAL_HARDWARE_SNAPSHOT_SHA256",
+  "tools": {
+    "WebKitWebDriver": {
+      "path": "/usr/bin/WebKitWebDriver",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "Xvfb": {
+      "path": "/usr/bin/Xvfb",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "xdotool": {
+      "path": "/usr/bin/xdotool",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "unshare": {
+      "path": "/usr/bin/unshare",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "ip": {
+      "path": "/usr/sbin/ip",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "git": {
+      "path": "/usr/bin/git",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "xclip": {
+      "path": "/usr/bin/xclip",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "node": {
+      "path": "/usr/local/lib/zoc-qualification/node/bin/node",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "tsc": {
+      "path": "/usr/local/lib/zoc-qualification/typescript/lib/_tsc.js",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "python": {
+      "path": "/usr/bin/python3.13",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "cargo": {
+      "path": "/usr/local/lib/zoc-qualification/rust/bin/cargo",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    },
+    "rustc": {
+      "path": "/usr/local/lib/zoc-qualification/rust/bin/rustc",
+      "sha256": "REPLACE_WITH_TOOL_SHA256",
+      "version": "REPLACE_WITH_EXACT_INSTALLED_VERSION"
+    }
+  },
+  "budgets": {
+    "startupSeconds": 120,
+    "caseSeconds": 600,
+    "totalSeconds": 3600,
+    "answerSeconds": 120,
+    "completionSeconds": 600,
+    "cancelSeconds": 30,
+    "uiRoundtripMs": 1000,
+    "peakRssMiB": 16384,
+    "ttftMs": 1000,
+    "minTokensPerSecond": 10,
+    "peakVramMiB": 16384,
+    "memorySampleIntervalMs": 500
+  },
+  "research": null
+}

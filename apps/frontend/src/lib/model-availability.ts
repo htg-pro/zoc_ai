@@ -30,6 +30,21 @@ function supervisorState(status: LlamaCppStatus): "stopped" | "starting" | "read
   return status.running ? "ready" : "stopped";
 }
 
+function residentAvailability(modelId: string, status: LlamaCppStatus): ModelAvailability | null {
+  if (status.resident_models === undefined) return null;
+  const row = status.resident_models.find((candidate) => candidate.model_id === modelId);
+  if (row?.state === "ready" && row.running && row.base_url && row.inference_verified === true)
+    return { kind: "ready", baseUrl: row.base_url };
+  if (row?.state === "starting") return { kind: "starting" };
+  if (row?.state === "error")
+    return {
+      kind: "error",
+      reason: "The selected resident model failed. Inspect its runtime status.",
+      logTail: [],
+    };
+  return { kind: "stopped" };
+}
+
 /**
  * Availability of a registered local model given the supervisor status and a
  * file-existence probe. A missing file wins over any runtime state (R3.7).
@@ -43,12 +58,20 @@ export function localModelAvailability(
     return { kind: "unavailable", reason: "file-missing", path: model.path };
   }
   if (!status) return { kind: "stopped" };
+  const resident = residentAvailability(model.id, status);
+  if (resident) return resident;
 
   const isThisModel =
     status.loaded_model_id === model.id || status.loaded_model_path === model.path;
   const state = supervisorState(status);
 
-  if (isThisModel && state === "ready" && status.base_url) {
+  if (
+    isThisModel &&
+    state === "ready" &&
+    status.running &&
+    status.base_url &&
+    status.inference_verified !== false
+  ) {
     return { kind: "ready", baseUrl: status.base_url };
   }
   if (isThisModel && state === "starting") return { kind: "starting" };
@@ -121,11 +144,19 @@ export function selectedModelAvailability(
     return { kind: "ready", baseUrl: "" };
   }
   if (!llamaStatus) return { kind: "stopped" };
+  const resident = residentAvailability(selected.model, llamaStatus);
+  if (resident) return resident;
   const state = supervisorState(llamaStatus);
   const isThisModel =
     llamaStatus.loaded_model_id === selected.model ||
     llamaStatus.loaded_model_path === selected.model;
-  if (isThisModel && state === "ready" && llamaStatus.base_url) {
+  if (
+    isThisModel &&
+    state === "ready" &&
+    llamaStatus.running &&
+    llamaStatus.base_url &&
+    llamaStatus.inference_verified !== false
+  ) {
     return { kind: "ready", baseUrl: llamaStatus.base_url };
   }
   if (isThisModel && state === "starting") return { kind: "starting" };
@@ -232,7 +263,7 @@ export function evaluateRunGate(input: RunGateInput): RunGate {
     return {
       canStart: false,
       code: "no_workspace",
-      message: `No workspace is open. Open a project folder before using ${
+      message: `No workspace is open. Open a workspace folder before using ${
         mode === "plan" ? "Plan" : "Agent"
       } mode.`,
     };

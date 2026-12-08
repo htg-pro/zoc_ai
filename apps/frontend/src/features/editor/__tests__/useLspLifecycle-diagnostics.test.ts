@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { Diagnostic } from "@/lib/problem-matchers";
 import { lspSourceKey } from "../lsp/diagnostics-bridge";
 
@@ -7,10 +7,16 @@ import { lspSourceKey } from "../lsp/diagnostics-bridge";
 // `fs://changed` events and assert unsubscription on dispose.
 const h = vi.hoisted(() => ({
   fsCb: null as ((paths: string[]) => void) | null,
+  sockets: [] as Array<{ close: ReturnType<typeof vi.fn>; root: string | undefined }>,
   unsub: vi.fn(),
 }));
 
 vi.mock("@/lib/tauri-bridge", () => ({
+  workspaceReadDocument: vi.fn(async (path: string) => ({
+    path,
+    content: "value = 1",
+    hash: "fixture",
+  })),
   onFsChanged: vi.fn(async (cb: (paths: string[]) => void) => {
     h.fsCb = cb;
     return h.unsub;
@@ -24,11 +30,26 @@ vi.mock("@/lib/tauri-bridge", () => ({
 }));
 
 // Keep the heavy monaco services layer inert in this hook test.
-vi.mock("../lsp/monaco-services", () => ({
+vi.mock("../lsp/monaco-services", async (original) => ({
+  ...(await original<typeof import("../lsp/monaco-services")>()),
   ensureServicesInitialized: vi.fn(async () => undefined),
+}));
+vi.mock("../lsp/native-socket", () => ({
+  NativeLanguageSocket: class extends EventTarget {
+    close = vi.fn();
+    constructor(
+      _server: string,
+      readonly root: string | undefined,
+    ) {
+      super();
+      h.sockets.push(this);
+    }
+  },
 }));
 
 import { useApp } from "@/lib/store";
+import { __resetTrustForTests, setTrustWorkspace, setTrust } from "@/lib/trust";
+import { __resetDocumentBuffersForTests, openDocument } from "../document-buffers/store";
 import { useLspLifecycle } from "../useLspLifecycle";
 
 const initial = useApp.getState();
@@ -40,11 +61,13 @@ function diag(file: string): Diagnostic {
 beforeEach(() => {
   useApp.setState({ ...initial, diagnostics: {}, openFiles: [] });
   h.fsCb = null;
+  h.sockets.length = 0;
   h.unsub.mockClear();
 });
 
 afterEach(() => {
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("useLspLifecycle diagnostics wiring (task 4.2)", () => {
@@ -102,4 +125,41 @@ describe("useLspLifecycle diagnostics wiring (task 4.2)", () => {
     expect(useApp.getState().diagnostics).toBe(snapshot);
     expect(kept in useApp.getState().diagnostics).toBe(true);
   });
+});
+
+it("only opens a language socket for the exact trusted workspace and closes it immediately on revocation or switch", async () => {
+  __resetTrustForTests();
+  __resetDocumentBuffersForTests();
+  const sockets = h.sockets;
+  setTrustWorkspace("/ws");
+  setTrust("restricted");
+  await openDocument("/ws", "one.py");
+  await openDocument("/ws-other", "two.py");
+  const view = renderHook(({ root }) => useLspLifecycle(root), { initialProps: { root: "/ws" } });
+  await act(async () => {});
+  expect(sockets).toHaveLength(0);
+  act(() => setTrust("trusted"));
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  expect(sockets[0].root).toBe("/ws");
+
+  act(() => setTrust("restricted"));
+  expect(sockets[0].close).toHaveBeenCalledOnce();
+  expect(useApp.getState().serverStates.has("pyright")).toBe(false);
+  act(() => setTrust("trusted"));
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  act(() => {
+    setTrustWorkspace("/ws-other");
+    setTrust("trusted");
+  });
+  expect(sockets[1].close).toHaveBeenCalledOnce();
+  await act(async () => {});
+  expect(sockets).toHaveLength(2);
+  view.rerender({ root: "/ws-other" });
+  await waitFor(() => expect(sockets).toHaveLength(3));
+  expect(sockets[2].root).toBe("/ws-other");
+
+  view.unmount();
+  expect(sockets[2].close).toHaveBeenCalledOnce();
+  __resetTrustForTests();
+  __resetDocumentBuffersForTests();
 });

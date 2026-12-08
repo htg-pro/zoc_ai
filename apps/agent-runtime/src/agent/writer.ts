@@ -53,8 +53,10 @@ import type {
   PartBase,
   PermissionRequestPart,
   PlanPart,
+  RunActivityPart,
   RunLifecyclePart,
   SourcePart,
+  SteeringPart,
   UsagePart,
 } from "@zoc-studio/shared-types";
 
@@ -96,6 +98,8 @@ export interface ZocProducedParts {
   "zoc-error": ErrorPart;
   "zoc-source": SourcePart;
   "zoc-compaction": CompactionPart;
+  "zoc-steering": SteeringPart;
+  "zoc-activity": RunActivityPart;
 }
 
 export type ZocDataChunkType = `data-${keyof ZocProducedParts & string}`;
@@ -227,6 +231,8 @@ export interface ChunkSink {
 export interface SeqFramingOptions {
   readonly sink: ChunkSink;
   readonly allocator?: SequenceAllocator;
+  /** A durable owner may privately capture success before publishing its final frame. */
+  readonly deferCompletion?: (entry: BufferedChunk) => boolean;
 }
 
 /**
@@ -244,11 +250,14 @@ export class SeqFraming {
   private readonly sink: ChunkSink;
   private readonly allocator: SequenceAllocator;
   private terminal: TerminalRunState | null = null;
+  private pendingCompletion: BufferedChunk | null = null;
+  private readonly deferCompletion: SeqFramingOptions["deferCompletion"];
   private dropped = 0;
 
   constructor(options: SeqFramingOptions) {
     this.sink = options.sink;
     this.allocator = options.allocator ?? new SequenceAllocator();
+    this.deferCompletion = options.deferCompletion;
   }
 
   get lastSeq(): number {
@@ -261,6 +270,26 @@ export class SeqFraming {
 
   get closed(): boolean {
     return this.terminal !== null;
+  }
+
+  get hasPendingCompletion(): boolean {
+    return this.pendingCompletion !== null;
+  }
+
+  /** Publish a committed success, or replace its still-private frame with a save failure. */
+  resolvePendingCompletion(replacements?: readonly OutboundChunk[]): void {
+    const pending = this.pendingCompletion;
+    if (pending === null) return;
+    const chunks = replacements ?? [pending.chunk];
+    const first = chunks[0];
+    if (first === undefined || !isTerminalLifecycle(chunks.at(-1)!))
+      throw new Error("A deferred completion must resolve to a terminal lifecycle.");
+    this.pendingCompletion = null;
+    this.terminal = null;
+    // The reserved position has never entered replay or transport, so replacement
+    // preserves the public sequence without revising anything a reader has seen.
+    this.publish({ seq: pending.seq, chunk: first });
+    for (const chunk of chunks.slice(1)) this.frame(chunk);
   }
 
   /** Chunks refused because the Run had already reached a terminal state. */
@@ -284,13 +313,25 @@ export class SeqFraming {
 
     const seq = this.allocator.next();
 
-    // Stamp the real number onto the part the persisted transcript keeps. The
-    // typed writers set `UNSTAMPED_SEQ`; this is where it becomes true.
-    if (isZocDataChunk(chunk)) {
-      (chunk.data as { seq: number }).seq = seq;
-    }
-
     const entry: BufferedChunk = { seq, chunk };
+    if (isZocDataChunk(chunk)) (chunk.data as { seq: number }).seq = seq;
+    if (
+      isTerminalLifecycle(chunk) &&
+      chunk.data.state === "completed" &&
+      this.deferCompletion?.(entry) === true
+    ) {
+      this.pendingCompletion = entry;
+      this.terminal = "completed";
+      return entry;
+    }
+    this.publish(entry);
+    return entry;
+  }
+
+  private publish(entry: BufferedChunk): void {
+    const { seq, chunk } = entry;
+    // Stamp the real number onto the part the persisted transcript keeps.
+    if (isZocDataChunk(chunk)) (chunk.data as { seq: number }).seq = seq;
     this.sink.append(entry);
     this.sink.broadcast(entry, encodeSseFrame(seq, chunk));
 
@@ -299,7 +340,6 @@ export class SeqFraming {
     if (isTerminalLifecycle(chunk)) {
       this.terminal = chunk.data.state as TerminalRunState;
     }
-    return entry;
   }
 }
 
@@ -454,6 +494,14 @@ export class RunWriter {
 
   compaction(payload: PartPayload<CompactionPart>): CompactionPart {
     return this.data("zoc-compaction", payload.compactionId, "compaction", payload);
+  }
+
+  steering(payload: PartPayload<SteeringPart>): SteeringPart {
+    return this.data("zoc-steering", payload.steeringId, "steering", payload);
+  }
+
+  activity(payload: PartPayload<RunActivityPart>): RunActivityPart {
+    return this.data("zoc-activity", payload.activityId, "run-activity", payload);
   }
 
   private data<K extends keyof ZocProducedParts>(

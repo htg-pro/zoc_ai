@@ -137,6 +137,83 @@ export const FIT_LABELS: Readonly<Record<HardwareFit, string>> = {
   exceeds: "larger than this machine",
 };
 
+/**
+ * Where a local model's weights are put when it loads (UR10.1, R13.13).
+ *
+ * The wire value behind it is `n_gpu_layers`: `0` keeps every layer on the CPU, so the weights sit in system
+ * memory, and anything above `0` offloads to the GPU. Two words rather than a layer count because the choice
+ * a user makes at the picker is *which memory*, and the count is the Settings → Models control that already
+ * exists for the user who wants a partial offload.
+ */
+export type LoadTarget = "ram" | "vram";
+
+export const LOAD_TARGET_LABELS: Readonly<Record<LoadTarget, string>> = {
+  ram: "RAM",
+  vram: "VRAM",
+};
+
+/**
+ * Appended to a resident model's state when the local engine has no GPU backend (UR10.1).
+ *
+ * Names the *build*, not the machine: this user may well have a GPU, and the model still went to RAM because
+ * the bundled `llama-server` is compiled CPU-only off macOS (`scripts/build_llamacpp.py`, `ZOC_LLAMACPP_GPU`).
+ */
+export const NO_GPU_OFFLOAD_NOTE = "no GPU in this build";
+
+/** The four-state readiness Desktop_Core's supervisor reports for the resident model (R3.9). */
+export type LocalRuntimeState = "stopped" | "starting" | "ready" | "error";
+
+/**
+ * The local `llama-server`'s live state, and the two things a user can do to it from the picker.
+ *
+ * One object rather than four props, following `review`'s shape: every field is meaningless without the
+ * others — a disconnect control for an unnamed model, or a residency for a model that is not resident, is a
+ * control that lies. Absent altogether for a read-only viewer, who has no business starting or stopping a
+ * process on someone else's machine (R1.4), and the picker then renders local rows exactly as it did before.
+ */
+export interface LocalRuntime {
+  /** The local model the supervisor holds, or `null` when nothing is resident. */
+  readonly loadedModelId: string | null;
+  readonly state: LocalRuntimeState;
+  /** The resident model's offload count, or `null` while it is unknown — `starting` publishes no count. */
+  readonly nGpuLayers: number | null;
+  /**
+   * The local engine cannot offload to a GPU at all, so a VRAM load landed in system memory.
+   *
+   * Carried because the honest `nGpuLayers: 0` that comes back from such a load is indistinguishable from a
+   * RAM load the user asked for — and a user who clicked VRAM and got RAM is owed the reason rather than
+   * left to conclude the control is broken.
+   */
+  readonly gpuOffloadUnsupported: boolean;
+  /** Load `model` with its weights in the named memory. Also the connect action: nothing else is needed. */
+  readonly onLoad: (model: ModelChoice, target: LoadTarget) => void;
+  /** Stop the local server and give the memory back. */
+  readonly onDisconnect: () => void;
+}
+
+/**
+ * Which memory an offload count puts the weights in, or `null` when there is no count to read.
+ *
+ * `null` rather than a default: the picker marks the segment a model is *actually* resident in, and guessing
+ * `ram` for an unpublished count would light the wrong segment for the whole of a load.
+ */
+export function loadTargetOf(nGpuLayers: number | null | undefined): LoadTarget | null {
+  if (nGpuLayers === null || nGpuLayers === undefined) return null;
+  return nGpuLayers > 0 ? "vram" : "ram";
+}
+
+/**
+ * The residency a local row should show as active, or `null`.
+ *
+ * Only ever the row that *is* resident: two rows lit at once would say two models are loaded, and the pool
+ * evicts the previous model on every load by default (UR10.6).
+ */
+export function residencyOf(runtime: LocalRuntime, model: ModelChoice): LoadTarget | null {
+  if (!model.local || runtime.loadedModelId !== model.modelId) return null;
+  if (runtime.state !== "ready" && runtime.state !== "starting") return null;
+  return loadTargetOf(runtime.nGpuLayers);
+}
+
 export interface ModelGroup {
   readonly provider: string;
   readonly providerLabel: string;

@@ -164,9 +164,9 @@ pub fn load(root: &Path) -> Result<Vec<ProvenanceRecord>, String> {
 
 /// Return the exact ledger bytes after appending `record`.
 ///
-/// `runtime_bridge` stages these bytes in the same filesystem transaction as
-/// the code edits. A failed append therefore cannot follow a successful apply,
-/// and a failed apply cannot leave a provenance claim behind.
+/// Historical ledger helper retained for fixture tests. Runtime application uses its
+/// captured preimage so reopening the ledger cannot detach the append from approval.
+#[cfg(test)]
 pub fn bytes_with_appended(root: &Path, record: &ProvenanceRecord) -> Result<Vec<u8>, String> {
     for file in &record.files {
         if !safe_relative(&file.path) {

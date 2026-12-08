@@ -17,11 +17,7 @@ import {
   toolCallStatusLabel,
   upsertById,
 } from "../event-ingest";
-import {
-  arbAgentEvent,
-  arbPlanUniqueIds,
-  arbPlanStepStatus,
-} from "../../__tests__/arbitraries";
+import { arbAgentEvent, arbPlanUniqueIds, arbPlanStepStatus } from "../../__tests__/arbitraries";
 
 const isSortedBySeq = (entries: TimelineEntry[]): boolean =>
   entries.every((e, i) => i === 0 || entries[i - 1].seq <= e.seq);
@@ -29,23 +25,20 @@ const isSortedBySeq = (entries: TimelineEntry[]): boolean =>
 describe("event-ingest", () => {
   it("Property 7: timeline upserts by id and stays ordered ascending by seq", () => {
     fc.assert(
-      fc.property(
-        fc.array(arbAgentEvent("s"), { maxLength: 30 }),
-        (events) => {
-          let entries: TimelineEntry[] = [];
-          for (const e of events) {
-            entries = upsertById(entries, {
-              id: eventEntryId(e),
-              seq: eventSeq(e),
-            });
-          }
-          // Ordered ascending by seq.
-          expect(isSortedBySeq(entries)).toBe(true);
-          // Ids unique (upsert, not append-duplicate).
-          const ids = entries.map((e) => e.id);
-          expect(new Set(ids).size).toBe(ids.length);
-        },
-      ),
+      fc.property(fc.array(arbAgentEvent("s"), { maxLength: 30 }), (events) => {
+        let entries: TimelineEntry[] = [];
+        for (const e of events) {
+          entries = upsertById(entries, {
+            id: eventEntryId(e),
+            seq: eventSeq(e),
+          });
+        }
+        // Ordered ascending by seq.
+        expect(isSortedBySeq(entries)).toBe(true);
+        // Ids unique (upsert, not append-duplicate).
+        const ids = entries.map((e) => e.id);
+        expect(new Set(ids).size).toBe(ids.length);
+      }),
       { numRuns: 200 },
     );
   });
@@ -60,14 +53,9 @@ describe("event-ingest", () => {
           // Only events strictly past the cursor are applied.
           expect(apply.every((e) => e.seq > cursor)).toBe(true);
           // Ascending order.
-          expect(
-            apply.every((e, i) => i === 0 || apply[i - 1].seq <= e.seq),
-          ).toBe(true);
+          expect(apply.every((e, i) => i === 0 || apply[i - 1].seq <= e.seq)).toBe(true);
           // New highest is the max applied seq (or unchanged cursor).
-          const expectedHighest = apply.reduce(
-            (m, e) => Math.max(m, e.seq),
-            cursor,
-          );
+          const expectedHighest = apply.reduce((m, e) => Math.max(m, e.seq), cursor);
           expect(highestSeq).toBe(expectedHighest);
         },
       ),
@@ -79,9 +67,7 @@ describe("event-ingest", () => {
     fc.assert(
       fc.property(arbAgentEvent("s"), (event) => {
         if (event.type === "tool_call") {
-          expect(toolCallStatusLabel(event.tool_call.status)).toBe(
-            event.tool_call.status,
-          );
+          expect(toolCallStatusLabel(event.tool_call.status)).toBe(event.tool_call.status);
           expect([
             "pending",
             "running",
@@ -161,9 +147,7 @@ describe("event-ingest upsertById order/identity (chat-memory-session-system)", 
     entries.every((e, i) => {
       if (i === 0) return true;
       const prev = entries[i - 1];
-      return (
-        prev.seq < e.seq || (prev.seq === e.seq && prev.id.localeCompare(e.id) <= 0)
-      );
+      return prev.seq < e.seq || (prev.seq === e.seq && prev.id.localeCompare(e.id) <= 0);
     });
 
   it("Property 9 (Req 1.6): result is ordered by seq (ties by id) and contains the entry exactly once with no duplicate ids", () => {

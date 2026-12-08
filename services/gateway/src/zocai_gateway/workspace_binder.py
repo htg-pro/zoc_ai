@@ -169,13 +169,13 @@ class WorkspaceBinder:
         if stat is not None:
             if self._cache_source == "config" and self._cache_stat == stat:
                 return self._cached
-            root = self._read_config_root()
-            self._cached = self._build(root) if root else None
-            self._cache_source = "config"
-            self._cache_stat = stat
-            if self._cached is not None or root is not None:
+            configured, root = self._read_config_root()
+            if configured:
+                self._cached = self._build(root) if root else None
+                self._cache_source = "config"
+                self._cache_stat = stat
                 return self._cached
-            # Config present but no workspace_root: fall through to env.
+            # A valid older config with no workspace_root uses the launch fallback.
 
         # 3) The sidecar-handshake environment variable.
         env_root = (self._env.get(WORKSPACE_ENV_VAR) or "").strip()
@@ -280,19 +280,19 @@ class WorkspaceBinder:
             return None
         return (st.st_mtime_ns, st.st_size)
 
-    def _read_config_root(self) -> str | None:
+    def _read_config_root(self) -> tuple[bool, str | None]:
         try:
             raw = self._config_path.read_text(encoding="utf-8")
         except OSError:
-            return None
+            return True, None
         try:
             data = json.loads(raw)
         except (ValueError, TypeError):
             logger.warning("desktop config is not valid JSON: %s", self._config_path)
-            return None
+            return True, None
         if not isinstance(data, Mapping):
-            return None
-        value = data.get("workspace_root")
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        return None
+            return True, None
+        if "workspace_root" not in data:
+            return False, None
+        value = data["workspace_root"]
+        return True, (value.strip() or None) if isinstance(value, str) else None

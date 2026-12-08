@@ -16,6 +16,7 @@
  * A tiny pub/sub lets React surfaces re-render when a value changes.
  */
 
+import { formatKeybinding } from "./keybinding-format";
 import { isTauri, settingsScopeGet, settingsScopeSet } from "./tauri-bridge";
 
 export type SettingScope = "user" | "workspace";
@@ -151,6 +152,203 @@ export const SETTINGS_REGISTRY: SettingSpec[] = [
       { value: "always", label: "Always reduce" },
       { value: "never", label: "Never reduce" },
     ],
+  },
+  /* ── 05-settings-pages.md §5.3 Chat ─────────────────────────────────────
+   *
+   * "These settings must visibly change Agent Chat (2.3) — assert that in tests." Each of the four is
+   * read by `screens/AgentChat.tsx` or `features/chat/markdown/Markdown.tsx`, and
+   * `features/settings/__tests__/chat-settings.test.tsx` drives the screen to prove it.
+   */
+  {
+    key: "chat.sendWith",
+    label: "Send message with",
+    description: "The other chord inserts a newline instead.",
+    category: "Chat",
+    type: "enum",
+    default: "enter",
+    options: [
+      { value: "enter", label: "Enter" },
+      { value: "mod-enter", label: sendShortcutLabel("mod-enter") },
+    ],
+  },
+  {
+    key: "git.newSessionWorktree",
+    label: "Create a Git worktree for new Agent sessions",
+    description: "Start new Agent sessions in a separate worktree for this workspace.",
+    category: "Git & Worktrees",
+    type: "boolean",
+    default: true,
+  },
+  {
+    key: "chat.showTokenCounts",
+    label: "Show token counts",
+    description: "The run header's prompt and completion totals.",
+    category: "Chat",
+    type: "boolean",
+    default: true,
+  },
+  {
+    key: "chat.showThinking",
+    label: "Show thinking blocks",
+    description: "Reasoning arrives collapsed either way; off hides the block entirely.",
+    category: "Chat",
+    type: "boolean",
+    default: true,
+  },
+  {
+    key: "chat.wrapCode",
+    label: "Wrap long code blocks",
+    description: "Off scrolls a long line sideways inside its block.",
+    category: "Chat",
+    type: "boolean",
+    default: false,
+  },
+  /* ── 05-settings-pages.md §5.2 Appearance ───────────────────────────────
+   *
+   * Six keys, one consumer: `lib/appearance.ts` applies all of them to the document root, so a
+   * surface never reads them. That is why they are CSS-shaped values rather than component props —
+   * "that is why tokens are CSS variables", as §5.2 puts it.
+   */
+  {
+    key: "appearance.theme",
+    label: "Theme",
+    description: "Dark is the design's own palette. Light re-declares the same token names.",
+    category: "Appearance",
+    type: "enum",
+    default: "dark",
+    options: [
+      { value: "dark", label: "Dark" },
+      { value: "light", label: "Light" },
+      { value: "system", label: "Follow system" },
+    ],
+  },
+  {
+    key: "appearance.accent",
+    label: "Accent",
+    description: "Recolours actions and highlights only. Surfaces and text stay as they are.",
+    category: "Appearance",
+    type: "enum",
+    default: "mint",
+    options: [
+      { value: "mint", label: "Mint" },
+      { value: "blue", label: "Blue" },
+      { value: "violet", label: "Violet" },
+      { value: "amber", label: "Amber" },
+      { value: "rose", label: "Rose" },
+      { value: "green", label: "Green" },
+      { value: "grey", label: "Grey" },
+    ],
+  },
+  {
+    key: "appearance.density",
+    label: "Density",
+    description: "Compact tightens row heights across every list and settings card.",
+    category: "Appearance",
+    type: "enum",
+    default: "comfortable",
+    options: [
+      { value: "comfortable", label: "Comfortable" },
+      { value: "compact", label: "Compact" },
+    ],
+  },
+  {
+    key: "appearance.uiFont",
+    label: "Interface font",
+    description:
+      "Inter is the design's own face. System uses whatever this machine calls its UI font.",
+    category: "Appearance",
+    type: "enum",
+    default: "inter",
+    options: [
+      { value: "inter", label: "Inter" },
+      { value: "system", label: "System UI" },
+    ],
+  },
+  {
+    key: "appearance.monoFont",
+    label: "Editor font",
+    description: "Applies to every mono value, the diff and the terminal.",
+    category: "Appearance",
+    type: "enum",
+    default: "jetbrains",
+    options: [
+      { value: "jetbrains", label: "JetBrains Mono" },
+      { value: "system", label: "System monospace" },
+    ],
+  },
+  {
+    key: "appearance.zoom",
+    label: "Zoom",
+    description: "Scales the whole window. ⌘+ and ⌘− write this same value.",
+    category: "Appearance",
+    type: "enum",
+    default: "100",
+    options: [
+      { value: "90", label: "90%" },
+      { value: "100", label: "100%" },
+      { value: "110", label: "110%" },
+      { value: "120", label: "120%" },
+      { value: "130", label: "130%" },
+    ],
+  },
+  /* ── §5.5 Editor & Terminal ─────────────────────────────────────────── */
+  {
+    key: "editor.wordWrap",
+    label: "Word wrap",
+    description: "Wrap instead of scrolling long lines sideways.",
+    category: "Editor",
+    type: "boolean",
+    default: false,
+  },
+  {
+    key: "terminal.dockHeight",
+    label: "Docked height",
+    description: "How much room the bottom dock takes when open.",
+    category: "Terminal",
+    type: "enum",
+    default: "238",
+    options: [
+      { value: "180", label: "180 px" },
+      { value: "238", label: "238 px" },
+      { value: "320", label: "320 px" },
+    ],
+  },
+  {
+    key: "terminal.scrollback",
+    label: "Scrollback",
+    description: "Older lines are dropped once the buffer is full.",
+    category: "Terminal",
+    type: "enum",
+    default: "10000",
+    options: [
+      { value: "2000", label: "2,000 lines" },
+      { value: "10000", label: "10,000 lines" },
+      { value: "50000", label: "50,000 lines" },
+    ],
+  },
+  {
+    /**
+     * 03-onboarding.md §3.0/§3.8: "On finish persist `onboarded: true`".
+     *
+     * In the registry rather than a bare `localStorage` flag because it must survive the way every
+     * other durable preference does — `settingsScopeGet`/`Set` put the user scope on disk, and a
+     * flag living only in web storage would re-run the wizard after a cache clear on a machine
+     * that has already been set up. Its reader is `App.tsx`, which gates the whole shell on it.
+     *
+     * Its own category rather than Agent or Appearance: "Setup" is where §3.8's "Rerun this setup
+     * any time from Settings → About" will look for it.
+     *
+     * The approval posture §3.7 collects is deliberately **not** here. `lib/trust.ts` already owns
+     * it as `PermissionConfig.runMode`, whose four values are §3.7's four cards, and whose value the
+     * permission engine actually enforces. A second copy in this registry is precisely the duplicate
+     * state §3.7 forbids.
+     */
+    key: "app.onboarded",
+    label: "Setup: Completed",
+    description: "Whether first-run setup has finished. Turn this off to run it again.",
+    category: "Setup",
+    type: "boolean",
+    default: false,
   },
 ];
 
@@ -302,13 +500,16 @@ const PERSIST_DEBOUNCE_MS = 250;
 
 const pendingWrites = new Map<SettingScope, Record<string, SettingValue>>();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistInFlight: Promise<void> | null = null;
 
 function schedulePersist(scope: SettingScope, values: Record<string, SettingValue>): void {
   if (!isTauri()) return;
   pendingWrites.set(scope, values);
   persistTimer ??= setTimeout(() => {
     persistTimer = null;
-    void flushSettings();
+    void flushSettings().catch(() => {
+      // Keep failed writes queued for the next edit or an explicit flush before switching roots.
+    });
   }, PERSIST_DEBOUNCE_MS);
 }
 
@@ -323,9 +524,44 @@ export async function flushSettings(): Promise<void> {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  const batch = [...pendingWrites];
-  pendingWrites.clear();
-  await Promise.all(batch.map(([scope, values]) => settingsScopeSet(scope, values)));
+  // A debounce may already have taken the queue. Switching roots must still wait for that write,
+  // including its failure, rather than mistake the temporarily empty queue for durable settings.
+  if (persistInFlight !== null) {
+    await persistInFlight;
+    if (pendingWrites.size > 0) await flushSettings();
+    return;
+  }
+  if (pendingWrites.size === 0) return;
+  const write = persistPendingWrites();
+  persistInFlight = write;
+  try {
+    await write;
+  } finally {
+    if (persistInFlight === write) persistInFlight = null;
+  }
+  if (pendingWrites.size > 0) await flushSettings();
+}
+
+async function persistPendingWrites(): Promise<void> {
+  while (pendingWrites.size > 0) {
+    const batch = [...pendingWrites];
+    pendingWrites.clear();
+    // Wait for both scopes to settle, and drain edits that arrived while writing, before a caller
+    // can re-point Desktop_Core at another root. A failed workspace batch remains on its old root.
+    const outcomes = await Promise.allSettled(
+      batch.map(async ([scope, values]) => {
+        try {
+          await settingsScopeSet(scope, values);
+        } catch (cause) {
+          // A newer edit wins; otherwise retain this batch so a retry cannot silently lose it.
+          if (!pendingWrites.has(scope)) pendingWrites.set(scope, values);
+          throw cause;
+        }
+      }),
+    );
+    const failure = outcomes.find((outcome) => outcome.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
+  }
 }
 
 /**
@@ -379,10 +615,17 @@ async function hydrateScope(scope: SettingScope): Promise<boolean> {
  * resolves the path from Desktop_Core's current workspace, so a debounced write in flight would
  * land in the wrong project. {@link store}'s `setWorkspaceRoot` is the one caller and does both.
  */
-export async function reloadWorkspaceScope(): Promise<boolean> {
+export async function reloadWorkspaceScope(clearPrevious = false): Promise<boolean> {
   if (!isTauri()) return false;
+  if (clearPrevious) {
+    scopeStore().write("workspace", {});
+    emit();
+  }
   const stored = await settingsScopeGet("workspace");
-  if (stored === null) return false;
+  if (stored === null) {
+    if (clearPrevious) throw new Error("The new workspace's settings are unavailable.");
+    return false;
+  }
   const next = sanitizeScope(stored);
   if (JSON.stringify(next) === JSON.stringify(scopeStore().read("workspace"))) return false;
   scopeStore().write("workspace", next);
@@ -458,6 +701,45 @@ export function subscribeSettings(fn: () => void): () => void {
 }
 
 // ── typed accessors ────────────────────────────────────────────────────────
+
+/**
+ * Keys read outside `features/settings`, exported so the consumer names the constant rather than a
+ * string literal — the same reason {@link REDUCE_MOTION_KEY} exists.
+ */
+export const WORD_WRAP_KEY = "editor.wordWrap";
+export const SEND_WITH_KEY = "chat.sendWith";
+export const NEW_SESSION_WORKTREE_KEY = "git.newSessionWorktree";
+export const SHOW_TOKEN_COUNTS_KEY = "chat.showTokenCounts";
+export const SHOW_THINKING_KEY = "chat.showThinking";
+export const WRAP_CODE_KEY = "chat.wrapCode";
+
+export function sendShortcutLabel(setting: string): string {
+  return setting === "mod-enter" ? formatKeybinding("mod+Enter") : "Enter";
+}
+
+/**
+ * Does this keystroke send the turn? — §5.3's "Send message with".
+ *
+ * Pure and exported so the precedence is assertable without a DOM: with `mod-enter` a bare Enter is a
+ * newline, and Shift+Enter is always a newline in both settings.
+ */
+export function sendsOnKey(event: {
+  key: string;
+  shiftKey: boolean;
+  metaKey: boolean;
+  ctrlKey: boolean;
+}): boolean {
+  if (event.key !== "Enter" || event.shiftKey) return false;
+  const chord = getSetting(SEND_WITH_KEY);
+  return chord === "mod-enter" ? event.metaKey || event.ctrlKey : !(event.metaKey || event.ctrlKey);
+}
+export const TERMINAL_SCROLLBACK_KEY = "terminal.scrollback";
+
+/** The scrollback line count the terminal is constructed with. */
+export function getTerminalScrollback(): number {
+  const value = Number(getSetting(TERMINAL_SCROLLBACK_KEY));
+  return Number.isFinite(value) && value > 0 ? value : 10_000;
+}
 
 /** The persisted key for the Reasoning_Effort selection (R17.3). */
 export const REASONING_EFFORT_KEY = "agent.reasoningEffort";

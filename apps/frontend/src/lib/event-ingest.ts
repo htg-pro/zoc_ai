@@ -11,11 +11,7 @@
  * and malformed discard rules (R9.1, R9.6). The helpers below have no overlap
  * with normalization and keep their own tests.
  */
-import type {
-  AgentEvent,
-  PlanStep,
-  ToolCallStatus,
-} from "@zoc-studio/shared-types";
+import type { AgentEvent, PlanStep, ToolCallStatus } from "@zoc-studio/shared-types";
 
 /** Sequence number of any Agent_Event. */
 export function eventSeq(event: AgentEvent): number {
@@ -51,10 +47,7 @@ export interface TimelineEntry {
  * already exists, and keep the result ordered ascending by `seq` (ties broken
  * by id for determinism) (R4.4, R8.2).
  */
-export function upsertById<T extends TimelineEntry>(
-  entries: readonly T[],
-  entry: T,
-): T[] {
+export function upsertById<T extends TimelineEntry>(entries: readonly T[], entry: T): T[] {
   const next = entries.filter((e) => e.id !== entry.id);
   next.push(entry);
   next.sort((a, b) => (a.seq !== b.seq ? a.seq - b.seq : a.id.localeCompare(b.id)));

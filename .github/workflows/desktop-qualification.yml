@@ -1,0 +1,136 @@
+name: Qualify installed Linux desktop with supplied fixture
+
+on:
+  workflow_call:
+    inputs:
+      source_tag:
+        type: string
+        required: true
+      fixture_path:
+        type: string
+        required: true
+      manifest_path:
+        type: string
+        required: true
+      manifest_sha256:
+        description: Provenance digest verified against the selected package build
+        type: string
+        required: true
+      backend:
+        description: Installed release backend (off or vulkan)
+        type: string
+        required: true
+      allow_research:
+        type: boolean
+        default: false
+    outputs:
+      evidence_artifact:
+        description: Immutable ID of this producer's evidence artifact
+        value: ${{ jobs.installed-desktop.outputs.evidence_artifact }}
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Exact installed release source tag
+        required: true
+        type: string
+      fixture_path:
+        description: Absolute runner-local fixture JSON with supplied GGUF/tool hashes
+        required: true
+        type: string
+      manifest_path:
+        description: Absolute runner-local verified release PROVENANCE.json
+        required: true
+        type: string
+      allow_research:
+        description: Consent to the fixture's exact public research URL
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installed-desktop-qualification-${{ inputs.backend || 'single' }}
+  cancel-in-progress: false
+
+jobs:
+  installed-desktop:
+    if: github.event_name == 'workflow_dispatch'
+    # A deliberately dedicated runner: no pull-request triggers, downloads, apt
+    # installation, or model acquisition. Provision pinned tools/model separately.
+    runs-on: [self-hosted, Linux, X64, "${{ inputs.backend == 'off' && 'zoc-desktop-fixture-cpu' || inputs.backend == 'vulkan' && 'zoc-desktop-fixture-amd-vulkan' || 'zoc-desktop-fixture' }}"]
+    timeout-minutes: 70
+    outputs:
+      evidence_artifact: ${{ steps.retain.outputs.artifact-id }}
+    env:
+      ZOC_FIXTURE: ${{ inputs.fixture_path }}
+      ZOC_MANIFEST: ${{ inputs.manifest_path }}
+      ZOC_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+      ZOC_RESEARCH_CONSENT: ${{ inputs.allow_research }}
+      ZOC_TAG: ${{ inputs.source_tag }}
+      ZOC_BACKEND: ${{ inputs.backend }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/tags/${{ inputs.source_tag }}
+          persist-credentials: false
+      - name: Create a private directory for this backend and attempt
+        run: |
+          case "$ZOC_BACKEND" in off|vulkan|'') ;; *) exit 2 ;; esac
+          dir="$RUNNER_TEMP/zoc-desktop-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ZOC_BACKEND:-fixture}"
+          mkdir -m 700 "$dir"
+          echo "ZOC_QUAL_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Record preflight and pending qualification before launch
+        run: |
+          python3 scripts/desktop_qualification.py \
+            --manifest "$ZOC_MANIFEST" --fixture "$ZOC_FIXTURE" \
+            --output "$ZOC_QUAL_DIR/QUALIFICATION.json"
+      - name: Verify harness source matches installed release provenance
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          from qualify_linux_backends import bind_harness
+          output = pathlib.Path(os.environ["ZOC_QUAL_DIR"]) / "QUALIFICATION.json"
+          backend = os.environ["ZOC_BACKEND"] or None
+          digest = os.environ["ZOC_MANIFEST_SHA256"] or None
+          if backend and not digest:
+              sys.exit("The selected release build did not supply a verified manifest digest.")
+          bind_harness(output, pathlib.Path(os.environ["ZOC_MANIFEST"]), os.environ["ZOC_TAG"], backend, expected_manifest_sha256=digest)
+          PY
+      - name: Execute installed offline workflows and explicitly consented research
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess, sys
+          sys.path.insert(0, "scripts")
+          from qualify_linux_backends import bind_harness
+          output = pathlib.Path(os.environ["ZOC_QUAL_DIR"])
+          manifest = output / "PROVENANCE.json"
+          report = output / "QUALIFICATION.json"
+          command = ["python3", "scripts/desktop_qualification.py", "--execute", "--manifest", str(manifest), "--fixture", os.environ["ZOC_FIXTURE"], "--state-root", str(output / "private-state"), "--output", str(report)]
+          if os.environ["ZOC_RESEARCH_CONSENT"] == "true":
+              command.append("--allow-research")
+          result = subprocess.run(command, timeout=3900).returncode
+          bind_harness(report, manifest, os.environ["ZOC_TAG"], os.environ["ZOC_BACKEND"] or None, expected_manifest_sha256=os.environ["ZOC_MANIFEST_SHA256"] or None)
+          raise SystemExit(result)
+          PY
+      - name: Verify observed workflow, evidence, identity and performance gates
+        run: |
+          python3 scripts/desktop_qualification.py --gate \
+            --manifest "$ZOC_QUAL_DIR/PROVENANCE.json" \
+            --output "$ZOC_QUAL_DIR/QUALIFICATION.json"
+      - id: retain
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && env.ZOC_QUAL_DIR != ''
+        with:
+          name: installed-linux-desktop-${{ inputs.backend || 'fixture' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # Private home/database are intentionally retained only on the trusted
+          # runner. Upload bounded observed evidence, not app tokens or model weights.
+          path: |
+            ${{ env.ZOC_QUAL_DIR }}/PROVENANCE.json
+            ${{ env.ZOC_QUAL_DIR }}/QUALIFICATION.json
+            ${{ env.ZOC_QUAL_DIR }}/desktop-evidence/
+          if-no-files-found: error
+          retention-days: 30
+      # No release publication or updater enablement is authorized by this job.

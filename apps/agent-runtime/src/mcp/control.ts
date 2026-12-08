@@ -11,6 +11,7 @@ import type {
 export type McpDeclaredCapability = "read" | "execute";
 
 export interface McpToolView {
+  readonly applicationOwned?: boolean;
   readonly name: string;
   readonly sourceName: string;
   readonly serverId: string;
@@ -51,7 +52,12 @@ function projectTool(
   tool: McpDiscoveredTool,
   setting: { enabled: boolean; capability: McpDeclaredCapability } | undefined,
 ): McpToolView {
+  // Only exact application-owned static research tools get a trusted read default.
+  // research_page still requires a fresh explicit URL approval in its adapter.
+  const builtInRead = tool.applicationOwned === true && tool.serverId === "browser-research" &&
+    (tool.bareName === "research_page" || tool.bareName === "research_status");
   return {
+    applicationOwned: tool.applicationOwned === true,
     name: mcpToolName(tool.serverId, tool.bareName),
     sourceName: tool.namespacedName,
     serverId: tool.serverId,
@@ -59,7 +65,7 @@ function projectTool(
     description: tool.description,
     inputSchema: tool.inputSchema,
     enabled: setting?.enabled ?? true,
-    capability: setting?.capability ?? "execute",
+    capability: setting?.capability ?? (builtInRead ? "read" : "execute"),
   };
 }
 

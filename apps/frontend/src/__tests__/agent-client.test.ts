@@ -82,6 +82,17 @@ afterEach(() => {
 describe("agent-client", () => {
   const c = makeAgentClient(9999);
 
+  it("refreshes the cached client when the supervised port changes", async () => {
+    // Feature: zoc-agent-chat-rebuild.
+    tauriBridgeMock.agentPort.mockResolvedValueOnce(4321).mockResolvedValue(4322);
+    const old = await getAgentClient();
+    const next = await getAgentClient();
+    expect(old.port).toBe(4321);
+    expect(next.port).toBe(4322);
+    expect(next).not.toBe(old);
+    expect(await getAgentClient()).toBe(next);
+  });
+
   it("uses the configured port for the base URL", () => {
     expect(c.baseUrl).toBe("http://127.0.0.1:9999");
   });

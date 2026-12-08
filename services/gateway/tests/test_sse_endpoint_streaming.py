@@ -87,7 +87,10 @@ def test_events_endpoint_event_stream_without_run() -> None:
     With no/unknown ``runId`` the bus still opens as Server-Sent Events and
     closes cleanly, so a subscriber always sees a valid stream.
     """
-    with TestClient(create_app()) as client, client.stream("GET", "/v1/agent/events") as resp:
+    with (
+        TestClient(create_app(drive=False)) as client,
+        client.stream("GET", "/v1/agent/events") as resp,
+    ):
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("text/event-stream")
         # Drains to completion without hanging.

@@ -32,6 +32,8 @@ export interface RuntimeEnv {
   readonly workspaceServicesUrl: string;
   /** Absolute path of the open workspace root. */
   readonly workspaceRoot: string;
+  /** Dedicated research consent signing authority; never exposed in HTTP payloads. */
+  readonly researchGrantKey?: string;
 }
 
 export class StartupError extends Error {
@@ -65,7 +67,18 @@ export function readEnv(env: NodeJS.ProcessEnv = process.env): RuntimeEnv {
   if (workspaceRoot.length === 0) {
     throw new StartupError("ZOC_STUDIO_WORKSPACE is not set.");
   }
-  return { token, workspaceServicesUrl, workspaceRoot };
+  const researchGrantKey = env.ZOC_RESEARCH_GRANT_KEY;
+  return {
+    token, workspaceServicesUrl, workspaceRoot,
+    ...(researchGrantKey && /^[A-Za-z0-9_-]{43}$/u.test(researchGrantKey)
+      ? { researchGrantKey } : {}),
+  };
+}
+
+/** Clear ambient launch credentials before any ordinary subprocess can inherit them. */
+export function scrubLaunchCredentials(env: NodeJS.ProcessEnv = process.env): void {
+  delete env.ZOC_RUNTIME_TOKEN;
+  delete env.ZOC_RESEARCH_GRANT_KEY;
 }
 
 export function assertLoopbackBindHost(host: string): void {
@@ -175,7 +188,7 @@ export async function start(options: {
   // unix socket) and is not what R3.4 asks for; the token's per-launch scope is
   // what bounds the damage.
   if ((options.env ?? process.env) === process.env) {
-    delete process.env.ZOC_RUNTIME_TOKEN;
+    scrubLaunchCredentials();
   }
 
   // The token must be scrubbed *before* the route table is built, because building it

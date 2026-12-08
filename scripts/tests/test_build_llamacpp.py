@@ -56,38 +56,40 @@ def test_triple_matches_bundle_sidecar() -> None:
     assert build_llamacpp._detect_triple() == bundle_sidecar._detect_triple()
 
 
-def test_release_workflow_builds_the_engine_on_every_os() -> None:
-    """R13.1/13.2 — the engine job's shape, which cannot be run locally.
-
-    Worth pinning because the matrix hard-codes triples that must match what
-    ``build_llamacpp.py`` writes: a drift there is a CI job that builds the
-    engine and then asserts a path that never exists, on a platform the
-    maintainer does not have.
-    """
+def test_linux_release_builds_engine_and_all_sidecars_from_tested_tag() -> None:
+    """R13.1/13.2 — Linux qualifies first; packages must come from tested source."""
     yaml = pytest.importorskip("yaml", reason="PyYAML is not a declared dependency")
     doc = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text())
 
-    engine = doc["jobs"]["engine"]
-    legs = engine["strategy"]["matrix"]["include"]
-    assert {leg["os"] for leg in legs} == {"ubuntu-latest", "macos-latest", "windows-latest"}
-
-    for leg in legs:
-        assert leg["triple"].count("-") >= 2, leg
-        assert leg["exe"] == (".exe" if "windows" in leg["os"] else "")
-        # Windows is the one leg with no toolchain install and no ccache;
-        # if that ever flips, the empty-string `if:` guards must flip too.
-        if "windows" in leg["os"]:
-            assert leg["toolchain"] == "" and leg["cache-dir"] == ""
-        else:
-            assert "cmake" in leg["toolchain"] and leg["cache-dir"]
-
-    body = " ".join(str(step.get("run", "")) for step in engine["steps"])
-    # The path the job asserts must be the path the script writes.
-    assert "apps/desktop/binaries/llama-server-" in body
-    assert "scripts/build_llamacpp.py" in body
+    linux = doc["jobs"]["linux"]
+    assert linux["needs"] == "checks"
+    assert linux["runs-on"] == "${{ matrix.runner }}"
+    assert linux["strategy"]["matrix"]["include"] == [
+        {"backend": "off", "runner": "ubuntu-22.04"},
+        {"backend": "vulkan", "runner": "ubuntu-24.04"},
+    ]
+    assert linux["env"]["ZOC_STUDIO_TARGET_TRIPLE"] == "x86_64-unknown-linux-gnu"
+    assert linux["env"]["ZOC_RELEASE_REQUIRE_TAGGED_SOURCE"] == "1"
+    body = " ".join(str(step.get("run", "")) for step in linux["steps"])
+    assert "scripts/release.sh" in body
+    assert body.index("--check-source") < body.index("scripts/release.sh")
+    assert "scripts/verify_linux_packages.py" in body
+    clean = doc["jobs"]["clean-install"]
+    assert clean["needs"] == "linux"
+    assert clean["strategy"]["matrix"] == {
+        "backend": ["off", "vulkan"],
+        "format": ["deb", "rpm", "portable"],
+    }
+    assert any(
+        "scripts/clean_linux_install.py run" in step.get("run", "") for step in clean["steps"]
+    )
+    release_script = (REPO_ROOT / "scripts/release.sh").read_text()
+    assert "scripts/build_llamacpp.py" in release_script
+    assert "--target runtime" in release_script and "--target python" in release_script
+    assert "publish" not in doc["jobs"]
 
     # Repo convention: third-party actions are pinned by commit SHA.
-    for step in engine["steps"]:
+    for step in linux["steps"]:
         uses = step.get("uses")
         if uses:
             assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), uses

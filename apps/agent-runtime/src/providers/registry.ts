@@ -23,10 +23,15 @@ import { createGroq } from "@ai-sdk/groq";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { createXai } from "@ai-sdk/xai";
-import type { LanguageModel } from "ai";
+import { wrapLanguageModel, type LanguageModel } from "ai";
 import { readFileSync } from "node:fs";
+import {
+  builtinProviderEndpoint,
+  normalizeProviderEndpoint,
+} from "@zoc-studio/shared-types/provider-endpoints";
 
 import { ErrorCode, HttpError, envelope } from "../http/errors.ts";
+import { healLocalToolCalls } from "../tools/heal-local-tool-calls.ts";
 
 /** Hosts a local provider may be configured against (R13.5). */
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
@@ -170,11 +175,16 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     requiresKey: true,
     local: false,
     capabilities: { ...CLOUD_DEFAULTS, reasoning: true, search: true },
-    resolve: ({ apiKey, modelId, fetch }) =>
-      createOpenAI({
+    resolve: ({ apiKey, modelId, baseUrl, fetch }) => {
+      const provider = createOpenAI({
         apiKey: apiKey ?? undefined,
+        baseURL: baseUrl ?? undefined,
         ...(fetch === undefined ? {} : { fetch }),
-      })(modelId),
+      });
+      return baseUrl == null || baseUrl === builtinProviderEndpoint("openai")
+        ? provider(modelId)
+        : provider.chat(modelId);
+    },
   },
   {
     id: "anthropic",
@@ -186,9 +196,10 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     // `model_runtime.py` keeps `_anthropic_tools_messages` separate from
     // `_openai_tools_chat`. The shim loses tool-use blocks and extended
     // thinking, which are two of the three things this runtime is for.
-    resolve: ({ apiKey, modelId, fetch }) =>
+    resolve: ({ apiKey, modelId, baseUrl, fetch }) =>
       createAnthropic({
         apiKey: apiKey ?? undefined,
+        baseURL: baseUrl ?? undefined,
         ...(fetch === undefined ? {} : { fetch }),
       })(modelId),
   },
@@ -198,9 +209,10 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     requiresKey: true,
     local: false,
     capabilities: { ...CLOUD_DEFAULTS, search: true },
-    resolve: ({ apiKey, modelId, fetch }) =>
+    resolve: ({ apiKey, modelId, baseUrl, fetch }) =>
       createGoogleGenerativeAI({
         apiKey: apiKey ?? undefined,
+        baseURL: baseUrl ?? undefined,
         ...(fetch === undefined ? {} : { fetch }),
       })(modelId),
   },
@@ -211,9 +223,10 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     local: false,
     // No server-side search facility (R33.2).
     capabilities: { ...CLOUD_DEFAULTS, vision: false },
-    resolve: ({ apiKey, modelId, fetch }) =>
+    resolve: ({ apiKey, modelId, baseUrl, fetch }) =>
       createGroq({
         apiKey: apiKey ?? undefined,
+        baseURL: baseUrl ?? undefined,
         ...(fetch === undefined ? {} : { fetch }),
       })(modelId),
   },
@@ -223,9 +236,10 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     requiresKey: true,
     local: false,
     capabilities: { ...CLOUD_DEFAULTS },
-    resolve: ({ apiKey, modelId, fetch }) =>
+    resolve: ({ apiKey, modelId, baseUrl, fetch }) =>
       createXai({
         apiKey: apiKey ?? undefined,
+        baseURL: baseUrl ?? undefined,
         ...(fetch === undefined ? {} : { fetch }),
       })(modelId),
   },
@@ -239,11 +253,23 @@ export const PROVIDERS: readonly ProviderSpec[] = Object.freeze([
     // leave the machine. The port comes from the request, else from what
     // Desktop_Core has published, else the well-known default (UR10.1).
     resolve: ({ baseUrl, modelId, fetch }) =>
-      createOpenAICompatible({
-        name: "local-llamacpp",
-        baseURL: assertLoopback(baseUrl ?? residentLocalBaseUrl() ?? DEFAULT_LOCAL_BASE_URL),
-        ...(fetch === undefined ? {} : { fetch }),
-      })(modelId),
+      // Wrapped, and only here. A 30B quant that writes `<tool_call>{…}` into the text stream instead of
+      // returning a `tool_calls` array produces no tool call at all through `@ai-sdk/openai-compatible`
+      // — the loop sees prose and stops stepping while the model narrates an action it never took.
+      // `healLocalToolCalls` reads those dialects back into real `tool-call` parts. It defers entirely to
+      // a provider that got it right, so a template whose grammar llama-server recognises is untouched.
+      //
+      // Not applied to the hosted providers: they return well-formed calls, and a middleware that could
+      // synthesise one from prose is a liability on a path that never needs it.
+      wrapLanguageModel({
+        model: createOpenAICompatible({
+          name: "local-llamacpp",
+          includeUsage: true,
+          baseURL: assertLoopback(baseUrl ?? residentLocalBaseUrl() ?? DEFAULT_LOCAL_BASE_URL),
+          ...(fetch === undefined ? {} : { fetch }),
+        })(modelId),
+        middleware: healLocalToolCalls(),
+      }),
   },
 ]);
 
@@ -269,6 +295,63 @@ export interface ModelRef {
   readonly provider: string;
   readonly modelId: string;
   readonly baseUrl?: string | null;
+}
+
+function openAICompatibleSpec(id: string, label: string): ProviderSpec {
+  return {
+    id,
+    label,
+    requiresKey: true,
+    local: false,
+    capabilities: { tools: true, vision: false, reasoning: false, search: false },
+    resolve: ({ apiKey, modelId, baseUrl, fetch }) =>
+      createOpenAICompatible({
+        name: id,
+        baseURL: baseUrl!,
+        apiKey: apiKey ?? undefined,
+        ...(fetch === undefined ? {} : { fetch }),
+      })(modelId),
+  };
+}
+
+/** The configured URL is also the credential scope. Google uses its native API at the shipped URL. */
+export function cloudProviderEndpoint(ref: ModelRef): string {
+  const endpoint = normalizeProviderEndpoint(
+    ref.baseUrl ?? builtinProviderEndpoint(ref.provider) ?? "",
+  );
+  if (endpoint === null) {
+    throw HttpError.unprocessable(
+      "Configure a valid HTTPS provider base URL in Settings. HTTP is available for loopback endpoints.",
+    );
+  }
+  return endpoint;
+}
+
+export function providerSpecFor(ref: ModelRef): ProviderSpec {
+  if (!BY_ID.has(ref.provider) && /^custom-[a-z0-9-]{1,121}$/u.test(ref.provider)) {
+    return openAICompatibleSpec(ref.provider, "This custom provider");
+  }
+  return providerSpec(ref.provider);
+}
+
+function fetchWithinEndpoint(endpoint: string, transport: typeof fetch): typeof fetch {
+  const base = new URL(endpoint);
+  const prefix = base.pathname.replace(/\/$/u, "") + "/";
+  return async (input, init) => {
+    const destination = new URL(input instanceof Request ? input.url : String(input));
+    if (
+      destination.origin !== base.origin ||
+      !destination.pathname.startsWith(prefix) ||
+      destination.username ||
+      destination.password
+    ) {
+      throw HttpError.conflict(
+        ErrorCode.INVALID_REQUEST,
+        "The provider request left its configured endpoint.",
+      );
+    }
+    return transport(input, { ...init, redirect: "error" });
+  };
 }
 
 /** Runtime-owned model order. An empty chain means "use the requested model". */
@@ -301,6 +384,8 @@ export interface ResolvedModel {
   readonly model: LanguageModel;
   readonly spec: ProviderSpec;
   readonly modelId: string;
+  readonly ref: ModelRef;
+  readonly providerSearch: boolean;
   /**
    * Set when a routing policy chose a different model than the request asked
    * for, so R27.5's "name the original, the fallback, and the reason" has
@@ -326,13 +411,16 @@ export function resolveModel(request: {
   readonly apiKeys?: Readonly<Record<string, string | null | undefined>>;
   /** Shared policy-wrapped transport for every candidate provider. */
   readonly fetch?: typeof globalThis.fetch;
+  /** Candidate-specific transport keeps local model identity pinned through routing. */
+  readonly fetchForModel?: (model: ModelRef) => typeof globalThis.fetch;
 }): ResolvedModel {
   const candidates = routingChainFor(request.model, request.policy);
   let lastUnavailable: HttpError | null = null;
 
   for (const candidate of candidates) {
     if (request.policy?.available?.[modelRefKey(candidate)] === false) continue;
-    const spec = providerSpec(candidate.provider);
+    const spec = providerSpecFor(candidate);
+    const endpoint = spec.local ? null : cloudProviderEndpoint(candidate);
     const apiKey =
       candidate.provider === request.model.provider
         ? request.apiKey
@@ -343,7 +431,7 @@ export function resolveModel(request: {
         400,
         envelope(
           ErrorCode.NO_KEY_CONFIGURED,
-          `${spec.label} needs an API key before it can be used. Add one in Settings.`,
+          `${spec.label} needs an API key for this endpoint. Add one in Settings.`,
         ),
       );
       // The explicitly requested model keeps the original immediate refusal.
@@ -352,17 +440,27 @@ export function resolveModel(request: {
     }
 
     try {
-      const model = spec.resolve({
+      const transport = request.fetchForModel?.(candidate) ?? request.fetch;
+      const shipped = endpoint === builtinProviderEndpoint(spec.id);
+      const google = spec.id === "google-ai-studio";
+      const adapter = google && !shipped ? openAICompatibleSpec(spec.id, spec.label) : spec;
+      const baseUrl = google && shipped ? endpoint?.replace(/\/openai$/u, "") : endpoint;
+      const fetch = baseUrl == null
+        ? transport
+        : fetchWithinEndpoint(baseUrl, transport ?? globalThis.fetch);
+      const model = adapter.resolve({
         apiKey,
         modelId: candidate.modelId,
-        baseUrl: candidate.baseUrl ?? null,
-        ...(request.fetch === undefined ? {} : { fetch: request.fetch }),
+        baseUrl: baseUrl ?? candidate.baseUrl ?? null,
+        ...(fetch === undefined ? {} : { fetch }),
       });
 
       return {
         model,
         spec,
         modelId: candidate.modelId,
+        ref: endpoint === null ? candidate : { ...candidate, baseUrl: endpoint },
+        providerSearch: shipped && spec.capabilities.search,
         substitutedFor:
           modelRefKey(candidate) === modelRefKey(request.model)
             ? null

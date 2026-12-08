@@ -11,6 +11,7 @@ function makeSession(id: string): Session {
     id,
     title: `session ${id}`,
     status: "active",
+    pinned: false,
     workspace_root: "/tmp",
     provider: null,
     model: null,

@@ -5,7 +5,9 @@ import {
   loadMcpServers,
   mergeMcpServers,
   parseMcpConfig,
-} from "@/lib/mcp-config";
+/* The parser's own package: `lib/mcp-config.ts` was a re-export barrel with no callers and has been
+   deleted, so these name the module that owns the behaviour. */
+} from "@zoc-studio/agent-runtime/mcp/config";
 
 describe("detectTransport", () => {
   it("uses explicit type/transport first", () => {

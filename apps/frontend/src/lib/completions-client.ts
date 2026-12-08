@@ -28,6 +28,7 @@
  */
 
 import { resolveActiveModelRequestContext } from "./active-model-context";
+import { builtinProviderEndpoint, normalizeProviderEndpoint } from "@zoc-studio/shared-types/provider-endpoints";
 import { resolveRuntimeEndpoint, runtimeAuthHeaders } from "./runtime-endpoint";
 
 export interface CompletionRequestBody {
@@ -87,7 +88,12 @@ export async function streamCompletion(
   } catch {
     return; // no runtime/model context → quiet (R16.3)
   }
-  if (signal.aborted) return;
+  const { provider, baseUrl } = modelContext;
+  if (
+    signal.aborted ||
+    (provider !== null && provider !== "local-llamacpp" && baseUrl !== null &&
+      normalizeProviderEndpoint(baseUrl) !== builtinProviderEndpoint(provider))
+  ) return;
 
   let res: Response;
   try {
@@ -98,8 +104,8 @@ export async function streamCompletion(
         Accept: "text/event-stream",
         ...runtimeAuthHeaders(runtime),
       },
-      // Named field by field rather than spread: the runtime's schema is closed, and `apiKey` and
-      // `baseUrl` must not travel (R7.8).
+      // Credentials stay in the vault. A supervised local endpoint pins the
+      // selected resident model; cloud endpoint overrides are not accepted.
       body: JSON.stringify({
         prefix: body.prefix,
         suffix: body.suffix,
@@ -107,6 +113,9 @@ export async function streamCompletion(
         filePath: body.filePath,
         provider: modelContext.provider,
         model: modelContext.model,
+        ...(modelContext.provider === "local-llamacpp" && modelContext.baseUrl
+          ? { baseUrl: modelContext.baseUrl }
+          : {}),
       }),
       signal,
     });

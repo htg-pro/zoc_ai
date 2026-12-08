@@ -65,6 +65,7 @@ const ROLES = new Set(["user", "assistant", "system", "tool"]);
 
 /** Session id → the stored transcript, as the raw JSON text on disk. */
 const disk = new Map<string, string>();
+const revisions = new Map<string, number>();
 
 function normalise(record: unknown): Record<string, unknown> {
   if (typeof record !== "object" || record === null) throw new Error("not an object");
@@ -105,18 +106,37 @@ function json(body: unknown, status = 200): Response {
 }
 
 function fakeServices(url: string, init: RequestInit = {}): Promise<Response> {
-  const match = /\/v1\/sessions\/([^/]+)\/messages$/.exec(url);
+  const match = /\/v1\/sessions\/([^/]+)\/(messages|transcript(?:\/operations)?)$/.exec(url);
   if (match === null) return Promise.resolve(json({ detail: "not found" }, 404));
   const sessionId = decodeURIComponent(match[1]!);
   const method = init.method ?? "GET";
+  const revision = disk.has(sessionId) ? revisions.get(sessionId) ?? 0 : 0;
+  const snapshot = () => ({ schemaVersion: 1, revision: revisions.get(sessionId) ?? 0, messages: readable(disk.get(sessionId)), draft: null, runJournal: [], checkpoints: [], updatedAt: "2026-11-22T00:00:00Z", recovery: null });
+  if (match[2] === "transcript" && method === "GET") return Promise.resolve(json({ ...snapshot(), revision }));
+  if (match[2] === "transcript/operations" && method === "POST") {
+    const change = JSON.parse(String(init.body)) as { expectedRevision: number; operations: { type: string; message: unknown }[] };
+    if (change.expectedRevision !== revision) return Promise.resolve(json({ detail: { code: "transcript_revision_conflict" } }, 409));
+    const records = readable(disk.get(sessionId));
+    try {
+      for (const operation of change.operations) {
+        if (operation.type !== "append-message") throw new Error("unexpected operation");
+        const record = normalise(operation.message);
+        const index = records.findIndex((item) => (item as { id?: unknown }).id === record.id);
+        if (index < 0) records.push(record); else records[index] = record;
+      }
+    } catch (error) { return Promise.resolve(json({ detail: String(error) }, 422)); }
+    disk.set(sessionId, JSON.stringify(records)); revisions.set(sessionId, revision + 1);
+    return Promise.resolve(json(snapshot()));
+  }
 
   if (method === "GET") {
     return Promise.resolve(json({ messages: readable(disk.get(sessionId)) }));
   }
 
-  const body = JSON.parse(String(init.body)) as { messages?: unknown[]; message?: unknown };
+  const body = JSON.parse(String(init.body)) as { messages?: unknown[]; message?: unknown; expectedRevision?: number };
 
   if (method === "PUT") {
+    if (body.expectedRevision !== revision) return Promise.resolve(json({ detail: { code: "transcript_revision_conflict" } }, 409));
     let records: Record<string, unknown>[];
     try {
       records = (body.messages ?? []).map(normalise);
@@ -125,7 +145,7 @@ function fakeServices(url: string, init: RequestInit = {}): Promise<Response> {
       // transcript in place rather than half-replaced.
       return Promise.resolve(json({ detail: String(error) }, 422));
     }
-    disk.set(sessionId, JSON.stringify(records));
+    disk.set(sessionId, JSON.stringify(records)); revisions.set(sessionId, revision + 1);
     return Promise.resolve(json({ messages: readable(disk.get(sessionId)) }));
   }
 
@@ -149,6 +169,11 @@ function fakeServices(url: string, init: RequestInit = {}): Promise<Response> {
 
 function client(): WorkspaceServicesClient {
   return makeWorkspaceServicesClient(8712);
+}
+
+async function writeMessages(id: string, messages: readonly unknown[]): Promise<void> {
+  const service = client();
+  await service.replaceMessages(id, messages, (await service.getTranscript(id)).revision);
 }
 
 // ── The transcript generator ──────────────────────────────────────────────
@@ -350,7 +375,7 @@ describe("Feature: zoc-agent-chat-rebuild, Property 37: transcript persistence r
       fc.asyncProperty(transcript, async ({ sessionId, messages }) => {
         disk.clear();
 
-        await client().replaceMessages(sessionId, messages);
+        await writeMessages(sessionId, messages);
 
         // The restart: nothing but the stored bytes survives.
         resetWorkspaceServicesClient();
@@ -379,7 +404,7 @@ describe("Feature: zoc-agent-chat-rebuild, Property 37: transcript persistence r
         disk.clear();
         const expected = wireParts.filter((part) => part.type === "diff");
 
-        await client().replaceMessages(sessionId, messages);
+        await writeMessages(sessionId, messages);
         resetWorkspaceServicesClient();
         const restored = restoreTranscript(await client().listMessages(sessionId));
 
@@ -406,7 +431,7 @@ describe("Feature: zoc-agent-chat-rebuild, Property 37: transcript persistence r
           .flatMap((message) => message.parts as readonly unknown[])
           .filter((part) => String((part as { type?: string }).type).startsWith("tool-"));
 
-        await client().replaceMessages(sessionId, messages);
+        await writeMessages(sessionId, messages);
         resetWorkspaceServicesClient();
         const restored = restoreTranscript(await client().listMessages(sessionId));
 
@@ -431,10 +456,10 @@ describe("Feature: zoc-agent-chat-rebuild, Property 37: what persistence must no
         fc.pre(first.sessionId !== second.sessionId);
         disk.clear();
 
-        await client().replaceMessages(first.sessionId, first.messages);
+        await writeMessages(first.sessionId, first.messages);
         const before = disk.get(first.sessionId);
 
-        await client().replaceMessages(second.sessionId, second.messages);
+        await writeMessages(second.sessionId, second.messages);
         await client().postMessage(second.sessionId, second.messages[0]);
 
         expect(disk.get(first.sessionId)).toBe(before);
@@ -458,7 +483,7 @@ describe("Feature: zoc-agent-chat-rebuild, Property 37: what persistence must no
     const fixture = await fc.sample(transcript, 1)[0]!;
 
     await client().postMessage(fixture.sessionId, fixture.messages[0]);
-    await client().replaceMessages(fixture.sessionId, fixture.messages);
+    await writeMessages(fixture.sessionId, fixture.messages);
     const restored = restoreTranscript(await client().listMessages(fixture.sessionId));
 
     // The renderer's user turn and the runtime's copy of it are one message. Two
@@ -470,7 +495,7 @@ describe("Feature: zoc-agent-chat-rebuild, Property 37: what persistence must no
 
   it("drops an unrenderable record and counts it, rather than failing the transcript", async () => {
     const fixture = await fc.sample(transcript, 1)[0]!;
-    await client().replaceMessages(fixture.sessionId, fixture.messages);
+    await writeMessages(fixture.sessionId, fixture.messages);
 
     // A hand edit, a bad merge, a partial write: the file is on the user's disk.
     const stored = JSON.parse(disk.get(fixture.sessionId) ?? "[]") as unknown[];

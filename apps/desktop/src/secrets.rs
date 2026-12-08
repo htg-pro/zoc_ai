@@ -34,6 +34,13 @@ use zeroize::Zeroizing;
 const SERVICE: &str = "ai.zoc.studio";
 const MASTER_KEY_NAME: &str = "vault.master";
 const MASTER_SECRET_BYTES: usize = 32;
+static VAULT_MUTATION: Mutex<()> = Mutex::new(());
+type VaultEntries = HashMap<String, Zeroizing<String>>;
+
+struct OpenVault {
+    master: Zeroizing<Vec<u8>>,
+    entries: VaultEntries,
+}
 
 // ── Vault file format (R14.6) ─────────────────────────────────────────────
 //
@@ -123,6 +130,11 @@ pub const STATUS_EVENT: &str = "secrets://status";
 
 /// The one thing an unauthenticated caller of `runtime_secret_get` learns.
 const UNAUTHORIZED: &str = "unauthorized";
+pub(crate) const GITHUB_PR_CREDENTIAL: &str = "native.github.pull-request";
+
+pub(crate) fn shared_credential_key(key: &str) -> bool {
+    !key.trim().eq_ignore_ascii_case(GITHUB_PR_CREDENTIAL)
+}
 
 // ── Errors ────────────────────────────────────────────────────────────────
 
@@ -337,10 +349,8 @@ fn parse_header(bytes: &[u8]) -> Result<VaultHeader, VaultError> {
     let p = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     // Checked before the salt is even read, so no derivation is attempted at a
     // memory or time cost this file chose.
-    if m_kib < ARGON2_MIN_M_KIB
-        || m_kib > ARGON2_MAX_M_KIB
-        || t < ARGON2_MIN_T
-        || t > ARGON2_MAX_T
+    if !(ARGON2_MIN_M_KIB..=ARGON2_MAX_M_KIB).contains(&m_kib)
+        || !(ARGON2_MIN_T..=ARGON2_MAX_T).contains(&t)
         || p != ARGON2_P
     {
         return Err(VaultError::UnacceptableKdfParams);
@@ -368,10 +378,7 @@ fn parse_header(bytes: &[u8]) -> Result<VaultHeader, VaultError> {
     })
 }
 
-fn read_vault(
-    path: &std::path::Path,
-    master: &[u8],
-) -> Result<HashMap<String, Zeroizing<String>>, VaultError> {
+fn read_vault(path: &std::path::Path, master: &[u8]) -> Result<VaultEntries, VaultError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
@@ -409,7 +416,7 @@ fn read_vault(
 fn write_vault(
     path: &std::path::Path,
     master: &[u8],
-    entries: &HashMap<String, Zeroizing<String>>,
+    entries: &VaultEntries,
 ) -> Result<(), VaultError> {
     let plain: HashMap<&str, &str> = entries
         .iter()
@@ -499,7 +506,7 @@ pub struct SecretVault {
     store: Box<dyn KeyStore>,
     backend: Mutex<SecretBackend>,
     reason: Mutex<Option<String>>,
-    /// Tier 2's file key material, resolved once at boot.
+    /// Tier 2's file key material, cached when the system service returns it.
     master: Mutex<Option<Zeroizing<Vec<u8>>>>,
     /// Tier 3. Zeroised on drop; nothing here reaches disk (R14.7).
     degraded: Mutex<HashMap<String, Zeroizing<String>>>,
@@ -579,10 +586,12 @@ impl SecretVault {
     }
 
     fn resolve_master(&self) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        if let Ok(Some(existing)) = self.store.get(MASTER_KEY_NAME) {
-            if let Some(bytes) = decode_master(&existing) {
-                return Ok(bytes);
-            }
+        let _mutation = VAULT_MUTATION.lock();
+        if let Some(master) = self.available_master()? {
+            return Ok(master);
+        }
+        if self.vault_exists()? {
+            return Err(VaultError::NoMaster);
         }
         let fresh = random_bytes(MASTER_SECRET_BYTES)?;
         let encoded = encode_master(&fresh);
@@ -592,6 +601,65 @@ impl SecretVault {
         keychain_set_verified(self.store.as_ref(), MASTER_KEY_NAME, &encoded)
             .map_err(|_| VaultError::NoMaster)?;
         Ok(fresh)
+    }
+
+    fn available_master(&self) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+        if let Some(master) = self.master.lock().clone() {
+            return Ok(Some(master));
+        }
+        let Some(encoded) = self
+            .store
+            .get(MASTER_KEY_NAME)
+            .map_err(|_| VaultError::NoMaster)?
+        else {
+            return Ok(None);
+        };
+        let master = decode_master(&Zeroizing::new(encoded)).ok_or(VaultError::NoMaster)?;
+        *self.master.lock() = Some(master.clone());
+        Ok(Some(master))
+    }
+
+    fn vault_exists(&self) -> Result<bool, VaultError> {
+        match self.path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err(VaultError::Io),
+        }
+    }
+
+    fn open_vault(&self, create: bool) -> Result<Option<OpenVault>, VaultError> {
+        let exists = self.vault_exists()?;
+        if !exists && !create {
+            return Ok(None);
+        }
+        let master = match self.available_master() {
+            Ok(Some(master)) => master,
+            _ if exists => return Err(VaultError::NoMaster),
+            _ => return Ok(None),
+        };
+        // An unreadable existing vault must never turn into an empty one.
+        let entries = read_vault(&self.path, &master)?;
+        Ok(Some(OpenVault { master, entries }))
+    }
+
+    fn change_vault(&self, key: &str, value: Option<&str>) -> Result<bool, VaultError> {
+        // Serialize the encrypted file's read, mutation and replacement. The
+        // status callbacks run after this guard has been released.
+        let _mutation = VAULT_MUTATION.lock();
+        let Some(OpenVault {
+            master,
+            mut entries,
+        }) = self.open_vault(value.is_some())?
+        else {
+            return Ok(false);
+        };
+        if let Some(value) = value {
+            entries.insert(key.to_owned(), Zeroizing::new(value.to_owned()));
+        } else if entries.remove(key).is_none() {
+            return Ok(false);
+        }
+        write_vault(&self.path, &master, &entries)?;
+        Ok(true)
     }
 
     pub fn backend(&self) -> SecretBackend {
@@ -683,38 +751,18 @@ impl SecretVault {
             Err(err) => err,
         };
 
-        // Hoisted out of the `if let` so the guard is released here rather than
-        // at the end of the branch: the branch now publishes a status event, and
-        // running a subscriber's callback while holding a vault lock is a
-        // deadlock waiting for a subscriber that asks the vault a question.
-        let master = self.master.lock().clone();
-        if let Some(master) = master {
-            // A vault that exists but will not open is not written over. Merging
-            // into an empty map instead — which is what a `unwrap_or_default()`
-            // here would do — replaces every other stored key with the one being
-            // saved and destroys the evidence of whatever modified the file. A
-            // tampered vault fails closed on the write path too (R14.6).
-            //
-            // A *missing* file is not that case: `read_vault` reports it as an
-            // empty vault, so the first save still works.
-            let mut entries = match read_vault(&self.path, &master) {
-                Ok(entries) => entries,
-                Err(err) => return Err(err.to_string()),
-            };
-            entries.insert(key.to_string(), Zeroizing::new(value.to_string()));
-            match write_vault(&self.path, &master, &entries) {
-                Ok(()) => {
-                    self.note_backend(
-                        SecretBackend::Vault,
-                        Some(describe_keychain_failure(&failure, SecretBackend::Vault)),
-                    );
-                    return Ok(SecretWriteResult {
-                        backend: SecretBackend::Vault,
-                        durable: true,
-                    });
-                }
-                Err(err) => return Err(err.to_string()),
-            }
+        if self
+            .change_vault(key, Some(value))
+            .map_err(|error| error.to_string())?
+        {
+            self.note_backend(
+                SecretBackend::Vault,
+                Some(describe_keychain_failure(&failure, SecretBackend::Vault)),
+            );
+            return Ok(SecretWriteResult {
+                backend: SecretBackend::Vault,
+                durable: true,
+            });
         }
 
         self.degraded
@@ -742,11 +790,9 @@ impl SecretVault {
                 return Some(Zeroizing::new(value));
             }
         }
-        if let Some(master) = self.master.lock().clone() {
-            if let Ok(entries) = read_vault(&self.path, &master) {
-                if let Some(value) = entries.get(key) {
-                    return Some(value.clone());
-                }
+        if let Ok(Some(OpenVault { mut entries, .. })) = self.open_vault(false) {
+            if let Some(value) = entries.remove(key) {
+                return Some(value);
             }
         }
         self.degraded.lock().get(key).cloned()
@@ -763,36 +809,17 @@ impl SecretVault {
     /// reappears the moment the keychain misses, and a user who cleared a
     /// credential is entitled to have it stay cleared.
     pub fn clear(&self, key: &str) -> Result<(), String> {
-        let mut first_error: Option<String> = None;
-
-        if let Err(err) = self.store.delete(key) {
-            first_error = Some(err.to_string());
-        }
-
-        if let Some(master) = self.master.lock().clone() {
-            match read_vault(&self.path, &master) {
-                Ok(mut entries) => {
-                    if entries.remove(key).is_some() {
-                        if let Err(err) = write_vault(&self.path, &master, &entries) {
-                            first_error = first_error.or(Some(err.to_string()));
-                        }
-                    }
-                }
-                // Recorded rather than swallowed, and the file is left alone for
-                // the same reason `set` leaves it alone. A key inside a vault
-                // that will not open cannot resurface, which is why the closing
-                // match can still report success.
-                Err(err) => first_error = first_error.or(Some(err.to_string())),
-            }
-        }
-
+        let vault = self.change_vault(key, None);
+        let keychain = self.store.delete(key);
         self.degraded.lock().remove(key);
 
-        match first_error {
-            // A keychain that has no entry to delete is not a failure to clear.
-            Some(_) if !self.has(key) => Ok(()),
-            Some(err) => Err(err),
-            None => Ok(()),
+        // A temporarily unreadable copy can resurface after service recovery.
+        // Disclose incomplete removal even when this process cannot read it.
+        vault.map_err(|error| error.to_string())?;
+        match keychain {
+            Ok(()) => Ok(()),
+            Err(_) if matches!(self.store.get(key), Ok(None)) => Ok(()),
+            Err(error) => Err(error.to_string()),
         }
     }
 }
@@ -854,10 +881,10 @@ fn decode_master(text: &str) -> Option<Zeroizing<Vec<u8>>> {
         return None;
     }
     let mut out = Zeroizing::new(Vec::with_capacity(MASTER_SECRET_BYTES));
-    let chars: Vec<char> = text.chars().collect();
-    for pair in chars.chunks(2) {
-        let hex: String = pair.iter().collect();
-        out.push(u8::from_str_radix(&hex, 16).ok()?);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let high = char::from(pair[0]).to_digit(16)? as u8;
+        let low = char::from(pair[1]).to_digit(16)? as u8;
+        out.push((high << 4) | low);
     }
     Some(out)
 }
@@ -876,6 +903,9 @@ pub fn secret_get(
     key: String,
     state: tauri::State<'_, Arc<SecretVault>>,
 ) -> Result<Option<String>, String> {
+    if !shared_credential_key(&key) {
+        return Err(UNAUTHORIZED.into());
+    }
     Ok(state.get(&key).map(|v| v.to_string()))
 }
 
@@ -885,18 +915,24 @@ pub fn secret_set(
     value: String,
     state: tauri::State<'_, Arc<SecretVault>>,
 ) -> Result<SecretWriteResult, String> {
+    if !shared_credential_key(&key) {
+        return Err(UNAUTHORIZED.into());
+    }
     state.set(&key, &value)
 }
 
 #[tauri::command]
 pub fn secret_clear(key: String, state: tauri::State<'_, Arc<SecretVault>>) -> Result<(), String> {
+    if !shared_credential_key(&key) {
+        return Err(UNAUTHORIZED.into());
+    }
     state.clear(&key)
 }
 
 /// What replaces `secret_get` for the renderer (R14.2).
 #[tauri::command]
 pub fn secret_has(key: String, state: tauri::State<'_, Arc<SecretVault>>) -> bool {
-    state.has(&key)
+    shared_credential_key(&key) && state.has(&key)
 }
 
 /// The query half of the R14.8 signal. The push half is `secrets://status`,
@@ -940,13 +976,17 @@ fn runtime_secret_lookup(
 ) -> Result<Option<String>, String> {
     // Refused before the vault is touched, so a wrong token cannot even produce
     // a timing signal about whether the key exists.
-    if !runtime.token_matches(token) {
+    if !runtime.token_matches(token) || !shared_credential_key(key) {
         // No detail about why, and no echo of the key name: a caller that guessed
         // wrong learns only that it was wrong.
         return Err(UNAUTHORIZED.to_string());
     }
     Ok(vault.get(key).map(|v| v.to_string()))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "secrets_linux_fixture.rs"]
+mod linux_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -1193,6 +1233,112 @@ mod tests {
                 home.join(".zoc-studio").join("secrets.vault").exists(),
                 "tier 2 must have written the encrypted vault"
             );
+        });
+    }
+
+    #[test]
+    fn a_healthy_keychain_reopens_and_can_clear_an_older_encrypted_vault() {
+        with_temp_home(|home| {
+            let entries = Arc::new(Mutex::new(HashMap::new()));
+            let old = SecretVault::new(Box::new(SessionKeyStore::new(
+                entries.clone(),
+                &[MASTER_KEY_NAME],
+            )));
+            old.set("provider.keep", "retained").unwrap();
+            old.set("provider.clear", "removed").unwrap();
+            drop(old);
+            let path = home.join(".zoc-studio/secrets.vault");
+            let before = std::fs::read(&path).unwrap();
+            let reopen = || {
+                SecretVault::new(Box::new(GoodKeyStore {
+                    entries: entries.clone(),
+                }))
+            };
+
+            let restarted = reopen();
+            assert_eq!(restarted.backend(), SecretBackend::Keychain);
+            assert_eq!(restarted.get("provider.keep").unwrap().as_str(), "retained");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            drop(restarted);
+
+            // Clear before any fallback read has discovered the vault master.
+            reopen().clear("provider.clear").unwrap();
+            let restarted = reopen();
+            assert!(!restarted.has("provider.clear"));
+            assert_eq!(restarted.get("provider.keep").unwrap().as_str(), "retained");
+        });
+    }
+
+    #[test]
+    fn missing_or_invalid_master_does_not_replace_an_existing_vault() {
+        with_temp_home(|home| {
+            let entries = Arc::new(Mutex::new(HashMap::new()));
+            let reopen = || {
+                SecretVault::new(Box::new(SessionKeyStore::new(
+                    entries.clone(),
+                    &[MASTER_KEY_NAME],
+                )))
+            };
+            reopen().set("provider.old", "retained").unwrap();
+            let master = entries.lock().remove(MASTER_KEY_NAME).unwrap();
+            let path = home.join(".zoc-studio/secrets.vault");
+            let before = std::fs::read(&path).unwrap();
+            for unavailable in [None, Some("invalid-master")] {
+                if let Some(value) = unavailable {
+                    entries.lock().insert(MASTER_KEY_NAME.into(), value.into());
+                }
+                let restarted = reopen();
+                assert_eq!(restarted.backend(), SecretBackend::Degraded);
+                assert!(restarted.clear("provider.old").is_err());
+                assert!(restarted.set("provider.new", "replacement").is_err());
+                assert_eq!(
+                    entries.lock().get(MASTER_KEY_NAME).map(String::as_str),
+                    unavailable
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+
+                // The same process can rediscover the existing master once the
+                // system service makes it readable again.
+                entries
+                    .lock()
+                    .insert(MASTER_KEY_NAME.into(), master.clone());
+                assert_eq!(restarted.get("provider.old").unwrap().as_str(), "retained");
+                entries.lock().remove(MASTER_KEY_NAME);
+            }
+        });
+    }
+
+    #[test]
+    fn simultaneous_vault_changes_preserve_the_other_credentials() {
+        with_temp_home(|_| {
+            let entries = Arc::new(Mutex::new(HashMap::new()));
+            let reopen = || {
+                SecretVault::new(Box::new(SessionKeyStore::new(
+                    entries.clone(),
+                    &[MASTER_KEY_NAME],
+                )))
+            };
+            let vault = reopen();
+            vault.set("provider.remove", "seed").unwrap();
+            vault.set("provider.keep", "seed").unwrap();
+            let barrier = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                for key in ["provider.first", "provider.second"] {
+                    let vault = &vault;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        assert!(vault.set(key, key).unwrap().durable);
+                    });
+                }
+                barrier.wait();
+                vault.clear("provider.remove").unwrap();
+            });
+            let restarted = reopen();
+            assert!(!restarted.has("provider.remove"));
+            for key in ["provider.keep", "provider.first", "provider.second"] {
+                assert!(restarted.has(key), "{key} was lost");
+            }
         });
     }
 
@@ -1479,6 +1625,14 @@ mod tests {
                     .expect("the launch token is admitted"),
                 Some("sk-real".to_string())
             );
+            vault
+                .set(GITHUB_PR_CREDENTIAL, "fixture-native-only")
+                .expect("set");
+            assert_eq!(
+                runtime_secret_lookup(&vault, &runtime, GITHUB_PR_CREDENTIAL, "launch-token")
+                    .expect_err("a native-only token must stay outside the runtime bridge"),
+                UNAUTHORIZED
+            );
             // An unconfigured key is `None`, not an error: "no key" and "not
             // allowed" are different facts and the runtime maps them differently.
             assert_eq!(
@@ -1531,6 +1685,16 @@ mod tests {
         assert!(decode_master(&encoded).is_none());
         let full = vec![7u8; MASTER_SECRET_BYTES];
         assert_eq!(decode_master(&encode_master(&full)).unwrap().to_vec(), full);
+
+        let suffix = "ab".repeat(MASTER_SECRET_BYTES - 1);
+        assert!(decode_master(&format!("+a{suffix}")).is_none());
+        assert!(decode_master(&format!("é{suffix}")).is_none());
+        assert_eq!(
+            decode_master(&"AB".repeat(MASTER_SECRET_BYTES))
+                .unwrap()
+                .as_slice(),
+            &[0xab; MASTER_SECRET_BYTES]
+        );
     }
 
     #[test]

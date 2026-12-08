@@ -44,6 +44,7 @@ const approvalBodySchema = z.discriminatedUnion("kind", [
      */
     selection: z
       .object({
+        proposalId: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
         hunkIds: z.array(z.string().min(1).max(128)).max(512).default([]),
         acceptedFiles: z.array(z.string().min(1).max(1024)).max(64).default([]),
       })

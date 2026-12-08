@@ -43,6 +43,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 from shared_schema.agent_events import AgentEvent, DoneEvent
 from shared_schema.models import (
@@ -59,10 +60,16 @@ from shared_schema.models import (
     TerminalSessionStatus,
     UpdateSessionRequest,
 )
+from shared_schema.persistence_contracts import (
+    LegacyDiaryMigrationReport,
+    LegacyDiaryMigrationRequest,
+    TranscriptOperationsRequest,
+    TranscriptSnapshot,
+)
 from sse_starlette.sse import EventSourceResponse
 from zocai_evolution import EvolutionEngine
 
-from zocai_gateway import hardware_probe, model_runtime
+from zocai_gateway import hardware_probe, model_runtime, run_history
 from zocai_gateway.auth import (
     STATE_SETTINGS_KEY,
     extract_credential,
@@ -70,6 +77,7 @@ from zocai_gateway.auth import (
     require_admission,
 )
 from zocai_gateway.benchmark import BenchmarkStore, ModelBenchmarker
+from zocai_gateway.canonical_compat import CanonicalCompatibility, create_canonical_compat_router
 from zocai_gateway.context.index_store import IndexPersistence
 from zocai_gateway.context.mcp_host.host import MCPHost
 from zocai_gateway.context.mcp_host.registry import McpToolRegistry
@@ -84,13 +92,23 @@ from zocai_gateway.event_bus import (
 )
 from zocai_gateway.file_locks import FileLockRegistry
 from zocai_gateway.fsm import FSM
+from zocai_gateway.knowledge import KnowledgeStore
+from zocai_gateway.legacy_diary import LegacyDiaryMigrationError, migrate_legacy_diary
 from zocai_gateway.memory import reconstruction
 from zocai_gateway.memory.diary_worker import DiaryWorker
 from zocai_gateway.memory.hermes_evolution import HermesEvolution
 from zocai_gateway.memory.matrix import MemoryMatrix
 from zocai_gateway.memory.project_memory import ProjectMemoryStore
 from zocai_gateway.memory.state_wrapper import StateWrapperStore
-from zocai_gateway.mode_router import AgentRunRequest, ExecutionPath, Mode, ModeRouter
+from zocai_gateway.mode_router import (
+    HISTORY_MAX_CHARACTERS,
+    HISTORY_MAX_TURNS,
+    AgentRunRequest,
+    ConversationTurn,
+    ExecutionPath,
+    Mode,
+    ModeRouter,
+)
 from zocai_gateway.net_guard import offline_mode_enabled
 from zocai_gateway.permissions import build_permission_gate, config_from_mapping
 from zocai_gateway.routes.completions import (
@@ -99,8 +117,9 @@ from zocai_gateway.routes.completions import (
     stream_completion_events,
 )
 from zocai_gateway.routes.inline import InlineEditRequest, stream_inline_edit_events
-from zocai_gateway.routes.lsp import proxy_lsp
+from zocai_gateway.routes.knowledge import create_knowledge_router
 from zocai_gateway.routes.mcp import create_mcp_router
+from zocai_gateway.routes.tasks import create_task_router
 from zocai_gateway.run_pipeline import (
     AgentBrain,
     ApplyStrategy,
@@ -114,7 +133,15 @@ from zocai_gateway.security import (
     validate_user_text,
 )
 from zocai_gateway.settings import GatewaySettings
-from zocai_gateway.transcripts import TranscriptRecordError, TranscriptStore
+from zocai_gateway.task_board import TaskBoardStore
+from zocai_gateway.transcripts import (
+    TranscriptCorruptionError,
+    TranscriptMessageConflict,
+    TranscriptOperationConflict,
+    TranscriptRecordError,
+    TranscriptRevisionConflict,
+    TranscriptStore,
+)
 from zocai_gateway.workspace_binder import (
     NoWorkspaceError,
     WorkspaceBinder,
@@ -187,6 +214,7 @@ class RunAccepted(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     run_id: str = Field(alias="runId")
+    session_id: str | None = Field(default=None, alias="sessionId")
     mode: Mode
     accepted: bool = True
 
@@ -200,6 +228,19 @@ class DecisionRequest(BaseModel):
     kind: DecisionKind
     decision: DecisionVerdict
     accepted_paths: list[str] = Field(default_factory=list, alias="acceptedPaths")
+
+
+class InterjectRequest(BaseModel):
+    """Extra words for a run that is already going.
+
+    ``text`` is bounded at the renderer's own composer limit so one POST cannot append a megabyte to a
+    running loop's message history.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    run_id: str = Field(alias="runId")
+    text: str = Field(min_length=1, max_length=10_000)
 
 
 class DecisionAck(BaseModel):
@@ -268,6 +309,7 @@ class TranscriptReplaceRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     messages: list[dict[str, object]] = Field(default_factory=list, max_length=5_000)
+    expected_revision: int | None = Field(default=None, alias="expectedRevision", ge=0, strict=True)
 
 
 class TranscriptAppendRequest(BaseModel):
@@ -276,6 +318,7 @@ class TranscriptAppendRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     message: dict[str, object]
+    expected_revision: int | None = Field(default=None, alias="expectedRevision", ge=0, strict=True)
 
 
 class TranscriptResponse(BaseModel):
@@ -284,6 +327,7 @@ class TranscriptResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     messages: list[dict[str, object]] = Field(default_factory=list)
+    revision: int = Field(default=0, ge=0)
 
 
 class _Run:
@@ -306,6 +350,8 @@ class _Run:
     """
 
     __slots__ = (
+        "_answer_characters",
+        "_answer_parts",
         "_cancelled",
         "_closed",
         "_decision_condition",
@@ -315,6 +361,10 @@ class _Run:
         "_failure_reason",
         "_history",
         "_history_lock",
+        "_interjection_characters",
+        "_interjection_count",
+        "_interjection_lock",
+        "_interjections",
         "_lock",
         "_loop",
         "_put_timeout",
@@ -323,6 +373,7 @@ class _Run:
         "_seq",
         "_subscriber_lock",
         "_subscribers",
+        "_worker_active",
         "decisions",
         "emit_gate",
         "lifecycle",
@@ -330,6 +381,7 @@ class _Run:
         "queue",
         "root",
         "run_id",
+        "session_id",
     )
 
     def __init__(
@@ -339,6 +391,7 @@ class _Run:
         diary: DiaryMirror | None = None,
         *,
         root: Path | None = None,
+        session_id: str | None = None,
         queue_maxsize: int = DEFAULT_SSE_QUEUE_MAXSIZE,
         replay_buffer_size: int = DEFAULT_EVENT_REPLAY_BUFFER,
         put_timeout_seconds: float = DEFAULT_PRODUCER_PUT_TIMEOUT_SECONDS,
@@ -349,10 +402,18 @@ class _Run:
         #: root-less Ask run (R1.7). Recorded here so diagnostics and the run's
         #: driver share one authoritative value rather than recomputing it.
         self.root = root
+        self.session_id = session_id
         self.queue: asyncio.Queue[dict[str, object] | None] = asyncio.Queue(
             maxsize=max(1, queue_maxsize)
         )
         self.decisions: list[DecisionRequest] = []
+        #: User text posted to ``POST /v1/agent/interject`` while the run is alive, waiting for the
+        #: agent loop to read it at its next step. Named for what it is rather than "steering", which
+        #: in this codebase already means the compiled ``.zoc/steering/*.md`` files.
+        self._interjections: list[str] = []
+        self._interjection_count = 0
+        self._interjection_characters = 0
+        self._interjection_lock = threading.Lock()
         self.emit_gate = EmitGate(sink=self._enqueue, diary=diary)
         self._decision_condition = threading.Condition()
         self._decision_cursors: dict[DecisionKind, int] = {
@@ -367,6 +428,9 @@ class _Run:
         self._lock = threading.Lock()
         self._closed = False
         self._cancelled = threading.Event()
+        self._worker_active = False
+        self._answer_parts: list[str] = []
+        self._answer_characters = 0
         self._seq = 0
         self._history: deque[dict[str, object]] = deque(maxlen=max(1, replay_buffer_size))
         self._history_lock = threading.Lock()
@@ -398,6 +462,35 @@ class _Run:
     def is_cancelled(self) -> bool:
         """Whether a client requested cooperative cancellation."""
         return self._cancelled.is_set()
+
+    @property
+    def worker_active(self) -> bool:
+        with self._lock:
+            return self._worker_active
+
+    def set_worker_active(self, active: bool) -> None:
+        with self._lock:
+            self._worker_active = active
+
+    def abort(self, reason: str) -> None:
+        """Signal the worker before reporting a failed timeout/shutdown."""
+        self.record_failure(reason)
+        self._cancelled.set()
+        self.close()
+        with self._decision_condition:
+            self._decision_condition.notify_all()
+
+    def answer_text(self) -> str:
+        with self._lock:
+            return "".join(self._answer_parts)
+
+    def _remember_answer(self, text: str) -> None:
+        with self._lock:
+            remaining = 10_000 - self._answer_characters
+            if remaining > 0:
+                kept = text[:remaining]
+                self._answer_parts.append(kept)
+                self._answer_characters += len(kept)
 
     @property
     def subscriber_count(self) -> int:
@@ -494,6 +587,8 @@ class _Run:
         # and tests all emit through this gate, so this is the only place that
         # sees every contract event for the run.
         event_type = frame.get("type")
+        if event_type == "summary" and isinstance(frame.get("text"), str):
+            self._remember_answer(str(frame["text"]))
         if event_type == "done":
             with self._lock:
                 self._saw_done_event = True
@@ -523,6 +618,7 @@ class _Run:
                 return
             seq = self._seq
             self._seq += 1
+        self._remember_answer(chunk)
         self._put(
             {
                 "type": "token",
@@ -617,6 +713,47 @@ class _Run:
         with self._decision_condition:
             self.decisions.append(req)
             self._decision_condition.notify_all()
+
+    def interject(self, text: str, *, persist: Callable[[str, str], None] | None = None) -> bool:
+        """Queue user text for the running loop to read at its next step.
+
+        ``False`` means the words did not reach a loop, and the caller has to do something else with
+        them (the renderer queues them as the next turn). Two ways that happens: the run has already
+        settled, so there is no next step; or the text is blank, which is not a message.
+
+        Deliberately *not* a decision. A decision is something a blocked producer is waiting for, and
+        an interjection is the opposite — the loop is running, does not know one exists, and picks it up
+        when it comes round. Sharing ``_decision_condition`` would have woken every approval waiter.
+        """
+        message = text.strip()
+        if not message:
+            return False
+        # Hold the close lock through persistence and enqueueing: an accepted
+        # message must survive a concurrent completion and enter the queue once.
+        with self._lock:
+            if self._closed or self.lifecycle.is_terminal:
+                return False
+            if (
+                len(message) > 10_000
+                or self._interjection_count >= HISTORY_MAX_TURNS
+                or self._interjection_characters + len(message) > HISTORY_MAX_CHARACTERS
+            ):
+                return False
+            identifier = f"{self.run_id}:interjection:{self._interjection_count + 1}"
+            if persist is not None:
+                persist(identifier, message)
+            with self._interjection_lock:
+                self._interjections.append(message)
+            self._interjection_count += 1
+            self._interjection_characters += len(message)
+        return True
+
+    def drain_interjections(self) -> list[str]:
+        """Take everything queued since the last call. Cheap, and safe to call every step."""
+        with self._interjection_lock:
+            pending = list(self._interjections)
+            self._interjections.clear()
+        return pending
 
     def wait_for_review_decision(self, timeout: float | None = None) -> DecisionRequest | None:
         """Block until the next unconsumed review decision lands."""
@@ -862,7 +999,7 @@ class RunRegistry:
 
     def active(self) -> list[_Run]:
         """Runs that have not yet closed their stream (§12.3)."""
-        return [run for run in self._runs.values() if not run.is_closed]
+        return [run for run in self._runs.values() if not run.is_closed or run.worker_active]
 
     def active_count(self) -> int:
         return len(self.active())
@@ -878,10 +1015,16 @@ class RunRegistry:
         *,
         root: Path | None = None,
         diary: DiaryMirror | None | object = _REGISTRY_DEFAULT_DIARY,
+        owns_worker: bool = False,
+        session_id: str | None = None,
     ) -> _Run:
         run_id = run_id or uuid.uuid4().hex
         if run_id in self._runs:
             raise ValueError(f"run already exists: {run_id}")
+        if self.at_capacity():
+            raise ValueError("maximum concurrent runs reached")
+        if session_id is not None and any(run.session_id == session_id for run in self.active()):
+            raise ValueError("session already has an active run")
         # A run mirrors to the diary of the workspace it runs in: the caller
         # passes the resolved scope's diary so a rebound run writes to the new
         # workspace's diary (D3). Callers that omit it get the registry default.
@@ -891,10 +1034,12 @@ class RunRegistry:
             path=path,
             diary=resolved_diary,  # type: ignore[arg-type]
             root=root,
+            session_id=session_id,
             queue_maxsize=self._queue_maxsize,
             replay_buffer_size=self._replay_buffer_size,
         )
         self._runs[run_id] = run
+        run.set_worker_active(owns_worker)
         return run
 
     def get(self, run_id: str) -> _Run | None:
@@ -928,20 +1073,48 @@ class SessionRegistry:
         self._sessions: dict[str, Session] = {
             str(session.id): session for session in self._store.load_sessions()
         }
+        self._lock = threading.RLock()
+        self._refresh_changes: set[str] | None = None
 
     @property
     def store(self) -> TranscriptStore:
         return self._store
 
     def list(self) -> list[Session]:
-        return sorted(
-            self._sessions.values(),
-            key=lambda session: session.updated_at,
-            reverse=True,
-        )
+        with self._lock:
+            return sorted(
+                self._sessions.values(),
+                key=lambda session: (session.pinned, session.updated_at),
+                reverse=True,
+            )
+
+    def refresh(self) -> None:
+        """Publish the historical import while preserving newer cache edits."""
+        changes: set[str] = set()
+        with self._lock:
+            self._refresh_changes = changes
+        try:
+            refreshed = {str(session.id): session for session in self._store.load_sessions()}
+            with self._lock:
+                for identifier in changes:
+                    session = self._sessions.get(identifier)
+                    if session is None:
+                        refreshed.pop(identifier, None)
+                    else:
+                        refreshed[identifier] = session
+                self._sessions = refreshed
+        finally:
+            with self._lock:
+                self._refresh_changes = None
+
+    def _remember_session_change(self, session_id: str) -> None:
+        # Called with the cache lock held, after the durable mutation.
+        if self._refresh_changes is not None:
+            self._refresh_changes.add(session_id)
 
     def get(self, session_id: str) -> Session | None:
-        return self._sessions.get(session_id)
+        with self._lock:
+            return self._sessions.get(session_id)
 
     def create(self, req: CreateSessionRequest, *, binder: WorkspaceBinder) -> Session:
         """Create a session bound to the resolved Workspace_Root (R15.1, R15.2).
@@ -964,14 +1137,13 @@ class SessionRegistry:
             provider=req.provider,
             model=req.model,
         )
-        self._sessions[str(session.id)] = session
         self._store.save_session(session)
+        with self._lock:
+            self._sessions[str(session.id)] = session
+            self._remember_session_change(str(session.id))
         return session
 
     def update(self, session_id: str, req: UpdateSessionRequest) -> Session | None:
-        session = self._sessions.get(session_id)
-        if session is None:
-            return None
         update: dict[str, object] = {"updated_at": datetime.now(UTC).replace(tzinfo=None)}
         if req.title is not None:
             update["title"] = req.title
@@ -984,18 +1156,24 @@ class SessionRegistry:
             # archive that survives only in memory un-archives itself on the next
             # launch, which reads to the user as the list forgetting a decision.
             update["status"] = req.status
-        next_session = session.model_copy(update=update)
-        self._sessions[session_id] = next_session
-        self._store.save_session(next_session)
-        return next_session
+        if req.pinned is not None:
+            update["pinned"] = req.pinned
+        with self._lock:
+            next_session = self._store.update_session(session_id, update)
+            if next_session is not None:
+                self._sessions[session_id] = next_session
+                self._remember_session_change(session_id)
+            return next_session
 
     def delete(self, session_id: str) -> bool:
-        removed = self._sessions.pop(session_id, None) is not None
         # The store is asked either way: a row that survived only on disk — an
         # earlier launch's Session this process never loaded — is still the user's
         # to delete.
         deleted = self._store.delete_session(session_id)
-        return removed or deleted
+        with self._lock:
+            removed = self._sessions.pop(session_id, None) is not None
+            self._remember_session_change(session_id)
+            return removed or deleted
 
 
 class TerminalProcess:
@@ -1009,6 +1187,12 @@ class TerminalProcess:
     project.
     """
 
+    # Feature: zoc-agent-chat-rebuild. Drain the child continuously even when
+    # nobody is reading SSE; retain only a bounded tail, with visible loss.
+    OUTPUT_BACKLOG_EVENTS = 256
+    OUTPUT_CHUNK_BYTES = 4096
+    OUTPUT_READER_WAIT_SECONDS = 0.25
+
     def __init__(self, req: SpawnTerminalRequest, *, cwd: str) -> None:
         cmd = req.cmd.strip()
         if not cmd:
@@ -1020,7 +1204,13 @@ class TerminalProcess:
             raise ValueError("terminal working directory does not exist")
         self.cwd = str(resolved_cwd)
         self.session = TerminalSession(cmd=cmd, args=req.args, cwd=self.cwd)
-        self._events: queue.Queue[dict[str, object] | None] = queue.Queue()
+        self._events: queue.Queue[dict[str, object]] = queue.Queue(
+            maxsize=self.OUTPUT_BACKLOG_EVENTS
+        )
+        self._event_condition = threading.Condition()
+        self._dropped_bytes = 0
+        # The final receipt is sticky: a second/later reader also observes exit.
+        self._exit_event: dict[str, object] | None = None
         self._lock = threading.Lock()
         self._fd: int | None = None
         self._pid: int | None = None
@@ -1118,13 +1308,72 @@ class TerminalProcess:
 
     async def events(self) -> AsyncIterator[dict[str, str]]:
         while True:
-            item = await asyncio.to_thread(self._events.get)
+            # A cancelled SSE reader leaves at most a short bounded wait in the
+            # worker pool, rather than an abandoned queue.get thread forever.
+            item = await asyncio.to_thread(self._take_event)
             if item is None:
-                break
+                continue
             yield {
                 "event": str(item.get("type", "message")),
                 "data": json.dumps(item),
             }
+            if item.get("type") == "exit":
+                return
+
+    def _drop_oldest_output(self) -> None:
+        """Called under the condition; output producers never wait for readers."""
+        try:
+            old = self._events.get_nowait()
+        except queue.Empty:
+            return
+        size = old.get("_bytes")
+        if isinstance(size, int):
+            self._dropped_bytes += size
+
+    def _publish_output(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        with self._event_condition:
+            if self._closed:
+                return
+            retained = chunk[-self.OUTPUT_CHUNK_BYTES :]
+            self._dropped_bytes += len(chunk) - len(retained)
+            if self._events.full():
+                self._drop_oldest_output()
+            self._events.put_nowait(
+                {
+                    "type": "data",
+                    "chunk": retained.decode(errors="replace"),
+                    "_bytes": len(retained),
+                }
+            )
+            self._event_condition.notify_all()
+
+    def _take_event(self) -> dict[str, object] | None:
+        with self._event_condition:
+            if self._events.empty() and not self._dropped_bytes and self._exit_event is None:
+                self._event_condition.wait(self.OUTPUT_READER_WAIT_SECONDS)
+            item: dict[str, object] | None
+            try:
+                item = dict(self._events.get_nowait())
+            except queue.Empty:
+                item = dict(self._exit_event) if self._exit_event is not None else None
+            if self._dropped_bytes:
+                count = self._dropped_bytes
+                self._dropped_bytes = 0
+                notice = f"\r\n[Terminal output truncated: {count} bytes dropped from backlog.]\r\n"
+                # Free a retained chunk with each notice so an overwhelmed
+                # reader still makes progress. The final receipt stays sticky.
+                text = str(item.get("chunk", "")) if item and item.get("type") == "data" else ""
+                return {
+                    "type": "data",
+                    "chunk": notice + text,
+                    "truncated": True,
+                    "droppedBytes": count,
+                }
+            if item is not None:
+                item.pop("_bytes", None)
+            return item
 
     def _spawn(self, req: SpawnTerminalRequest) -> None:
         if os.name == "posix":
@@ -1182,7 +1431,7 @@ class TerminalProcess:
                     break
                 if not chunk:
                     break
-                self._events.put({"type": "data", "chunk": chunk.decode(errors="replace")})
+                self._publish_output(chunk)
         finally:
             pid = self._pid
             if pid is not None:
@@ -1206,7 +1455,7 @@ class TerminalProcess:
                 chunk = proc.stdout.read(4096)
                 if not chunk:
                     break
-                self._events.put({"type": "data", "chunk": chunk.decode(errors="replace")})
+                self._publish_output(chunk)
         finally:
             self._finish(proc.wait())
 
@@ -1241,8 +1490,12 @@ class TerminalProcess:
                 "exit_code": exit_code,
             }
         )
-        self._events.put({"type": "exit", "code": exit_code, "reason": reason})
-        self._events.put(None)
+        with self._event_condition:
+            self._exit_event = {"type": "exit", "code": exit_code, "reason": reason}
+            if self._events.full():
+                self._drop_oldest_output()
+            self._events.put_nowait(dict(self._exit_event))
+            self._event_condition.notify_all()
 
 
 class TerminalRegistry:
@@ -1406,7 +1659,12 @@ async def _event_stream(
         # Only forget a closed run after its final viewer drains the terminal
         # sentinel. One viewer disconnecting must not invalidate another's
         # replay/control lookup.
-        if registry is not None and run.is_closed and run.subscriber_count == 0:
+        if (
+            registry is not None
+            and run.is_closed
+            and not run.worker_active
+            and run.subscriber_count == 0
+        ):
             registry.remove(run.run_id)
 
 
@@ -1454,12 +1712,14 @@ def create_app(
     benchmarker: ModelBenchmarker | None = None,
     transcripts: TranscriptStore | None = None,
     workspace_indexer: WorkspaceIndexer | None = None,
+    knowledge_store: KnowledgeStore | None = None,
     drive: bool = True,
     lazy_index: bool = False,
     start_mcp: bool = False,
     mcp_user_config_path: Path | str | None = None,
     model_health_probe: Callable[[str], bool] | None = None,
     offline_policy: Callable[[], bool] | None = None,
+    canonical_runtime: CanonicalCompatibility | None = None,
 ) -> FastAPI:
     """Create and configure the gateway FastAPI application.
 
@@ -1480,9 +1740,8 @@ def create_app(
             initialized under it (R9.1/R9.2), a Diary_Worker mirror and the
             Tier 3 Hermes-Evolution idle loop (R9.7) are started, and runs are
             driven against that workspace.
-        brain: Optional model behavior driving runs; when omitted, the live
-            runtime brain is used and MAP_FILES fails closed if no provider is
-            configured.
+        brain: Optional deterministic Python model behavior for tests. Production
+            inference forwards to the canonical Node runtime when omitted.
         evolution: Optional Layer 5 Evolution_Engine; one is created when
             omitted so verified runs record trajectories (R12).
         benchmarker: Optional local-model benchmark service. Tests may inject
@@ -1553,7 +1812,7 @@ def create_app(
 
     # Layer 5: a single Evolution_Engine records verified-run trajectories (R12).
     engine = evolution if evolution is not None else EvolutionEngine()
-    active_benchmarker = benchmarker or ModelBenchmarker(BenchmarkStore())
+    benchmark_store = benchmarker.store if benchmarker is not None else BenchmarkStore()
     active_workspace_indexer = workspace_indexer or WorkspaceIndexer(
         persistence=IndexPersistence(), lazy=lazy_index
     )
@@ -1567,6 +1826,8 @@ def create_app(
         FS_CHANGED_TOPIC, active_workspace_indexer.handle_fs_changed
     )
     run_tasks: set[asyncio.Task[None]] = set()
+    diary_migration: tuple[Path, asyncio.Task[LegacyDiaryMigrationReport]] | None = None
+    workspace_network_allowlists: dict[str, tuple[str, ...]] = {}
 
     # Part 4 (§4.1): the generic MCP host is now a *per-workspace* resource
     # owned by the WorkspaceScope (D3), not a process singleton. MCP servers are
@@ -1582,6 +1843,9 @@ def create_app(
             workspace_config_path=scope_workspace.root / ".zoc" / "mcp.json",
             registry=McpToolRegistry(),
             offline_policy=resolved_offline_policy,
+            network_allowlist=lambda: workspace_network_allowlists.get(
+                scope_workspace.root_path, ()
+            ),
         )
 
     # The startup workspace's MCP host, configured against its root. Loaded by
@@ -1687,12 +1951,18 @@ def create_app(
             if mcp_policy_task is not None:
                 mcp_policy_task.cancel()
                 await asyncio.gather(mcp_policy_task, return_exceptions=True)
+            # Cancellation of an asyncio task cannot stop its worker thread.
+            # Signal every owned worker first; capacity stays reserved until it exits.
+            for active_run in registry.active():
+                active_run.abort("gateway shutting down")
             for task in tuple(run_tasks):
                 task.cancel()
             unsubscribe_indexer()
             try:
                 if run_tasks:
                     await asyncio.gather(*run_tasks, return_exceptions=True)
+                if diary_migration is not None:
+                    await asyncio.gather(diary_migration[1], return_exceptions=True)
                 await active_workspace_indexer.close()
             finally:
                 # Retire the active WorkspaceScope, which stops its diary +
@@ -1726,6 +1996,46 @@ def create_app(
         max_concurrent_runs=resolved_settings.max_concurrent_runs,
     )
     sessions = SessionRegistry(store=transcripts)
+    compatibility_router = None
+    if brain is None and drive:
+
+        def compatibility_session(req: AgentRunRequest) -> Session:
+            return sessions.create(
+                CreateSessionRequest(
+                    title=req.prompt[:80],
+                    provider=req.provider,
+                    model=req.model,
+                    workspace_root=binder.require().root_path,
+                ),
+                binder=binder,
+            )
+
+        def compatibility_root() -> str | None:
+            workspace = binder.resolve()
+            return workspace.root_path if workspace is not None else None
+
+        compatibility = canonical_runtime or CanonicalCompatibility(
+            store=sessions.store,
+            get_session=sessions.get,
+            create_session=compatibility_session,
+            workspace_root=compatibility_root,
+            offline_policy=resolved_offline_policy,
+        )
+        app.state.canonical_runtime_compatibility = compatibility
+        # Route order is deliberate: unavailable, unknown, or rejected production
+        # requests must never fall through to the injected Python engine below.
+        compatibility_router = create_canonical_compat_router(compatibility)
+        app.include_router(compatibility_router)
+    knowledge = knowledge_store or KnowledgeStore()
+    app.state.knowledge_store = knowledge
+    app.include_router(create_knowledge_router(knowledge, sessions.get))
+    def active_task_root() -> str | None:
+        active = binder.resolve()
+        return active.root_path if active is not None else None
+
+    app.include_router(
+        create_task_router(TaskBoardStore(), sessions.get, sessions.list, active_task_root)
+    )
     # R1.3/R1.8: terminals resolve the current workspace at spawn time and
     # refuse (``NO_WORKSPACE``) when none is bound — ``resolve_terminal_cwd``
     # already returns that for a ``None`` workspace, so no scratch fallback.
@@ -1740,7 +2050,6 @@ def create_app(
     app.state.diary_path = diary_path
     app.state.hermes = hermes
     app.state.evolution = engine
-    app.state.model_benchmarker = active_benchmarker
     app.state.workspace_indexer = active_workspace_indexer
     app.state.event_bus = event_bus
     app.state.state_store = state_store
@@ -1889,28 +2198,15 @@ def create_app(
             active_workspace_indexer.broker.unsubscribe(progress_queue)
 
     @app.websocket("/v1/lsp/{server_name}/ws")
-    async def lsp_proxy(websocket: WebSocket, server_name: str) -> None:
-        """Proxy a Monaco LSP client to an allowlisted stdio language server (§3.1).
-
-        Loopback-only + allowlisted server names + workspace-pinned ``cwd`` keep
-        the subprocess spawn safe; an unauthorized request or an unknown server
-        name is rejected before the language server is launched.
-        """
+    async def retired_lsp_proxy(websocket: WebSocket, server_name: str) -> None:
+        """The former loopback proxy never launches a language server."""
         presented = extract_credential(websocket.headers)
         if not is_request_admitted(resolved_settings, presented):
             await websocket.close(code=1008, reason="unauthorized")
             return
-        # R1.1: a language server is rooted at the current workspace, resolved
-        # at connect time. With no workspace open there is nothing to index, so
-        # the proxy is refused rather than pointed at the install tree.
-        lsp_ws = binder.resolve()
-        if lsp_ws is None:
-            await websocket.close(code=1008, reason="no workspace open")
-            return
-        await proxy_lsp(
-            websocket,
-            server_name,
-            workspace_root=lsp_ws.root,
+        await websocket.accept()
+        await websocket.close(
+            code=1008, reason="Language services require the native desktop editor."
         )
 
     @app.post("/v1/completions", dependencies=[Depends(require_admission)])
@@ -1942,7 +2238,7 @@ def create_app(
     ) -> ModelBenchmarkHistory:
         """Return newest-first benchmark history for one local model."""
         try:
-            return await asyncio.to_thread(active_benchmarker.store.history, model_id)
+            return await asyncio.to_thread(benchmark_store.history, model_id)
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1958,9 +2254,17 @@ def create_app(
     async def run_model_benchmark(
         req: RunModelBenchmarkRequest,
     ) -> ModelBenchmarkRun:
-        """Run the fixed five-prompt suite against the active local model."""
+        """Reserve the legacy benchmark route for an injected test engine."""
+        if benchmarker is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Standalone benchmarks are unavailable. Run a local chat and open "
+                    "its inference receipt to inspect measured performance."
+                ),
+            )
         try:
-            return await asyncio.to_thread(active_benchmarker.run, req)
+            return await asyncio.to_thread(benchmarker.run, req)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1981,6 +2285,72 @@ def create_app(
         """Return known editor-support sessions."""
         return sessions.list()
 
+    def import_diary(root: Path) -> LegacyDiaryMigrationReport:
+        try:
+            report = LegacyDiaryMigrationReport.model_validate(
+                migrate_legacy_diary(root, sessions.store, expected_workspace=root)
+            )
+        except Exception:
+            # A later import or receipt failure must not hide sessions already committed.
+            sessions.refresh()
+            raise
+        if report.sessions:
+            sessions.refresh()
+        return report
+
+    def finish_diary_migration(task: asyncio.Task[LegacyDiaryMigrationReport]) -> None:
+        nonlocal diary_migration
+        if diary_migration is not None and diary_migration[1] is task:
+            diary_migration = None
+        # Both callers may disconnect before the worker fails.
+        if not task.cancelled():
+            task.exception()
+
+    @app.post(
+        "/v1/sessions/migrate-legacy-diary",
+        response_model=LegacyDiaryMigrationReport,
+        dependencies=[Depends(require_admission)],
+    )
+    async def migrate_diary(req: LegacyDiaryMigrationRequest) -> LegacyDiaryMigrationReport:
+        """Copy legacy history without admitting or replaying an agent run."""
+        nonlocal diary_migration
+        try:
+            while True:
+                root = binder.require().root
+                if Path(req.workspace_root).resolve(strict=True) != root:
+                    raise HTTPException(
+                        status_code=409, detail="The workspace changed before migration."
+                    )
+                active = diary_migration
+                if active is None or active[1].done():
+                    migration = asyncio.create_task(asyncio.to_thread(import_diary, root))
+                    diary_migration = (root, migration)
+                    migration.add_done_callback(finish_diary_migration)
+                    break
+                if active[0] == root:
+                    migration = active[1]
+                    break
+                # A different workspace can read its existing sessions while the previous import
+                # finishes. Recheck its selection before admitting another disk worker.
+                await asyncio.gather(asyncio.shield(active[1]), return_exceptions=True)
+            report = await asyncio.shield(migration)
+            if binder.require().root != root:
+                raise HTTPException(
+                    status_code=409, detail="The workspace changed while importing legacy history."
+                )
+            return report
+        except NoWorkspaceError as exc:
+            raise HTTPException(
+                status_code=409, detail="Open a workspace before migrating history."
+            ) from exc
+        except (
+            LegacyDiaryMigrationError,
+            TranscriptRecordError,
+            TranscriptCorruptionError,
+            OSError,
+        ) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post(
         "/v1/sessions",
         response_model=Session,
@@ -1995,6 +2365,10 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=error_body(ErrorCode.NO_WORKSPACE),
+            ) from exc
+        except (OSError, TranscriptCorruptionError) as exc:
+            raise HTTPException(
+                status_code=503, detail="Session metadata could not be saved."
             ) from exc
         try:
             await active_workspace_indexer.open_workspace(str(session.id), session.workspace_root)
@@ -2028,13 +2402,33 @@ def create_app(
     )
     async def update_session(session_id: str, req: UpdateSessionRequest) -> Session:
         """Partially update an editor-support session, including rename."""
-        session = sessions.update(session_id, req)
+        try:
+            session = sessions.update(session_id, req)
+        except (OSError, TranscriptCorruptionError, ValueError) as exc:
+            raise HTTPException(
+                status_code=503, detail="Session metadata could not be saved."
+            ) from exc
         if session is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"unknown session: {session_id}",
             )
         return session
+
+    @app.get(
+        "/v1/sessions/{session_id}/export",
+        dependencies=[Depends(require_admission)],
+    )
+    async def export_session(session_id: str) -> dict[str, object]:
+        try:
+            exported = sessions.store.export_session(session_id)
+        except (OSError, TranscriptCorruptionError, ValueError) as exc:
+            raise HTTPException(
+                status_code=503, detail="Session export could not be read."
+            ) from exc
+        if exported is None:
+            raise HTTPException(status_code=404, detail=f"unknown session: {session_id}")
+        return exported
 
     @app.delete(
         "/v1/sessions/{session_id}",
@@ -2043,7 +2437,11 @@ def create_app(
     )
     async def delete_session(session_id: str) -> None:
         """Delete one editor-support session."""
-        if not sessions.delete(session_id):
+        try:
+            deleted = sessions.delete(session_id)
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Session could not be deleted.") from exc
+        if not deleted:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"unknown session: {session_id}",
@@ -2051,14 +2449,8 @@ def create_app(
 
     # ── Transcript persistence (R15.2, R15.6) ─────────────────────────────
     #
-    # The three routes the design assumed existed. Until they did, the
-    # Agent_Runtime's `loadHistory` port had nothing to read and every Run was
-    # single-turn — the gap its composition root documented rather than hid.
-    #
-    # `PUT` is the runtime's path and `POST` the renderer's, and the split is not
-    # symmetry: `onFinish` hands the runtime the *complete* conversation, so a
-    # replace is the only write that does not double the history, while the
-    # renderer has exactly one message to record and no view of the rest.
+    # Clients use revisioned operation batches to preserve later turns and drafts.
+    # Legacy message routes remain adapters, but never accept a blind replacement.
 
     def _require_session(session_id: str) -> None:
         if sessions.get(session_id) is None:
@@ -2066,6 +2458,77 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"unknown session: {session_id}",
             )
+
+    def _transcript_error(exc: Exception) -> HTTPException:
+        if isinstance(exc, TranscriptRevisionConflict):
+            return HTTPException(
+                status_code=409,
+                detail={
+                    "code": "transcript_revision_conflict",
+                    "expectedRevision": exc.expected,
+                    "actualRevision": exc.actual,
+                },
+            )
+        if isinstance(exc, TranscriptOperationConflict):
+            return HTTPException(
+                status_code=409,
+                detail={
+                    "code": "transcript_operation_conflict",
+                    "message": str(exc),
+                },
+            )
+        if isinstance(exc, TranscriptMessageConflict):
+            return HTTPException(
+                status_code=409,
+                detail={
+                    "code": "transcript_message_conflict",
+                    "message": str(exc),
+                },
+            )
+        if isinstance(exc, (OSError, TranscriptCorruptionError)):
+            logger.exception("durable transcript operation failed", exc_info=exc)
+            return HTTPException(
+                status_code=503,
+                detail={
+                    "code": "transcript_storage_unavailable",
+                    "message": "Transcript storage could not complete this operation. Retry after checking storage.",
+                },
+            )
+        return HTTPException(status_code=422, detail=str(exc))
+
+    @app.get(
+        "/v1/sessions/{session_id}/transcript",
+        response_model=TranscriptSnapshot,
+        dependencies=[Depends(require_admission)],
+    )
+    async def get_session_transcript(session_id: str) -> TranscriptSnapshot:
+        _require_session(session_id)
+        try:
+            return TranscriptSnapshot.model_validate(sessions.store.snapshot(session_id))
+        except (OSError, TranscriptCorruptionError, TranscriptRecordError) as exc:
+            raise _transcript_error(exc) from exc
+
+    @app.post(
+        "/v1/sessions/{session_id}/transcript/operations",
+        response_model=TranscriptSnapshot,
+        dependencies=[Depends(require_admission)],
+    )
+    async def mutate_session_transcript(
+        session_id: str, req: TranscriptOperationsRequest
+    ) -> TranscriptSnapshot:
+        _require_session(session_id)
+        try:
+            stored = sessions.store.apply_operations(
+                session_id,
+                expected_revision=req.expected_revision,
+                operation_id=req.operation_id,
+                operations=[
+                    operation.model_dump(mode="json", by_alias=True) for operation in req.operations
+                ],
+            )
+            return TranscriptSnapshot.model_validate(stored)
+        except (OSError, TranscriptCorruptionError, TranscriptRecordError) as exc:
+            raise _transcript_error(exc) from exc
 
     @app.get(
         "/v1/sessions/{session_id}/messages",
@@ -2075,7 +2538,11 @@ def create_app(
     async def list_session_messages(session_id: str) -> TranscriptResponse:
         """The stored transcript for a Session, oldest first (R15.6)."""
         _require_session(session_id)
-        return TranscriptResponse(messages=sessions.store.list_messages(session_id))
+        try:
+            stored = sessions.store.snapshot(session_id)
+            return TranscriptResponse(messages=stored["messages"], revision=stored["revision"])
+        except (OSError, TranscriptCorruptionError, TranscriptRecordError) as exc:
+            raise _transcript_error(exc) from exc
 
     @app.put(
         "/v1/sessions/{session_id}/messages",
@@ -2087,14 +2554,21 @@ def create_app(
     ) -> TranscriptResponse:
         """Replace the transcript with a completed Run's messages (R15.6)."""
         _require_session(session_id)
-        try:
-            stored = sessions.store.replace_messages(session_id, req.messages)
-        except TranscriptRecordError as exc:
+        if req.expected_revision is None:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=str(exc),
-            ) from exc
-        return TranscriptResponse(messages=stored)
+                status_code=428,
+                detail={
+                    "code": "transcript_revision_required",
+                    "message": "expectedRevision is required for transcript writes.",
+                },
+            )
+        try:
+            stored = sessions.store.replace_messages_at_revision(
+                session_id, req.messages, expected_revision=req.expected_revision
+            )
+        except (OSError, TranscriptCorruptionError, TranscriptRecordError) as exc:
+            raise _transcript_error(exc) from exc
+        return TranscriptResponse(messages=stored["messages"], revision=stored["revision"])
 
     @app.post(
         "/v1/sessions/{session_id}/messages",
@@ -2107,17 +2581,21 @@ def create_app(
     ) -> TranscriptResponse:
         """Append one message, replacing any earlier record with the same id."""
         _require_session(session_id)
-        try:
-            sessions.store.append_message(session_id, req.message)
-        except TranscriptRecordError as exc:
+        if req.expected_revision is None:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=str(exc),
-            ) from exc
-        # The whole transcript rather than the one record: the caller's next read
-        # would be this list anyway, and returning it makes the append's effect on
-        # ordering visible in the same round trip.
-        return TranscriptResponse(messages=sessions.store.list_messages(session_id))
+                status_code=428,
+                detail={
+                    "code": "transcript_revision_required",
+                    "message": "expectedRevision is required for transcript writes.",
+                },
+            )
+        try:
+            stored = sessions.store.append_message_at_revision(
+                session_id, req.message, expected_revision=req.expected_revision
+            )
+        except (OSError, TranscriptCorruptionError, TranscriptRecordError) as exc:
+            raise _transcript_error(exc) from exc
+        return TranscriptResponse(messages=stored["messages"], revision=stored["revision"])
 
     @app.get(
         "/v1/sessions/{session_id}/context/search",
@@ -2410,6 +2888,56 @@ def create_app(
                 detail=error_body(ErrorCode.NO_WORKSPACE),
             ) from exc
         run_root_for_limits = str(run_workspace_root) if run_workspace_root else "no-workspace"
+        permission_config = config_from_mapping(req.permission)
+        if run_workspace_root is not None:
+            workspace_network_allowlists[str(run_workspace_root)] = (
+                permission_config.network_allowlist
+            )
+        if (
+            brain is None
+            and resolved_offline_policy()
+            and not model_runtime.is_local_inference_url(req.base_url)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=error_body(ErrorCode.OFFLINE),
+            )
+
+        # A session identifier is meaningful only inside its original workspace.
+        # Load prior messages before appending this prompt, so it is sent once.
+        if req.session_id is not None:
+            session = sessions.get(req.session_id)
+            if session is None:
+                raise HTTPException(status_code=404, detail="unknown session")
+            if (
+                run_workspace_root is None
+                or Path(session.workspace_root).resolve() != run_workspace_root.resolve()
+            ):
+                raise HTTPException(
+                    status_code=409, detail="session belongs to a different workspace"
+                )
+            records = sessions.store.list_messages(req.session_id)
+            prior: list[ConversationTurn] = []
+            remaining = HISTORY_MAX_CHARACTERS
+            for record in reversed(records):
+                if record.get("role") not in {"user", "assistant"}:
+                    continue
+                text = "\n".join(
+                    str(part["text"])
+                    for part in record.get("parts", [])
+                    if isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                )
+                cleaned = validate_user_text(text[:10_000], field="history").text
+                if not cleaned or len(cleaned) > remaining:
+                    continue
+                prior.append(ConversationTurn(role=record["role"], content=cleaned))
+                remaining -= len(cleaned)
+                if len(prior) >= HISTORY_MAX_TURNS:
+                    break
+            if records:
+                req = req.model_copy(update={"history": list(reversed(prior))})
         # R1.8: a renderer proposing a different directory is worth recording.
         if req.workspace_root and (
             run_workspace_root is None or req.workspace_root != str(run_workspace_root)
@@ -2481,12 +3009,16 @@ def create_app(
         # A root-less Ask run has no scope. The run mirrors to its workspace's
         # diary, so a rebound run writes to the new workspace's diary.
         run_scope = await binder.scope() if run_workspace_root is not None else None
+        if run_scope is not None and isinstance(run_scope.mcp_host, MCPHost):
+            await run_scope.mcp_host.sync_trust_policy(permission_config.trust == "trusted")
         try:
             run = registry.create(
                 path,
                 run_id=req.run_id,
                 root=run_workspace_root,
                 diary=run_scope.diary if run_scope is not None else None,
+                owns_worker=drive,
+                session_id=req.session_id,
             )
         except ValueError as exc:
             raise HTTPException(
@@ -2509,50 +3041,69 @@ def create_app(
         # Injected brains (tests) keep the no-op matcher / single-pass default so
         # their deterministic runs are unchanged.
         live_run = brain is None
-        run_rag_matcher = (
-            default_workspace_rag_matcher(run_workspace_root, lazy=lazy_index)
-            if live_run and run_workspace_root is not None
-            else None
-        )
+        if req.session_id is not None:
+            try:
+                sessions.store.append_message(
+                    req.session_id,
+                    {
+                        "id": f"{run.run_id}:user",
+                        "role": "user",
+                        "parts": [{"type": "text", "text": req.prompt}],
+                    },
+                )
+            except (OSError, TranscriptRecordError) as exc:
+                run.set_worker_active(False)
+                run.abort("could not persist user message")
+                raise HTTPException(
+                    status_code=500, detail="could not persist user message"
+                ) from exc
+        try:
+            run_rag_matcher = (
+                default_workspace_rag_matcher(run_workspace_root, lazy=lazy_index)
+                if live_run and run_workspace_root is not None
+                else None
+            )
+        except Exception as exc:
+            run.set_worker_active(False)
+            run.abort("could not prepare workspace context")
+            raise HTTPException(
+                status_code=500, detail="could not prepare workspace context"
+            ) from exc
         run_apply_strategy = ApplyStrategy.REACT if live_run else ApplyStrategy.SINGLE_PASS
         if drive:
 
             async def drive_run() -> None:
                 mcp_loop = asyncio.get_running_loop()
-                permission_config = config_from_mapping(req.permission)
-                # A root-less Ask run has no workspace to gate writes against or
-                # store project memory under; both are skipped (Ask is read-only).
-                run_permission = (
-                    build_permission_gate(permission_config, str(run_workspace_root))
-                    if run_workspace_root is not None
-                    else None
-                )
-                run_project_memory = (
-                    ProjectMemoryStore(run_workspace_root)
-                    if run_workspace_root is not None
-                    else None
-                )
-                # D3: the run's state store, diary, and hermes come from the
-                # workspace scope, so a rebound run persists to and learns in the
-                # new workspace rather than the one open at process start.
-                run_state_store = run_scope.state_store if run_scope is not None else None
-                run_hermes = run_scope.hermes if run_scope is not None else None
-                run_diary_sink = (
-                    run_scope.diary.append
-                    if run_scope is not None and run_scope.diary is not None
-                    else None
-                )
-                # D3: the MCP host is the run workspace's scoped host, spawned
-                # against that root, so a rebound run's MCP tools run in the new
-                # workspace. ``None`` for a root-less Ask run (MCP needs a root).
-                run_mcp_host: MCPHost | None = None
-                if run_scope is not None and isinstance(run_scope.mcp_host, MCPHost):
-                    run_mcp_host = run_scope.mcp_host
                 run.mark_running()
-                try:
-                    await asyncio.wait_for(
-                        asyncio.to_thread(
-                            execute_run,
+
+                def execute_owned_run() -> object:
+                    try:
+                        # Setup belongs to the worker's ownership boundary too:
+                        # a filesystem failure here must close the run and release
+                        # its slot, just like a pipeline failure.
+                        run_permission = (
+                            build_permission_gate(permission_config, str(run_workspace_root))
+                            if run_workspace_root is not None
+                            else None
+                        )
+                        run_project_memory = (
+                            ProjectMemoryStore(run_workspace_root)
+                            if run_workspace_root is not None
+                            else None
+                        )
+                        run_state_store = run_scope.state_store if run_scope is not None else None
+                        run_hermes = run_scope.hermes if run_scope is not None else None
+                        run_diary_sink = (
+                            run_scope.diary.append
+                            if run_scope is not None and run_scope.diary is not None
+                            else None
+                        )
+                        run_mcp_host = (
+                            run_scope.mcp_host
+                            if run_scope is not None and isinstance(run_scope.mcp_host, MCPHost)
+                            else None
+                        )
+                        return execute_run(
                             req,
                             run.run_id,
                             gate=run.emit_gate,
@@ -2566,6 +3117,12 @@ def create_app(
                             rag_matcher=run_rag_matcher,
                             wait_for_review_decision=run.wait_for_review_decision,
                             wait_for_approval_decision=run.wait_for_approval_decision,
+                            interject_source=run.drain_interjections,
+                            cancellation_error_tag=lambda: (
+                                run_history.CANCELLED_TAG
+                                if run.state is RunState.CANCELLED
+                                else "aborted"
+                            ),
                             workspace_indexer=active_workspace_indexer,
                             index_session_id=run.run_id,
                             apply_strategy=run_apply_strategy,
@@ -2579,7 +3136,50 @@ def create_app(
                             project_memory=run_project_memory,
                             hermes=run_hermes,
                             failure_sink=lambda reason, code: run.record_failure(reason, code=code),
-                        ),
+                        )
+                    except Exception as exc:
+                        run.record_failure(
+                            f"{type(exc).__name__}: {exc}",
+                            code=getattr(exc, "code", ErrorCode.RUN_FAILED),
+                        )
+                        run.close()
+                        raise
+                    finally:
+                        try:
+                            if not run.is_closed:
+                                logger.warning(
+                                    "run %s ended without closing its stream; settling", run.run_id
+                                )
+                                run.record_failure("run ended without a terminal event")
+                                run.close()
+                            if req.session_id is not None and run.state is RunState.COMPLETED:
+                                answer = run.answer_text()
+                                if answer:
+                                    try:
+                                        sessions.store.append_message(
+                                            req.session_id,
+                                            {
+                                                "id": f"{run.run_id}:assistant",
+                                                "role": "assistant",
+                                                "parts": [{"type": "text", "text": answer}],
+                                            },
+                                        )
+                                        sessions.update(req.session_id, UpdateSessionRequest())
+                                    except (OSError, TranscriptRecordError):
+                                        logger.exception(
+                                            "could not persist answer for session %s",
+                                            req.session_id,
+                                        )
+                        finally:
+                            # Save the answer before admitting the next turn in
+                            # this session. Only the synchronous worker releases
+                            # ownership, including after timeout or task cancellation.
+                            run.set_worker_active(False)
+
+                worker = asyncio.create_task(asyncio.to_thread(execute_owned_run))
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(worker),
                         timeout=resolved_settings.run_timeout_seconds,
                     )
                 except TimeoutError:
@@ -2592,10 +3192,14 @@ def create_app(
                         workspace_id_for_logs,
                         resolved_settings.run_timeout_seconds,
                     )
-                    run.record_failure(
-                        f"run exceeded {resolved_settings.run_timeout_seconds:g}s timeout"
-                    )
-                    run.close()
+                    run.abort(f"run exceeded {resolved_settings.run_timeout_seconds:g}s timeout")
+                    # Keep ownership until cooperative cancellation reaches the next
+                    # side-effect boundary. A shield prevents timeout cancelling the task.
+                    with suppress(Exception):
+                        await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    run.abort("gateway shutting down")
+                    raise
                 except Exception as exc:  # pragma: no cover - defensive boundary
                     logger.exception(
                         "run failed run_id=%s mode=%s workspace_id=%s",
@@ -2605,22 +3209,11 @@ def create_app(
                     )
                     run.record_failure(f"{type(exc).__name__}: {exc}")
                     run.close()
-                finally:
-                    # A pipeline that returned without closing (or that died in a
-                    # way the handlers above did not model) must still settle:
-                    # never leave a run non-terminal, because the UI mirrors this
-                    # state as "Running…".
-                    if not run.is_closed:
-                        logger.warning(
-                            "run %s ended without closing its stream; settling", run.run_id
-                        )
-                        run.record_failure("run ended without a terminal event")
-                        run.close()
 
             task = asyncio.create_task(drive_run())
             run_tasks.add(task)
             task.add_done_callback(run_tasks.discard)
-        return RunAccepted(run_id=run.run_id, mode=req.mode)
+        return RunAccepted(run_id=run.run_id, session_id=req.session_id, mode=req.mode)
 
     @app.post(
         "/v1/agent/decision",
@@ -2654,6 +3247,39 @@ def create_app(
                 )
         run.record_decision(req)
         return DecisionAck(run_id=req.run_id, kind=req.kind, decision=req.decision)
+
+    @app.post("/v1/agent/interject", dependencies=[Depends(require_admission)])
+    async def agent_interject(req: InterjectRequest) -> dict[str, object]:
+        """Hand extra words to a run that is already going (§2.3's "Steer the agent").
+
+        Answers ``accepted: false`` rather than raising for a run that has finished or was never
+        tracked: from the renderer's side those are the same situation as a race with completion, and
+        the composer's fallback (queue it, send it as the next turn) is the right answer to all three.
+        A 404 would make the caller print an error for a message it can still deliver.
+        """
+        run = registry.get(req.run_id)
+        if run is None:
+            return {"runId": req.run_id, "accepted": False}
+
+        def persist_interjection(identifier: str, message: str) -> None:
+            if run.session_id is not None:
+                sessions.store.append_message(
+                    run.session_id,
+                    {
+                        "id": identifier,
+                        "role": "user",
+                        "parts": [{"type": "text", "text": message}],
+                    },
+                )
+
+        try:
+            accepted = run.interject(
+                validate_user_text(req.text, field="interjection").text,
+                persist=persist_interjection,
+            )
+        except (OSError, TranscriptRecordError) as exc:
+            raise HTTPException(status_code=500, detail="could not persist interjection") from exc
+        return {"runId": req.run_id, "accepted": accepted}
 
     @app.post(
         "/v1/agent/runs/{run_id}/cancel",
@@ -2769,14 +3395,57 @@ def create_app(
         its feed before resuming live streaming. Returns an empty list when no
         workspace-backed diary is configured.
         """
-        if diary_path is None:
+        current = binder.resolve()
+        if current is None:
             return []
-        if diary_worker is not None:
+        current_path = current.root / ".zocai" / "session_diary.jsonl"
+        if diary_worker is not None and current_path == diary_path:
             diary_worker.wait_until_idle(timeout=5.0)
-        entries = reconstruction.read_diary_entries(diary_path)
+        entries = reconstruction.read_diary_entries(current_path)
         trailing = reconstruction.trailing_entries(entries, run_id)
         return [dict(entry.payload) for entry in trailing]
 
+    @app.get("/v1/agent/runs", dependencies=[Depends(require_admission)])
+    async def agent_runs(
+        limit: int = Query(default=20, ge=1, le=200),
+    ) -> list[dict[str, object]]:
+        """Run history, newest first — the durable list ``/v1/agent/diary`` cannot give.
+
+        ``/v1/agent/diary`` answers "what happened in *this* run" for a renderer
+        rebuilding one feed. This answers "what runs have happened here", which no
+        other route can: ``registry`` forgets a run once it closes and drains, and
+        ``run_state.RunLifecycle`` is in-memory, so after a restart the Session_Diary
+        is the only record left. ``run_history`` folds it by ``runId``.
+
+        Returns an empty list when no workspace-backed diary is configured, which is
+        the same thing a workspace with no runs yet returns — both draw the Overview's
+        "No runs yet" empty state, and neither is an error.
+        """
+        current = binder.resolve()
+        if current is None:
+            return []
+        current_path = current.root / ".zocai" / "session_diary.jsonl"
+        if diary_worker is not None and current_path == diary_path:
+            diary_worker.wait_until_idle(timeout=5.0)
+        return [
+            summary.as_payload()
+            for summary in run_history.read_run_history(current_path, limit=limit)
+        ]
+
+    if compatibility_router is not None:
+        canonical_endpoints = {
+            route.endpoint for route in compatibility_router.routes if isinstance(route, APIRoute)
+        }
+        canonical_paths = {
+            route.path for route in compatibility_router.routes if isinstance(route, APIRoute)
+        }
+        app.router.routes = [
+            route
+            for route in app.router.routes
+            if not isinstance(route, APIRoute)
+            or route.path not in canonical_paths
+            or route.endpoint in canonical_endpoints
+        ]
     return app
 
 

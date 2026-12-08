@@ -16,10 +16,12 @@ use crate::workspace::load_config;
 pub const OFFLINE_ENV: &str = "ZOC_OFFLINE";
 const BLOCKED_CATEGORIES: &[&str] = &[
     "model catalog",
+    "engine registry",
     "cloud providers",
     "MCP",
     "updater",
     "web search",
+    "GitHub pull requests",
 ];
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -118,6 +120,13 @@ impl NetGuard {
             "Offline mode refused outbound access to {host}. Only loopback destinations are allowed."
         ))
     }
+
+    pub fn check_cloud_inference(&self, raw: &str) -> Result<(), String> {
+        if self.enabled() {
+            return Err("Offline mode blocked cloud inference.".into());
+        }
+        self.check_url(raw)
+    }
 }
 
 pub fn loopback_host(host: &str) -> bool {
@@ -144,8 +153,16 @@ pub fn offline_set(
 /// Renderer-facing form of the same central policy used by native clients.
 /// Success carries no data; refusal preserves the reason as the IPC error.
 #[tauri::command]
-pub fn network_check(guard: tauri::State<'_, Arc<NetGuard>>, url: String) -> Result<(), String> {
-    guard.check_url(&url)
+pub fn network_check(
+    guard: tauri::State<'_, Arc<NetGuard>>,
+    url: String,
+    cloud_inference: Option<bool>,
+) -> Result<(), String> {
+    if cloud_inference.unwrap_or(false) {
+        guard.check_cloud_inference(&url)
+    } else {
+        guard.check_url(&url)
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +198,15 @@ mod tests {
             let error = guard.check_url(url).unwrap_err();
             assert!(error.contains("Offline mode refused"), "{error}");
         }
+    }
+
+    #[test]
+    fn offline_cloud_inference_cannot_use_a_loopback_proxy() {
+        let endpoint = "http://127.0.0.1:8080/v1/chat/completions";
+        let offline = NetGuard::from_sources(true, None);
+        assert!(offline.check_cloud_inference(endpoint).is_err());
+        assert!(offline.check_url(endpoint).is_ok());
+        assert!(NetGuard::default().check_cloud_inference(endpoint).is_ok());
     }
 
     #[test]

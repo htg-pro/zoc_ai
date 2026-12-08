@@ -1,4 +1,4 @@
-import { test, expect } from "vitest";
+import { test, expect, vi } from "vitest";
 import fc from "fast-check";
 import {
   createPluginSandbox,
@@ -49,7 +49,12 @@ function makeDeps(overrides: Partial<SandboxDeps> = {}): {
       return w;
     },
     checkTerminalPermission: () => ({ effect: "allow", reason: "" }),
-    runTerminal: async (cmd) => `ran:${cmd}`,
+    runTerminal: async (cmd) => ({
+      exitCode: 0,
+      stdout: `ran:${cmd.command}`,
+      stderr: "",
+      timedOut: false,
+    }),
     editor: { getText: () => "TEXT", setText: () => {}, getSelection: () => "SEL" },
     storage: { get: () => "V", set: () => {} },
     ui: { showMessage: () => {} },
@@ -116,12 +121,12 @@ test("terminal.run runs iff the decision is allow", async () => {
       fc.constantFrom<Effect>("allow", "deny", "prompt"),
       fc.string(),
       async (effect, cmd) => {
-        const runs: string[] = [];
+        const runs: unknown[] = [];
         const { deps } = makeDeps({
           checkTerminalPermission: () => ({ effect, reason: "" }),
           runTerminal: async (c) => {
             runs.push(c);
-            return "out";
+            return { exitCode: 0, stdout: "out", stderr: "", timedOut: false };
           },
         });
         const result = await resolveApiRequest(
@@ -131,13 +136,16 @@ test("terminal.run runs iff the decision is allow", async () => {
             reqId: 1,
             api: "terminal",
             method: "run",
-            args: [cmd],
+            args: [{ command: "test", args: [cmd] }],
           },
           deps,
         );
         if (effect === "allow") {
-          expect(result).toEqual({ ok: true, value: "out" });
-          expect(runs).toEqual([cmd]);
+          expect(result).toEqual({
+            ok: true,
+            value: { exitCode: 0, stdout: "out", stderr: "", timedOut: false },
+          });
+          expect(runs).toEqual([{ command: "test", args: [cmd] }]);
         } else {
           expect(result).toEqual({ ok: false, error: "permission denied" });
           expect(runs).toEqual([]); // never runs when not allowed
@@ -210,7 +218,7 @@ test("register-command and denied terminal are surfaced correctly", async () => 
     reqId: 5,
     api: "terminal",
     method: "run",
-    args: ["ls"],
+    args: [{ command: "ls", args: [] }],
   });
   await flush();
   const responses = w.posted.filter((m) => m.type === "api-response");
@@ -296,4 +304,119 @@ test("worker factory failures are reported without escaping or affecting peers",
   expect(sandbox.running()).toEqual(new Set(["peer"]));
   expect(peer.terminated).toBe(false);
   sandbox.stopAll();
+});
+
+test("canonical adapters receive ask decisions; injected adapters cannot bypass them", async () => {
+  const result = { exitCode: 0, stdout: "done", stderr: "", timedOut: false };
+  const runTerminal = vi.fn(async () => result);
+  const base = makeDeps({
+    checkTerminalPermission: () => ({ effect: "prompt", reason: "ask" }),
+    runTerminal,
+  });
+  const request = {
+    type: "api-request" as const,
+    pluginId: "spoofed",
+    reqId: 1,
+    api: "terminal",
+    method: "run",
+    args: [{ command: "test", args: [] }],
+  };
+  expect(await resolveApiRequest(request, base.deps, "owner")).toMatchObject({ ok: false });
+  expect(runTerminal).not.toHaveBeenCalled();
+  expect(
+    await resolveApiRequest(request, { ...base.deps, terminalApproval: "canonical" }, "owner"),
+  ).toEqual({ ok: true, value: result });
+});
+
+test("duplicate requests revoke the worker and abort its exact pending owner", async () => {
+  let captured: AbortSignal | undefined;
+  const runTerminal = vi.fn(async (_command, owner) => {
+    captured = owner.signal;
+    return new Promise<never>((_resolve, reject) =>
+      owner.signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true }),
+    );
+  });
+  const { deps, created } = makeDeps({ runTerminal });
+  const sandbox = createPluginSandbox(deps);
+  sandbox.load("owner", "code");
+  const worker = created.get("owner")!;
+  const request = {
+    type: "api-request" as const,
+    pluginId: "spoofed",
+    reqId: 1,
+    api: "terminal",
+    method: "run",
+    args: [{ command: "test", args: [] }],
+  };
+  worker.emit(request);
+  worker.emit(request);
+  await flush();
+  expect(runTerminal).toHaveBeenCalledOnce();
+  expect(captured?.aborted).toBe(true);
+  expect(worker.terminated).toBe(true);
+});
+
+test("ordinary handlers expire at30s while active terminal approval retains its bounded owner", async () => {
+  vi.useFakeTimers();
+  try {
+    const { deps, created } = makeDeps({
+      runTerminal: async (_command, owner) =>
+        new Promise<never>((_resolve, reject) =>
+          owner.signal.addEventListener("abort", () => reject(new Error("timeout")), {
+            once: true,
+          }),
+        ),
+    });
+    const sandbox = createPluginSandbox(deps);
+    sandbox.load("ordinary", "code");
+    sandbox.load("terminal", "code");
+    sandbox.invokeCommand("ordinary", "ordinary.hang");
+    sandbox.invokeCommand("terminal", "terminal.run");
+    created.get("terminal")!.emit({
+      type: "api-request",
+      pluginId: "terminal",
+      reqId: 1,
+      api: "terminal",
+      method: "run",
+      args: [{ command: "test", args: [] }],
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(created.get("ordinary")!.terminated).toBe(true);
+    expect(created.get("terminal")!.terminated).toBe(false);
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(created.get("terminal")!.terminated).toBe(true);
+    sandbox.stopAll();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("maximum length plugin identities stay separate from bounded command invocation identities", async () => {
+  const pluginId = "p".repeat(256);
+  const owners: Array<{ pluginId: string; invocationId: string }> = [];
+  const { deps, created } = makeDeps({
+    runTerminal: async (_command, owner) => {
+      owners.push(owner);
+      return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+    },
+  });
+  const sandbox = createPluginSandbox(deps);
+  sandbox.load(pluginId, "code");
+  created
+    .get(pluginId)!
+    .emit({
+      type: "api-request",
+      pluginId: "spoofed",
+      reqId: 4096,
+      api: "terminal",
+      method: "run",
+      args: [{ command: "test", args: [] }],
+    });
+  await flush();
+  sandbox.stopAll();
+  expect(owners).toHaveLength(1);
+  expect(owners[0]!.pluginId).toBe(pluginId);
+  expect(`user_extension_${owners[0]!.invocationId}`.length).toBeLessThanOrEqual(256);
+  expect(`extension:${owners[0]!.invocationId}`.length).toBeLessThanOrEqual(256);
+  expect(owners[0]!.invocationId).not.toContain(pluginId);
 });

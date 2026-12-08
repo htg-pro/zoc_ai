@@ -13,7 +13,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
-import { diffPartsOf, hunksOf, narrowToSelection } from "../diff-parts.ts";
+import { diffPartsOf, hunksOf, narrowToSelection, proposalIdOf } from "../diff-parts.ts";
 import { ABSENT_DIGEST } from "../workspace-client.ts";
 
 const TWO_HUNKS_A = [
@@ -185,4 +185,21 @@ describe("ui-rebuild UR2.5.8: a narrowed approval writes only what was accepted"
     expect(all?.files.map((file) => file.path)).toEqual(["a.ts", "to.ts"]);
     expect(hunksOf("a.ts", all?.files[0]?.unifiedDiff ?? "")).toHaveLength(2);
   });
+});
+
+it("binds proposal identity to every proposed file, base hash, action and byte", () => {
+  const call = { planId: "p", files: [{ path: "a.ts", action: "modify" as const, baseDigest: "base", unifiedDiff: "@@ -1 +1 @@\n-a\n+b" }] };
+  const id = proposalIdOf(call);
+  expect(id).toMatch(/^[a-f0-9]{64}$/u);
+  expect(proposalIdOf(structuredClone(call))).toBe(id);
+  for (const change of [{ path: "b.ts" }, { baseDigest: "new base" }, { unifiedDiff: "@@ -1 +1 @@\n-a\n+c" }, { action: "delete" as const }]) {
+    expect(proposalIdOf({ ...call, files: [{ ...call.files[0]!, ...change }] })).not.toBe(id);
+  }
+});
+
+it("refuses a selection containing unknown ids even when another selected hunk is valid", () => {
+  const call = { planId: "p", files: [{ path: "a.ts", action: "modify" as const, baseDigest: "base", unifiedDiff: "@@ -1 +1 @@\n-a\n+b" }] };
+  const id = diffPartsOf(call)[0]!.hunks[0]!.hunkId;
+  expect(narrowToSelection(call, { hunkIds: [id, "unknown"], acceptedFiles: [] })).toBeNull();
+  expect(narrowToSelection(call, { hunkIds: [id], acceptedFiles: ["a.ts"] })).toBeNull();
 });

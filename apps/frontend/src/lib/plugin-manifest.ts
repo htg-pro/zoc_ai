@@ -86,6 +86,87 @@ function emptyContributes(): PluginContributes {
   return { commands: [], views: [], tasks: [], snippets: [], themes: [], languages: [] };
 }
 
+/** Every declared point must validate; a host must never activate a silently filtered subset. */
+function validateDeclarations(
+  raw: Record<string, unknown>,
+  errors: string[],
+): Record<string, unknown> {
+  const value = raw.contributes;
+  if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
+    errors.push("contributes must be an object.");
+    return {};
+  }
+  const contributes = (value ?? {}) as Record<string, unknown>;
+  const required: Record<string, string[]> = {
+    commands: ["id", "title"],
+    views: ["id", "name"],
+    tasks: ["id", "label", "command"],
+    snippets: ["language", "name", "prefix", "body"],
+    themes: ["id", "label"],
+    languages: ["id"],
+  };
+  for (const point of Object.keys(contributes)) {
+    if (!Object.hasOwn(required, point)) {
+      errors.push(`Unsupported contribution point: ${point}.`);
+      continue;
+    }
+    const entries = contributes[point];
+    if (!Array.isArray(entries)) {
+      errors.push(`contributes.${point} must be an array.`);
+      continue;
+    }
+    const identities = new Set<string>();
+    entries.forEach((entry: unknown, index) => {
+      const label = `contributes.${point}[${index}]`;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        errors.push(`${label} must be an object.`);
+        return;
+      }
+      const record = entry as Record<string, unknown>;
+      const identity = point === "snippets" ? `${record.language}:${record.prefix}` : record.id;
+      if (typeof identity === "string" && identities.has(identity))
+        errors.push(`${label} duplicates a ${point} identity.`);
+      if (typeof identity === "string") identities.add(identity);
+      for (const field of required[point]) {
+        if (typeof record[field] !== "string" || (field !== "body" && !str(record[field]))) {
+          errors.push(
+            `${label} requires a ${field === "body" ? "string" : "non-empty string"} "${field}".`,
+          );
+        }
+      }
+      if (
+        point === "views" &&
+        record.location !== undefined &&
+        (typeof record.location !== "string" || !["sidebar", "panel"].includes(record.location))
+      )
+        errors.push(`${label}.location must be sidebar or panel.`);
+      if (
+        point === "themes" &&
+        record.type !== undefined &&
+        (typeof record.type !== "string" || !["dark", "light"].includes(record.type))
+      )
+        errors.push(`${label}.type must be dark or light.`);
+      if (point === "languages") {
+        for (const field of ["extensions", "aliases"]) {
+          if (
+            record[field] !== undefined &&
+            (!Array.isArray(record[field]) ||
+              (record[field] as unknown[]).some((item) => typeof item !== "string"))
+          )
+            errors.push(`${label}.${field} must be an array of strings.`);
+        }
+      }
+    });
+  }
+  if (
+    raw.activationEvents !== undefined &&
+    (!Array.isArray(raw.activationEvents) ||
+      raw.activationEvents.some((event) => typeof event !== "string"))
+  )
+    errors.push("activationEvents must be an array of strings.");
+  return contributes;
+}
+
 function parseCommands(raw: unknown, errors: string[]): ContributedCommand[] {
   if (!Array.isArray(raw)) return [];
   const out: ContributedCommand[] = [];
@@ -178,7 +259,7 @@ export function parsePluginManifest(input: string | object): ManifestParseResult
   } catch {
     return { manifest: null, errors: ["Manifest is not valid JSON."] };
   }
-  if (!raw || typeof raw !== "object") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { manifest: null, errors: ["Manifest must be a JSON object."] };
   }
 
@@ -195,7 +276,7 @@ export function parsePluginManifest(input: string | object): ManifestParseResult
 
   // Contributions are parsed even on identity errors so we can surface all
   // problems at once; but a fatal identity error yields a null manifest.
-  const c = (raw.contributes as Record<string, unknown>) ?? {};
+  const c = validateDeclarations(raw, errors);
   const contributes: PluginContributes = {
     commands: parseCommands(c.commands, errors),
     views: parseViews(c.views, errors),

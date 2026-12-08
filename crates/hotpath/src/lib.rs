@@ -7,6 +7,7 @@ pub mod chunker;
 pub mod fs_watch;
 pub mod indexer;
 pub mod patch;
+pub mod process;
 pub mod pty;
 pub mod search;
 pub mod transaction;

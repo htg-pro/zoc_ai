@@ -267,6 +267,20 @@ describe("the remaining arms", () => {
     expect(failure.retryable).toBe(true);
   });
 
+  it("distinguishes a fetch deadline from a user cancellation", () => {
+    const wrapped = new Error("fetch failed", {
+      cause: new DOMException("The operation timed out", "TimeoutError"),
+    });
+
+    expect(isAbortFailure(wrapped)).toBe(false);
+    expect(classifyRunError(wrapped, { provider: "OpenAI" })).toMatchObject({
+      code: "model_unavailable",
+      message: "OpenAI did not answer in time.",
+      retryable: true,
+    });
+    expect(classifyRunError(wrapped, { cancelled: true }).code).toBe("run_cancelled");
+  });
+
   it("finds an abort wrapped two links down a cause chain", () => {
     // `fetch` wraps the abort, so a top-level `name` check reports a cancelled Run as
     // `internal` — a Run the user stopped rendered as a crash.

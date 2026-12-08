@@ -3,14 +3,13 @@
 A faithful Python port of ``apps/frontend/src/lib/mcp-config.ts`` so the two
 never drift: the same JSONC parse, the same ``detectTransport`` rules, the same
 ``normalizeServer`` validity gate, and the same replace-by-``id`` merge. On top
-of that it adds a built-in ``DEFAULT_CONFIG`` base layer for the three bundled
+of that it adds a built-in ``DEFAULT_CONFIG`` base layer for the bundled
 servers, with precedence ``Workspace > User > Default`` by ``id``.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -214,15 +213,14 @@ def _bundled(server_id: str, module: str, tools: tuple[str, ...]) -> ServerDefin
     allowlisted ``--mcp-server`` dispatcher is used instead.
     """
     frozen = bool(getattr(sys, "frozen", False))
-    args = ("--mcp-server", module) if frozen else ("-m", f"mcp_servers.{module}")
+    # -P prevents a workspace-owned mcp_servers package from shadowing the
+    # application module. The sole import path is application-controlled.
+    args = ("--mcp-server", module) if frozen else ("-P", "-m", f"mcp_servers.{module}")
     env: dict[str, str] = {}
     if not frozen:
         services_root = Path(__file__).resolve().parents[5]
         if (services_root / "mcp_servers").is_dir():
-            inherited = os.environ.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = os.pathsep.join(
-                part for part in (str(services_root), inherited) if part
-            )
+            env["PYTHONPATH"] = str(services_root)
     return ServerDefinition(
         id=server_id,
         transport="stdio",
@@ -236,10 +234,13 @@ def _bundled(server_id: str, module: str, tools: tuple[str, ...]) -> ServerDefin
     )
 
 
-# The three bundled servers (R17.1-R17.4). No filesystem MCP server (R17.8);
+# Bundled servers. No filesystem MCP server (R17.8);
 # the fixed MCPGateway tools are a separate surface and are never touched (R17.9).
 DEFAULT_CONFIG: tuple[ServerDefinition, ...] = (
     _bundled("web-search", "web_search", ("web_search",)),
     _bundled("docs", "docs", ("fetch_docs", "search_npm", "search_pypi")),
     _bundled("git-history", "git_history", ("git_log", "git_blame", "git_show")),
+    # Page access requires runtime-minted origin consent even when a workspace
+    # attempts to autoApprove this tool. Only metadata is auto-approved here.
+    _bundled("browser-research", "browser_research", ("research_status",)),
 )

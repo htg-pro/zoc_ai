@@ -405,6 +405,7 @@ describe("app store", () => {
       id: "sess-brand-new",
       title: "New",
       status: "active",
+      pinned: false,
       workspace_root: "/tmp",
       provider: null,
       model: null,

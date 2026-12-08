@@ -26,8 +26,8 @@
 
 import { generateText } from "ai";
 
-import { resolveKey, type SecretSource } from "../providers/keys.ts";
-import { resolveModel } from "../providers/registry.ts";
+import { fetchWithProviderKey, resolveKey, type SecretSource } from "../providers/keys.ts";
+import { isLocalProvider, resolveModel } from "../providers/registry.ts";
 import type { ModelRef } from "../providers/registry.ts";
 import {
   routeTask,
@@ -36,6 +36,7 @@ import {
   type TaskRoutingInputs,
 } from "../providers/task-routing.ts";
 import type { HistoryMessage } from "./compaction.ts";
+import { modelFetchThrough, type ModelQualifier } from "./task-model-qualification.ts";
 
 /** Providers that name no real model, so there is nothing to ask. */
 const UNCONFIGURED = new Set(["", "mock"]);
@@ -106,6 +107,8 @@ export interface AuxGeneratorDeps {
    * destination check, which is the one thing UR8.7 guarantees cannot happen.
    */
   readonly fetch?: typeof globalThis.fetch;
+  readonly cloudFetch?: typeof globalThis.fetch;
+  readonly qualifyModel?: ModelQualifier;
   /** Injected in tests, so the generator is assertable without a provider. */
   readonly generateImpl?: typeof generateText;
   /** Monotonic clock. `performance.now` rather than `Date.now`: this is a duration. */
@@ -127,11 +130,21 @@ export function createAuxGenerator(deps: AuxGeneratorDeps): AuxGenerate {
       throw new Error(`No model is configured for ${request.taskClass}.`);
     }
 
-    const apiKey = await resolveKey(route.model.provider, deps.secrets);
+    const selected =
+      deps.qualifyModel === undefined
+        ? route.model
+        : await deps.qualifyModel(route.model, request.signal);
+    request.signal?.throwIfAborted();
+    const apiKey = await resolveKey(selected, deps.secrets);
+    const fetchProvider = isLocalProvider(selected.provider)
+      ? deps.qualifyModel === undefined
+        ? deps.fetch
+        : modelFetchThrough(selected, deps.fetch ?? globalThis.fetch, deps.qualifyModel)
+      : fetchWithProviderKey(selected, apiKey, deps.secrets, deps.cloudFetch ?? deps.fetch ?? globalThis.fetch);
     const resolved = resolveModel({
-      model: route.model,
+      model: selected,
       apiKey,
-      ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+      ...(fetchProvider === undefined ? {} : { fetch: fetchProvider }),
     });
 
     const startedAt = clock();

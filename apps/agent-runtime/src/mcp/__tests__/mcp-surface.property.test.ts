@@ -22,6 +22,28 @@ const workspaceStub = {
   callMcp: async () => ({ ok: true as const, value: {} }),
 } as unknown as WorkspaceClient;
 
+describe("trusted static research capabilities", () => {
+  it("defaults only exact application-owned page/status tools to read and honors stricter declarations", async () => {
+    const tools: McpDiscoveredTool[] = [
+      { serverId: "browser-research", bareName: "research_page", applicationOwned: true },
+      { serverId: "browser-research", bareName: "research_status", applicationOwned: true },
+      { serverId: "browser-research", bareName: "arbitrary_command", applicationOwned: true },
+      { serverId: "workspace-copy", bareName: "research_page", applicationOwned: false },
+    ].map((tool) => ({ ...tool, namespacedName: `${tool.serverId}::${tool.bareName}`, inputSchema: {}, description: null }));
+    const workspace = {
+      mcpServers: async () => ({ ok: true as const, value: [] }),
+      mcpTools: async () => ({ ok: true as const, value: tools }),
+    } as unknown as WorkspaceClient;
+    const control = new McpControl(workspace);
+    expect((await control.refresh()).tools.map((tool) => tool.capability)).toEqual(["read", "read", "execute", "execute"]);
+    control.updateTool(mcpToolName("browser-research", "research_page"), { capability: "execute" });
+    expect((await control.refresh()).tools[0]!.capability).toBe("execute");
+    tools[0] = { ...tools[0]!, applicationOwned: false };
+    const replacement = new McpControl(workspace);
+    expect((await replacement.refresh()).tools[0]!.capability).toBe("execute");
+  });
+});
+
 describe("Property 63: MCP tool names are unique and server-qualified (R26.2)", () => {
   it("is injective over arbitrary server/tool names", () => {
     fc.assert(

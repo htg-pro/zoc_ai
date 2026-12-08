@@ -108,6 +108,7 @@ export async function generateCommitMessage(input: {
         branch: input.branch,
         provider: modelContext.provider,
         model: modelContext.model,
+        ...(modelContext.baseUrl == null ? {} : { baseUrl: modelContext.baseUrl }),
         // The Session's override of the routing policy (UR10.4), omitted when it has none.
         ...(pin === null ? {} : { pin }),
       }),

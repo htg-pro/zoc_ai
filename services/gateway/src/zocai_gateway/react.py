@@ -248,6 +248,15 @@ class ToolHistory:
             }
         )
 
+    def append_user(self, text: str) -> None:
+        """Record a user turn that arrived mid-loop (``POST /v1/agent/interject``).
+
+        A plain user message rather than a tool observation, because that is what it is: the model has
+        no outstanding call to attribute it to, and a ``role: "tool"`` entry with no ``tool_call_id``
+        is a malformed transcript for every provider.
+        """
+        self.messages.append({"role": "user", "content": text})
+
     def append_observation(self, call: ToolCall, observation: ToolObservation) -> None:
         """Append ``observation`` for ``call`` in execution order (R8.3)."""
         self.observations.append(observation)
@@ -313,6 +322,14 @@ class ReActExecutor:
     #: mode that does not permit the capability (e.g. Plan before approval)
     #: cannot mutate the workspace even if a tool call reaches the loop.
     capability_gate: Callable[[Capability], CapabilityDecision] | None = None
+    #: Returns the user text posted since it was last called, and clears it. Drained at the top of each
+    #: step so words typed while the agent works reach the *next* request rather than the next run.
+    #:
+    #: Drained between steps and never mid-response: the transcript is assistant-call →
+    #: tool-observation pairs, and slipping a user turn between a call and its observation would reorder
+    #: the pair the provider is matching by ``tool_call_id``.
+    interject_source: Callable[[], Sequence[str]] | None = None
+    check_cancelled: Callable[[], None] | None = None
     _mcp_names: frozenset[str] = field(default_factory=frozenset, init=False)
 
     MAX_STEPS: ClassVar[int] = 30
@@ -333,6 +350,9 @@ class ReActExecutor:
         stopped_reason = ""
 
         for _step in range(self.MAX_STEPS):
+            if self.check_cancelled is not None:
+                self.check_cancelled()
+            self._drain_interjections(history)
             response = self.run_with_tools(
                 self.request,
                 system_prompt=system_prompt,
@@ -353,6 +373,8 @@ class ReActExecutor:
 
             stop_loop = False
             for call in response.tool_calls:
+                if self.check_cancelled is not None:
+                    self.check_cancelled()
                 if self.authorize_write is not None and any(
                     not self.authorize_write(path) for path in self._write_paths(call)
                 ):
@@ -413,6 +435,13 @@ class ReActExecutor:
             stopped_reason=stopped_reason,
         )
 
+    def _drain_interjections(self, history: ToolHistory) -> None:
+        """Fold any waiting user text into the transcript before the next request."""
+        if self.interject_source is None:
+            return
+        for message in self.interject_source():
+            history.append_user(message)
+
     # -- request construction ----------------------------------------------
 
     def _system_prompt(self) -> str:
@@ -459,6 +488,8 @@ class ReActExecutor:
     def _dispatch(self, call: ToolCall) -> _DispatchResult:
         """Route ``call`` through the FullToolset only, catching failures (R9.4/9.5/9.6)."""
         name = call.name
+        if self.check_cancelled is not None:
+            self.check_cancelled()
         permission_approved = False
         # Part 7.1: every tool is evaluated, including reads and MCP calls.
         # Emit the full policy decision before execution so the frontend audit
@@ -490,6 +521,12 @@ class ReActExecutor:
                                 f"{decision.reason} Permission required for {tool_name!r}"
                                 f" ({target!r}); approve to proceed or reject to skip."
                             ),
+                            # R11.5's operation identity, and the renderer's "always allow …" depends on
+                            # it: `allowlistPrefix` takes the first one or two words of a command line to
+                            # build a `commandAllowlist` entry. Only a terminal gate has a command line —
+                            # for an `fs` gate the target is a path, and a prefix of a path is not a
+                            # command, so the field stays unset and the button stays inert there.
+                            operation=target if kind == "terminal" and target else None,
                         )
                     )
                     verdict = self.wait_for_permission(PERMISSION_DECISION_TIMEOUT)
@@ -546,6 +583,8 @@ class ReActExecutor:
                         observation=ToolObservation(call.id, ok=False, content=detail)
                     )
 
+        if self.check_cancelled is not None:
+            self.check_cancelled()
         if self.mcp_call is not None and name in self._mcp_names:
             ok, content = self.mcp_call(name, call.arguments)  # aggregated MCP tool (Part 4)
             return _DispatchResult(

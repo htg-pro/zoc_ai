@@ -1,0 +1,140 @@
+name: Application checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: python3 scripts/ci_evidence.py --kind source-validation --script {0}
+
+concurrency:
+  group: application-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  javascript:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: corepack enable && corepack prepare pnpm@9.15.9 --activate
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint && pnpm typecheck && pnpm lint:suppressions && pnpm traceability
+      - run: pnpm --filter @zoc-studio/frontend test
+      - run: pnpm --filter @zoc-studio/frontend test:perf
+      - run: pnpm --filter @zoc-studio/agent-runtime test
+      - run: pnpm --filter @zoc-studio/frontend build
+      - run: python3 scripts/check_bundle.py && python3 scripts/deps_policy.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: javascript-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/ci-evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: corepack enable && corepack prepare pnpm@9.15.9 --activate
+      - run: pnpm install --frozen-lockfile
+      - run: python -m pip install uv==0.11.16
+      - run: uv sync --frozen --all-packages
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync mypy services/gateway/src packages/shared-types/python python/zocai_evolution/src python/zocai_migration/src
+      - run: uv run --no-sync python packages/shared-types/scripts/generate_ts.py --check
+      - run: uv run --no-sync pytest -m "not integration"
+      - run: uv run --no-sync pytest python/zocai_migration/tests -m integration
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: python-${{ matrix.python }}-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/ci-evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev libdbus-1-dev bubblewrap
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Provision the private Linux credential fixture
+        run: sudo apt-get install -y dbus-daemon gnome-keyring libglib2.0-bin
+      - name: Verify durable credentials through a real private Linux keyring
+        run: |
+          dbus-daemon --version
+          gnome-keyring-daemon --version
+          cargo test -p zoc-studio-desktop --lib --locked integration_linux_secret_service_reopens_credentials -- --ignored --nocapture
+      - name: Qualify Linux command isolation with real namespaces
+        run: cargo test -p zoc-studio-desktop --lib integration_linux_bubblewrap_enforces_required_isolation -- --ignored --nocapture
+      - name: Provision bubblewrap with pinned-directory mounts for language services
+        run: |
+          if /usr/bin/bwrap --help | awk '$1 == "--ro-bind-fd" { found=1 } END { exit !found }'; then
+            /usr/bin/bwrap --version
+            exit 0
+          fi
+          sudo apt-get install -y build-essential libcap-dev meson ninja-build pkg-config
+          source="$RUNNER_TEMP/zoc-bubblewrap-v0.13.1"
+          git clone --depth 1 --branch v0.13.1 https://github.com/containers/bubblewrap.git "$source"
+          git -C "$source" rev-parse HEAD
+          meson setup "$source/build" "$source"
+          meson compile -C "$source/build"
+          sudo install -o root -g root -m 0755 "$source/build/bwrap" /usr/bin/bwrap
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --help | awk '$1 == "--ro-bind-fd" { found=1 } END { exit !found }'
+      - name: Qualify the pinned read-only language-service mount with real namespaces
+        run: cargo test -p zoc-studio-desktop --lib integration_linux_language_server_pinned_read_only_mount -- --ignored --nocapture
+      - name: Qualify task command limits with delegated Linux controllers
+        run: |
+          binary=$(cargo test -p zoc-studio-desktop --lib --locked --no-run --message-format=json |
+            jq -ers 'map(select(.reason == "compiler-artifact" and .profile.test and .target.name == "zoc_studio_desktop")) | last | .executable')
+          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" \
+            --property='Delegate=cpu memory pids' --property=DelegateSubgroup=desktop \
+            --setenv="ZOC_TEST_BINARY=$binary" /bin/bash -e -c '
+              member=$(sed -n "s/^0:://p" /proc/self/cgroup)
+              [[ $member == */desktop ]]
+              tree="/sys/fs/cgroup${member%/desktop}"
+              printf "%s\n" "+cpu +memory +pids" > "$tree/cgroup.subtree_control"
+              ZOC_TASK_CGROUP_ROOT="$tree" "$ZOC_TEST_BINARY" --ignored --nocapture \
+                integration_linux_task_command_resources
+            '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: rust-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/ci-evidence/
+          if-no-files-found: warn
+          retention-days: 30

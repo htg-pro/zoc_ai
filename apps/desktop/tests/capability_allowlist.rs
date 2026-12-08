@@ -225,14 +225,20 @@ fn renderer_can_only_reach_the_guarded_updater_commands() {
         .expect("the capability has a permissions array");
 
     assert!(
-        permissions
-            .iter()
-            .all(|entry| entry.as_str() != Some("updater:default")),
+        permissions.iter().all(|entry| !entry
+            .as_str()
+            .is_some_and(|name| name.starts_with("updater:"))),
         "the updater plugin bypasses NetGuard when granted directly to the renderer"
     );
 
     let granted = capability_allowed_commands();
-    for command in ["network_check", "updater_check", "updater_install"] {
+    for command in [
+        "network_check",
+        "updater_check",
+        "updater_status",
+        "updater_install",
+        "updater_acknowledge_recovery",
+    ] {
         assert!(
             granted.contains(command),
             "{command} is required for the guarded renderer update flow"

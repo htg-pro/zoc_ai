@@ -15,6 +15,7 @@ _BUNDLED_TOOLS = {
     "web-search": ("web_search",),
     "docs": ("fetch_docs", "search_npm", "search_pypi"),
     "git-history": ("git_log", "git_blame", "git_show"),
+    "browser-research": ("research_status",),
 }
 
 
@@ -53,7 +54,7 @@ def test_default_config_registration_autoapprove_and_coexistence() -> None:
     asyncio.run(host.load())
 
     servers = {s["id"]: s for s in host.servers()}
-    assert set(servers) == {"web-search", "docs", "git-history"}  # exactly the three (R17.1)
+    assert set(servers) == {"web-search", "docs", "git-history", "browser-research"}
     assert all(s["status"] == "running" for s in servers.values())  # enabled + started
     assert "filesystem" not in servers  # R17.8: no filesystem MCP server
 
@@ -67,6 +68,7 @@ def test_default_config_registration_autoapprove_and_coexistence() -> None:
         "git_log",
         "git_blame",
         "git_show",
+        "research_status",
     }
 
     # Each bundled tool is auto-approved: proxying it emits no ApprovalEvent and
@@ -103,9 +105,10 @@ def test_default_config_servers_start_as_real_stdio_children(tmp_path) -> None:
                 "docs": "running",
                 "git-history": "running",
                 "web-search": "running",
+                "browser-research": "running",
             }
             assert servers["docs"]["command"] == sys.executable
-            assert servers["docs"]["args"][:1] == ["-m"]
+            assert servers["docs"]["args"][:2] == ["-P", "-m"]
             assert {record.bare_name for record in host.registry.list()} == {
                 "web_search",
                 "fetch_docs",
@@ -114,6 +117,8 @@ def test_default_config_servers_start_as_real_stdio_children(tmp_path) -> None:
                 "git_log",
                 "git_blame",
                 "git_show",
+                "research_status",
+                "research_page",
             }
         finally:
             await host.aclose()

@@ -138,6 +138,18 @@ describe("ui-rebuild task 11.7: a llama.cpp endpoint is reported, never derived 
     });
   });
 
+  it("keeps the verified endpoint during a rejected same-model reload", async () => {
+    const prior = status({ inference_verified: true });
+    useApp.setState({ llamaCppStatus: prior });
+    bridgeMock.llamacppLoad.mockRejectedValueOnce(new Error("Insufficient memory for reload"));
+
+    useApp.getState().setSelectedModel({ provider: "llamacpp", model: "local:a" });
+    expect(useApp.getState().llamaCppStatus).toBe(prior);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useApp.getState().llamaCppStatus).toBe(prior);
+  });
+
   it("refuses a run whose model stopped being ready mid-submit", async () => {
     // The gate reads a snapshot; the request is built from a later `get()`. The
     // awaited telemetry call between them is where that window actually is, so

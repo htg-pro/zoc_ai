@@ -48,6 +48,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 
+from zocai_gateway.log_rotation import rotate_if_full
+
 __all__ = ["DiaryEntry", "DiaryWorker"]
 
 #: Callback invoked (off the hot path, on the consumer thread) when the worker
@@ -370,7 +372,17 @@ class DiaryWorker:
             hook()
 
     def _write(self, entry: DiaryEntry) -> None:
-        """Append a single entry's JSON line to the Session_Diary."""
+        """Append a single entry's JSON line to the Session_Diary.
+
+        Rolled at :data:`~zocai_gateway.log_rotation.MAX_LOG_BYTES` first (P3 item 21). This file lives
+        in the user's own repository and takes one line per emitted event, so it was the fastest-growing
+        unbounded file in the product. Safe to roll because readers take every generation — see
+        :func:`~zocai_gateway.log_rotation.generations` and ``memory.reconstruction``.
+
+        Rotation is on this thread on purpose: the single consumer is the only writer (R9.4), so nothing
+        can append between the size check and the rename.
+        """
+        rotate_if_full(self._diary_path)
         with self._diary_path.open("a", encoding="utf-8") as handle:
             handle.write(entry.to_json_line())
 

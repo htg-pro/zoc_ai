@@ -7,6 +7,7 @@
  * current config (via the pure engine) and record the outcome. Pure-ish and
  * unit-testable with a fake `localStorage`.
  */
+import { syncLanguageServerTrust } from "./lsp-trust";
 import {
   DEFAULT_PERMISSION_CONFIG,
   evaluatePermission,
@@ -29,6 +30,16 @@ export interface AuditEntry {
 
 export type AllowlistKey = "commandAllowlist" | "mcpAllowlist" | "networkAllowlist";
 export type ProtectionKey = "protectDeletions" | "protectDotfiles" | "protectExternal";
+
+/** The four boolean capabilities 05-settings-pages.md §5.8 puts on Settings → Permissions. */
+export type CapabilityKey = "allowNetwork" | "allowInstall" | "allowPush" | "autoRunTests";
+
+export const CAPABILITY_KEYS: readonly CapabilityKey[] = [
+  "allowNetwork",
+  "allowInstall",
+  "allowPush",
+  "autoRunTests",
+];
 
 const CONFIG_KEY = "zoc.trust.config";
 const AUDIT_KEY = "zoc.trust.audit.v1";
@@ -60,9 +71,15 @@ function configStorageKey(root: string | null | undefined): string {
 
 /** Switch the settings/audit UI to a workspace-scoped trust policy. */
 export function setTrustWorkspace(root: string | null): void {
-  if (workspaceKey(activeWorkspaceRoot) === workspaceKey(root)) return;
+  if (activeWorkspaceRoot === root) return;
   activeWorkspaceRoot = root;
+  syncLanguageServerTrust(root, getTrustConfig(root).trust === "trusted");
   emit();
+}
+
+/** The exact folder currently selected by the desktop workspace picker. */
+export function isActiveTrustWorkspace(root: string | null | undefined): root is string {
+  return !!root && root === activeWorkspaceRoot;
 }
 
 function sanitizeConfig(raw: unknown): PermissionConfig {
@@ -81,6 +98,12 @@ function sanitizeConfig(raw: unknown): PermissionConfig {
   if (typeof r.protectDeletions === "boolean") base.protectDeletions = r.protectDeletions;
   if (typeof r.protectDotfiles === "boolean") base.protectDotfiles = r.protectDotfiles;
   if (typeof r.protectExternal === "boolean") base.protectExternal = r.protectExternal;
+  // §5.8's four capabilities. Absent in a config written before they existed, which is why each one
+  // falls back to the default rather than to `false` — a stored file from last week must not silently
+  // switch network access off.
+  for (const key of CAPABILITY_KEYS) {
+    if (typeof r[key] === "boolean") base[key] = r[key];
+  }
   return base;
 }
 
@@ -187,6 +210,7 @@ function saveConfig(
 }
 
 export function setTrust(trust: TrustState): void {
+  syncLanguageServerTrust(activeWorkspaceRoot, trust === "trusted");
   saveConfig({ ...getTrustConfig(), trust });
 }
 
@@ -195,6 +219,11 @@ export function setRunMode(runMode: RunMode): void {
 }
 
 export function setProtection(key: ProtectionKey, value: boolean): void {
+  saveConfig({ ...getTrustConfig(), [key]: value });
+}
+
+/** §5.8's capability switches, written to the same config the gate reads. */
+export function setCapability(key: CapabilityKey, value: boolean): void {
   saveConfig({ ...getTrustConfig(), [key]: value });
 }
 
@@ -241,8 +270,11 @@ export function clearAuditLog(): void {
 }
 
 /** Evaluate a request against the live config and record the decision. */
-export function checkAction(req: ActionRequest, workspaceRoot: string | null = null): Decision {
-  const decision = evaluatePermission(getTrustConfig(), req, workspaceRoot);
+export function checkAction(
+  req: ActionRequest,
+  workspaceRoot: string | null = activeWorkspaceRoot,
+): Decision {
+  const decision = evaluatePermission(getTrustConfig(workspaceRoot), req, workspaceRoot);
   recordDecision(req, decision);
   return decision;
 }

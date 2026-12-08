@@ -31,6 +31,8 @@ import {
   toolCatalogue,
   type ToolDescriptor,
 } from "../registry.ts";
+import { SKILL_TOOL } from "../skill-descriptor.ts";
+import { SUBAGENT_TOOL } from "../subagent.ts";
 import { ABSENT_DIGEST, WorkspaceClient } from "../workspace-client.ts";
 
 const RUNS = { numRuns: 200 } as const;
@@ -78,6 +80,19 @@ function clientWith(fetchImpl: typeof fetch): WorkspaceClient {
     fetchImpl,
   });
 }
+
+it("runs repository tests in the exact working directory and argv recorded by verification", async () => {
+  const client = clientWith(vi.fn());
+  const execute = vi.spyOn(client, "runCommand").mockResolvedValue({
+    ok: true,
+    value: { exitCode: 0, stdout: "", stderr: "", timedOut: false },
+  });
+  const target = descriptors(client).find((descriptor) => descriptor.name === "workspace_run_tests");
+  await target!.tool!.execute!({ command: "pnpm", args: ["test", "suite one"], cwd: "packages/a" }, {} as never);
+  expect(execute).toHaveBeenCalledWith(expect.objectContaining({
+    command: "pnpm", args: ["test", "suite one"], cwd: "packages/a",
+  }));
+});
 
 describe("R10.16: exactly one mutation path", () => {
   const list = descriptors(clientWith(vi.fn()));
@@ -152,6 +167,8 @@ describe("registry shape", () => {
       const ok =
         descriptor.name.startsWith("workspace_") ||
         descriptor.name === PLAN_TOOL ||
+        descriptor.name === SUBAGENT_TOOL ||
+        descriptor.name === SKILL_TOOL ||
         descriptor.name === COMPLETION_TOOL;
       expect(ok, `unexpected tool name ${descriptor.name}`).toBe(true);
     }
@@ -255,6 +272,105 @@ describe("registry shape", () => {
   });
 });
 
+describe("P2 item 14: the agent can enumerate and grep the workspace", () => {
+  /** A client whose bridge answers `body` for whatever route is called. */
+  function answering(body: unknown): WorkspaceClient {
+    return clientWith(
+      vi.fn(async () =>
+        Promise.resolve(new Response(JSON.stringify(body), { status: 200 })),
+      ) as unknown as typeof fetch,
+    );
+  }
+
+  /** The registered descriptor's `tool`, asserted non-null so each case reads as one call. */
+  function toolNamed(name: string, client: WorkspaceClient) {
+    const found = descriptors(client).find((descriptor) => descriptor.name === name);
+    expect(found, `${name} is not registered`).toBeDefined();
+    const inner = found?.tool;
+    expect(inner, `${name} has no tool`).not.toBeNull();
+    return inner as NonNullable<typeof inner>;
+  }
+
+  it("registers both as read-kind, so the policy gate treats them as reads", () => {
+    // `read`/`search` kinds are never gated (R11.3). That is right: neither mutates anything, and a
+    // model that must ask permission to *look* cannot orient itself in a workspace it has not seen.
+    const list = descriptors(clientWith(vi.fn()));
+    const kinds = new Map(list.map((descriptor) => [descriptor.name, descriptor.kind]));
+    expect(kinds.get("workspace_list")).toBe("read");
+    expect(kinds.get("workspace_grep")).toBe("search");
+  });
+
+  it("sends the listing request the bridge route expects", async () => {
+    const fetchImpl = vi.fn(async () =>
+      Promise.resolve(new Response(JSON.stringify({ entries: [], truncated: false }), { status: 200 })),
+    ) as unknown as typeof fetch;
+    const client = clientWith(fetchImpl);
+    const listTool = toolNamed("workspace_list", client);
+    await listTool.execute?.({ path: "src", depth: 3 }, {} as never);
+
+    const [url, init] = (fetchImpl as unknown as { mock: { calls: [string, RequestInit][] } }).mock
+      .calls[0]!;
+    expect(String(url)).toContain("/workspace/list");
+    // Snake case on the wire, because the route is Rust and `serde` names the field `run_id`.
+    expect(JSON.parse(String(init.body))).toMatchObject({ path: "src", depth: 3, run_id: "" });
+  });
+
+  it("sends the grep request, and never asks for a regex", async () => {
+    const fetchImpl = vi.fn(async () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ files: [], total: 0, truncated: false }), { status: 200 }),
+      ),
+    ) as unknown as typeof fetch;
+    const client = clientWith(fetchImpl);
+    const grepTool = toolNamed("workspace_grep", client);
+    await grepTool.execute?.(
+      { query: "helper", includes: ["**/*.ts"], excludes: [], caseSensitive: true, maxResults: 20 },
+      {} as never,
+    );
+
+    const [, init] = (fetchImpl as unknown as { mock: { calls: [string, RequestInit][] } }).mock
+      .calls[0]!;
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      query: "helper",
+      includes: ["**/*.ts"],
+      case_sensitive: true,
+      max_results: 20,
+    });
+    // No regex flag is sent, and Desktop_Core leaves `is_regex` false: a model cannot hand this a
+    // catastrophically-backtracking pattern and stall the user's machine.
+    expect(body).not.toHaveProperty("is_regex");
+    expect(body).not.toHaveProperty("regex");
+  });
+
+  it("returns a truncated listing as truncated rather than as everything", async () => {
+    // An agent that believes a cut listing is complete will overlook what it never saw, so the cap has
+    // to survive into the tool result.
+    const client = answering({ entries: [{ path: "a.ts", kind: "file" }], truncated: true });
+    const result = await toolNamed("workspace_list", client).execute?.(
+      { path: "", depth: 2 },
+      {} as never,
+    );
+    expect(result).toMatchObject({ ok: true, truncated: true });
+  });
+
+  it("surfaces a refused path as a tool error the model can read", async () => {
+    const fetchImpl = vi.fn(async () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ code: "path_refused", message: "outside the workspace" }), {
+          status: 403,
+        }),
+      ),
+    ) as unknown as typeof fetch;
+    const result = await toolNamed("workspace_list", clientWith(fetchImpl)).execute?.(
+      { path: "../..", depth: 2 },
+      {} as never,
+    );
+    // Not a throw: the loop has to be able to tell the model its path was refused and let it try another.
+    expect(result).toMatchObject({ ok: false });
+  });
+});
+
 describe("R32.5: Ask mode's registry is read-only", () => {
   function ask(): { list: readonly ToolDescriptor[]; gated: Array<{ name: string }> } {
     const { gated, gate } = recordingGate();
@@ -272,7 +388,24 @@ describe("R32.5: Ask mode's registry is read-only", () => {
     const names = ask()
       .list.map((descriptor) => descriptor.name)
       .sort();
-    expect(names).toEqual([COMPLETION_TOOL, "workspace_read", "workspace_search_context"]);
+    // `workspace_list` and `workspace_grep` belong here (P2 item 14): both are read-kind, both mutate
+    // nothing, and Ask mode's restriction is about effects rather than about how much the model may
+    // look at. Answering "where is this handled?" without them meant guessing paths.
+    // `spawn_subagent` belongs here for the same reason (P2 item 15): a child gets exactly this
+    // registry, so delegating a read is still only reading, and Ask mode is the mode that most wants
+    // forty files read and summarised. It is listed with no callable tool when the Run supplied none.
+    // `use_skill` too, and for the same reason: a skill is text out of a file this workspace ships, so
+    // loading one is reading (P4 item 22).
+    // `.sort()`ed, so this is alphabetical rather than registry order.
+    expect(names).toEqual([
+      COMPLETION_TOOL,
+      SUBAGENT_TOOL,
+      SKILL_TOOL,
+      "workspace_grep",
+      "workspace_list",
+      "workspace_read",
+      "workspace_search_context",
+    ]);
   });
 
   it("omits propose_plan even when the Run supplies it (design.md:1536)", () => {

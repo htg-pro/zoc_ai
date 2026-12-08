@@ -35,14 +35,60 @@ const PROVEN_BY: Record<string, string> = {
   "editor.minimap": "__tests__/store.test.ts",
   "editor.stickyScroll": "__tests__/store.test.ts",
   "editor.breadcrumbs": "__tests__/store.test.ts",
-  // Not `store.test.ts`: the store field was never the defect. Monaco was handed a literal while
-  // the field held the right number, so the proof has to end at the editor's `options`.
-  "editor.fontSize": "__tests__/monaco-view.test.tsx",
   "agent.defaultMode": "__tests__/store.test.ts",
   "agent.autonomy": "__tests__/store.test.ts",
   "agent.reasoningEffort": "features/chat/__tests__/store.test.ts",
-  "agent.transcriptionBackend": "features/chat/__tests__/voice-input.test.tsx",
-  "ui.reduceMotion": "features/settings/__tests__/appearance-wired.test.tsx",
+  "app.onboarded": "features/onboarding/__tests__/first-run-gate.test.ts",
+  // 05-settings-pages.md §5.2: one consumer for all six, `lib/appearance.ts`, measured on the root.
+  "appearance.theme": "features/settings/__tests__/appearance.test.ts",
+  "appearance.accent": "features/settings/__tests__/appearance.test.ts",
+  "appearance.density": "features/settings/__tests__/appearance.test.ts",
+  "appearance.uiFont": "features/settings/__tests__/appearance.test.ts",
+  "appearance.monoFont": "features/settings/__tests__/appearance.test.ts",
+  "appearance.zoom": "features/settings/__tests__/appearance.test.ts",
+  // §5.5. The dock height is a token the same applier writes; the scrollback is read at xterm
+  // construction, so the accessor `lib/terminal-manager.ts` calls is what is asserted.
+  "terminal.dockHeight": "features/settings/__tests__/appearance.test.ts",
+  "terminal.scrollback": "features/settings/__tests__/appearance.test.ts",
+  // The mounted editor proves that the preference changes Monaco options.
+  "editor.wordWrap": "features/editor/document-buffers/__tests__/MonacoWorkbench.test.tsx",
+  /* Moved out of `AWAITING_REBUILD`: the key had *no* reader — `getReduceMotion` and
+   * `resolveReducedMotion` were written with the registry entry and never called. `lib/appearance.ts`
+   * now resolves it against the OS query and writes `data-reduce-motion`, which `styles/globals.css`
+   * cuts every transition from. */
+  "ui.reduceMotion": "features/settings/__tests__/appearance.test.ts",
+  /* §5.3's "must visibly change Agent Chat — assert that in tests": all four are driven against the
+   * rendered screen, not against the store. */
+  "chat.sendWith": "features/settings/__tests__/chat-settings.test.tsx",
+  "chat.showTokenCounts": "features/settings/__tests__/chat-settings.test.tsx",
+  "chat.showThinking": "features/settings/__tests__/chat-settings.test.tsx",
+  "chat.wrapCode": "features/settings/__tests__/chat-settings.test.tsx",
+  "git.newSessionWorktree": "screens/__tests__/working-page-actions.test.ts",
+};
+
+/**
+ * Keys whose proof the rebuild deleted, and the screen that owes a new one.
+ *
+ * Three entries lost their consumer test when the old surfaces went: `editor.fontSize` was proven at
+ * Monaco's `options` (`__tests__/monaco-view.test.tsx`), `agent.transcriptionBackend` at the composer's
+ * dictation control (`features/chat/__tests__/voice-input.test.tsx`), and `ui.reduceMotion` at the
+ * appearance section (`features/settings/__tests__/appearance-wired.test.tsx`) — the third has since
+ * been re-proven by `lib/appearance.ts` and is back in `PROVEN_BY`.
+ *
+ * They are recorded here rather than dropped from `PROVEN_BY`, because dropping them is the failure this
+ * whole file exists to prevent: a key with no line is a key nobody has to think about, and the audit in
+ * 6.1 found a section in exactly that state. An entry here still costs someone a sentence naming what
+ * will re-prove it, and the test below fails if a key is *both* absent from `PROVEN_BY` and absent from
+ * here — so the only way to make a registry key quiet is to write down why.
+ *
+ * Each moves back to `PROVEN_BY` when its screen lands. Until then the "mentioned by some source" floor
+ * is all these three have, and that floor is explicitly not enough — it is what missed both original
+ * defects.
+ */
+const AWAITING_REBUILD: Record<string, string> = {
+  "editor.fontSize":
+    "the rebuilt editor screen (02-main-screens.md) must hand Monaco this value, not a literal",
+  "agent.transcriptionBackend": "the rebuilt composer's dictation control (02-main-screens.md)",
 };
 
 function sourceFiles(dir: string, out: string[] = []): string[] {
@@ -91,6 +137,15 @@ function aliasesFor(key: string): string[] {
 
 describe("Feature: zoc-ui-rebuild, task 6.6: the registry grows with its readers", () => {
   it.each(SETTINGS_REGISTRY.map((spec) => spec.key))("%s names the test that proves it", (key) => {
+    const owed = AWAITING_REBUILD[key];
+    if (owed !== undefined) {
+      // Declared as owed, so it is visible rather than missing. The assertion is that the debt is
+      // written down and attributed — an empty string here would be the silent hole again.
+      expect(owed.length, `${key} is awaiting a proof with no screen named`).toBeGreaterThan(20);
+      expect(PROVEN_BY[key], `${key} is both proven and awaiting a proof`).toBeUndefined();
+      return;
+    }
+
     const relative = PROVEN_BY[key];
     expect(relative, `${key} is in the registry with no consumer test named here`).toBeDefined();
 
@@ -120,16 +175,18 @@ describe("Feature: zoc-ui-rebuild, task 6.6: the registry grows with its readers
 
   it("scans a real tree, so a broken scan cannot pass the suite by finding nothing", () => {
     // The failure mode of a static test: a wrong root, an over-eager exclusion, and every
-    // assertion above becomes a claim about an empty list.
-    expect(sources.length).toBeGreaterThan(200);
+    // assertion above becomes a claim about an empty list. Set below the post-rebuild count (169)
+    // so it fires on a broken scan rather than on the next deletion.
+    expect(sources.length).toBeGreaterThan(120);
     expect(sources.some(({ path }) => path.endsWith(join("lib", "store.ts")))).toBe(true);
     expect(sources.some(({ path }) => path.includes("__tests__"))).toBe(false);
   });
 
-  it("keeps the table to settings that exist", () => {
+  it("keeps both tables to settings that exist", () => {
     // The other direction: a key removed from the registry leaves a line here claiming a consumer
-    // for a setting nobody can set.
+    // for a setting nobody can set — or, in `AWAITING_REBUILD`, owing a proof for one.
     const keys = new Set(SETTINGS_REGISTRY.map((spec) => spec.key));
     expect(Object.keys(PROVEN_BY).filter((key) => !keys.has(key))).toEqual([]);
+    expect(Object.keys(AWAITING_REBUILD).filter((key) => !keys.has(key))).toEqual([]);
   });
 });

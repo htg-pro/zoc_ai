@@ -69,7 +69,7 @@ def test_done_is_the_last_event_and_stream_closes_once() -> None:
 
 
 def test_events_endpoint_terminates_for_run_at_done() -> None:
-    app = create_app()
+    app = create_app(drive=False)
     client = TestClient(app)
 
     run = app.state.run_registry.create(

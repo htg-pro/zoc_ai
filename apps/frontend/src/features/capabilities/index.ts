@@ -1,0 +1,17 @@
+export {
+  CAPABILITY_ACTIONS,
+  capabilityAvailability,
+  capabilityById,
+  runCapability,
+  type CapabilityAction,
+  type CapabilityActionId,
+  type CapabilityAvailability,
+  type CapabilityEnvironment,
+  type CapabilityExecution,
+  type CapabilityHandler,
+  type CapabilityHandlerMap,
+  type CapabilityServiceId,
+  type CapabilitySnapshot,
+  type ServiceVerification,
+  type UnavailableCapabilityCode,
+} from "./registry";

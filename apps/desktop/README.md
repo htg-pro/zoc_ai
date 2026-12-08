@@ -26,13 +26,36 @@ staged binary as `llama-server-<triple>.commit` — not on mtime, because
 `git submodule update` rewrites every file's mtime while leaving the code
 identical, which would rebuild a 200k-line C++ tree on every checkout.
 
-At runtime `llama_server.rs` resolves the binary beside the app executable
-first (the bundled sidecar; Tauri strips the triple on install) and falls back
-to `llama-server` on `PATH`. Which path was taken is logged and appears in the
-in-app log tail, so a spawn failure names the reason.
+At runtime `llama_server.rs` resolves three candidates in order: the engine the
+user installed and selected in Settings → Runtime (`~/.zoc-studio/engines/<id>/`,
+whose directory is also put on the child's library path), then the binary beside
+the app executable (the bundled sidecar; Tauri strips the triple on install),
+then `llama-server` on `PATH`. A selection whose file has been deleted falls
+through rather than failing the spawn. Which path was taken is logged, reported
+in `llamacpp_status` as `binary_source`, and appears in the in-app log tail, so a
+spawn failure names the reason.
+
+**The engine registry** (`engine_registry.rs`, `engine_install.rs`) is how a
+build other than the bundled one gets there: `ggml-org/llama.cpp`'s release API
+is the manifest, GitHub's per-asset `sha256` digest is what the download is
+verified against, and an asset without one is refused rather than installed
+unchecked. Nothing is fetched until the user asks — the list is a button, not a
+page load — and the request goes through the same `net_guard` gate as the model
+catalog.
 
 **Acceleration:** Metal is enabled on macOS (`GGML_METAL`, kernels embedded);
-every other platform builds CPU-only. Builds are portable by default —
+every other platform builds CPU-only *by default*, and a CPU-only build makes
+the picker's VRAM control a no-op — llama.cpp warns `no usable GPU found` and
+ignores `-ngl`, so the weights land in system memory. Installing an accelerated
+build from the registry is the other way out of that, and Settings → Runtime
+draws both readings side by side. Opt in per build machine
+with `ZOC_LLAMACPP_GPU=vulkan|cuda|hip` (plus
+`ZOC_LLAMACPP_GPU_TARGETS=gfx1101` to build one HIP architecture instead of
+every one the toolchain knows). Not the default because such a binary links its
+GPU loader at process start and then refuses to run at all on a machine without
+it — worse than no offload, so a release for other people stays `off`. The
+flavour is part of the staleness key, so switching rebuilds rather than reusing
+the CPU binary. Builds are portable by default —
 `GGML_NATIVE=OFF`, because upstream's standalone default of `-march=native`
 produces a binary that SIGILLs on any user CPU lacking those instructions. For
 a faster local-only build, set `ZOC_LLAMACPP_NATIVE=1`.

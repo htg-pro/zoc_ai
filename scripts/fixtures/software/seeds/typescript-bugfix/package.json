@@ -1,0 +1,6 @@
+{
+  "name": "fixture-typescript-bugfix",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local dependency-free TypeScript qualification fixture"
+}

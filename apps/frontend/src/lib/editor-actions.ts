@@ -11,11 +11,15 @@ interface ActiveEditor {
   // Loosely typed — we only touch a tiny, stable slice of the Monaco API.
   getAction?: (id: string) => { run: () => void } | null;
   getModel?: () => {
-    getValueInRange?: (selection: unknown) => string;
+    getValueInRange?(selection: unknown): string;
     getValue?: () => string;
     setValue?: (value: string) => void;
+    getFullModelRange?(): unknown;
   } | null;
   getSelection?: () => unknown | null;
+  executeEdits?(source: string, edits: unknown[]): boolean;
+  pushUndoStop?(): boolean;
+  getRawOptions?(): { readOnly?: boolean };
   revealLineInCenter?: (line: number) => void;
   setPosition?: (pos: { lineNumber: number; column: number }) => void;
   focus?: () => void;
@@ -51,7 +55,14 @@ export function getActiveText(): string {
 
 /** Replace the focused editor's model text (plugin `zoc.editor.setText`). */
 export function setActiveText(text: string): void {
-  active?.getModel?.()?.setValue?.(text);
+  const editor = active;
+  const range = editor?.getModel?.()?.getFullModelRange?.();
+  if (!editor?.executeEdits || !range) throw new Error("No editable document is mounted.");
+  if (editor.getRawOptions?.().readOnly) throw new Error("The document is read-only.");
+  editor.pushUndoStop?.();
+  if (!editor.executeEdits("zoc.extension.setText", [{ range, text, forceMoveMarkers: true }]))
+    throw new Error("The editor refused this replacement.");
+  editor.pushUndoStop?.();
 }
 
 /**

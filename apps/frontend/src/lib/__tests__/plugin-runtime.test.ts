@@ -1,3 +1,6 @@
+import { patchWorkingPage, resetWorkingPage } from "@/screens/working-page-store";
+import { setActiveEditor } from "../editor-actions";
+import type { RuntimeCommandRequest } from "@zoc-studio/shared-types";
 import { test, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   createDefaultPluginSandbox,
@@ -11,9 +14,10 @@ import {
   getPlugin,
   installPlugin,
   registerPluginCommand,
+  reloadSavedPlugins,
   setPluginEnabled,
 } from "../plugins";
-import { __resetTrustForTests, setRunMode, setTrust } from "../trust";
+import { __resetTrustForTests, setRunMode, setTrust, setTrustWorkspace } from "../trust";
 import { getCommand } from "../commands";
 
 const realLocalStorage = globalThis.localStorage;
@@ -68,13 +72,17 @@ const CODED_PLUGIN = {
 const CODE = "zoc.commands.register('coded.hello', function(){});";
 
 beforeEach(() => {
+  resetWorkingPage();
   vi.stubGlobal("localStorage", fakeStorage());
   __resetPluginHostForTests();
   __resetTrustForTests();
+  setTrustWorkspace("/workspace");
   setTrust("trusted");
   setRunMode("all"); // plugin command execution is allowed
 });
 afterEach(() => {
+  resetWorkingPage();
+  setActiveEditor(null);
   vi.stubGlobal("localStorage", realLocalStorage);
   __resetPluginHostForTests();
   __resetTrustForTests();
@@ -121,7 +129,7 @@ test("a restricted workspace blocks command invocation (no sandbox call)", () =>
   const dispose = initPluginRuntime(sandbox);
 
   setTrust("restricted"); // plugin execution is denied by the permission engine
-  getCommand("coded.hello")?.run();
+  expect(() => getCommand("coded.hello")?.run()).toThrow("Workspace is restricted");
   expect(sandbox.invoked).toEqual([]); // gated: never routed to the worker
   dispose();
 });
@@ -152,50 +160,136 @@ test("dispose detaches the invoker and stops all workers", () => {
   expect(sandbox.invoked).toEqual([]);
 });
 
-test("plugin terminal execution uses shell argv, bounds output, and cleans up", async () => {
-  const spawnTerminal = vi.fn(async () => ({ id: "term-1" }));
-  const stopTerminal = vi.fn(async () => ({ id: "term-1" }));
-  const terminalStream = vi.fn(async function* () {
-    yield { type: "data" as const, chunk: "x".repeat(500) };
-    yield { type: "exit" as const, code: 0 };
+test("extension command admission preserves argv, then mounts and awaits the canonical owner", async () => {
+  const order: string[] = [];
+  const admit = vi.fn(async (_request: RuntimeCommandRequest) => {
+    order.push("admit");
+    return { runId: "run_ext", sessionId: "s_ext" };
   });
-
-  const output = await runPluginTerminalCommand("printf test", {
-    client: { spawnTerminal, stopTerminal, terminalStream } as never,
-    platform: "unix",
-    cwd: "/workspace",
-    maxOutputChars: 128,
+  const present = vi.fn(async () => {
+    order.push("present");
   });
-
-  expect(spawnTerminal).toHaveBeenCalledWith("/bin/sh", {
-    args: ["-lc", "printf test"],
-    cwd: "/workspace",
-    cols: 120,
-    rows: 30,
+  const wait = vi.fn(async () => {
+    order.push("wait");
+    return { exitCode: 0, stdout: "done", stderr: "", timedOut: false };
   });
-  expect(output).toHaveLength(128);
-  expect(output).toContain("[plugin output truncated]");
-  expect(stopTerminal).toHaveBeenCalledWith("term-1");
+  const cancel = vi.fn(async () => {});
+  const controller = new AbortController();
+  const result = await runPluginTerminalCommand(
+    { command: "python", args: ["safe script.py", "$(dangerous)", ""], cwd: "src", timeoutMs: 100 },
+    {
+      workspaceRoot: "/workspace",
+      owner: { pluginId: "coded", invocationId: "invocation-1", signal: controller.signal },
+      qualify: async () => ({
+        endpoint: { baseUrl: "http://runtime", port: 1, token: "token" },
+        capability: {
+          schemaVersion: 1,
+          workspaceRoot: "/workspace",
+          workspaceGeneration: "launch-1",
+          supported: true,
+          reason: null,
+          strictArgv: true,
+          isolationRequired: true,
+          approvalScope: "call",
+        },
+      }),
+      createSession: async () => ({ id: "s_ext" }),
+      admit,
+      present,
+      wait,
+      cancel,
+    },
+  );
+  expect(result.stdout).toBe("done");
+  expect(order).toEqual(["admit", "present", "wait"]);
+  expect(admit.mock.calls[0]?.[0]).toMatchObject({
+    command: "python",
+    args: ["safe script.py", "$(dangerous)", ""],
+    cwd: "src",
+    pluginId: "coded",
+    idempotencyKey: "extension:invocation-1",
+    workspaceGeneration: "launch-1",
+  });
+  expect(cancel).not.toHaveBeenCalled();
 });
 
-test("plugin terminal timeout aborts the stream and stops the backend", async () => {
-  const spawnTerminal = vi.fn(async () => ({ id: "term-timeout" }));
-  const stopTerminal = vi.fn(async () => ({ id: "term-timeout" }));
-  const terminalStream = vi.fn(async function* (_id: string, signal?: AbortSignal) {
-    await new Promise<void>((_resolve, reject) => {
-      signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
-        once: true,
-      });
-    });
-  });
+test("legacy shell strings fail before any admission", async () => {
+  const qualify = vi.fn();
+  await expect(runPluginTerminalCommand("printf test", { qualify })).rejects.toThrow(
+    "Shell command strings are unsupported",
+  );
+  expect(qualify).not.toHaveBeenCalled();
+});
 
-  await expect(
-    runPluginTerminalCommand("sleep forever", {
-      client: { spawnTerminal, stopTerminal, terminalStream } as never,
-      timeoutMs: 5,
+test("presentation failure and worker cancellation cancel the admitted command", async () => {
+  const controller = new AbortController();
+  const cancel = vi.fn(async () => {});
+  const common = {
+    workspaceRoot: "/workspace",
+    owner: { pluginId: "coded", invocationId: "invoke-cancel", signal: controller.signal },
+    qualify: async () => ({
+      endpoint: { baseUrl: "http://runtime", port: 1, token: "token" },
+      capability: {
+        schemaVersion: 1 as const,
+        workspaceRoot: "/workspace",
+        workspaceGeneration: "launch-1",
+        supported: true,
+        reason: null,
+        strictArgv: true as const,
+        isolationRequired: true as const,
+        approvalScope: "call" as const,
+      },
     }),
-  ).rejects.toThrow("timed out");
-  expect(stopTerminal).toHaveBeenCalledWith("term-timeout");
+    createSession: async () => ({ id: "s_ext" }),
+    admit: async () => ({ runId: "run_cancel", sessionId: "s_ext" }),
+    cancel,
+  };
+  const wait = vi.fn();
+  await expect(
+    runPluginTerminalCommand(
+      { command: "test", args: [] },
+      {
+        ...common,
+        present: async () => {
+          throw new Error("foreign workspace");
+        },
+        wait,
+      },
+    ),
+  ).rejects.toThrow("foreign workspace");
+  expect(cancel).toHaveBeenCalledWith("run_cancel");
+  expect(wait).not.toHaveBeenCalled();
+  cancel.mockClear();
+  await expect(
+    runPluginTerminalCommand(
+      { command: "test", args: [] },
+      {
+        ...common,
+        present: async () => {
+          controller.abort(new Error("worker stopped"));
+        },
+        wait,
+      },
+    ),
+  ).rejects.toThrow("worker stopped");
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
+test("foreign persisted code reload revokes the old worker even with unchanged plugin version", () => {
+  installPlugin(CODED_PLUGIN, "zip", CODE);
+  const sandbox = new FakeSandbox();
+  const dispose = initPluginRuntime(sandbox);
+  const key = Array.from({ length: localStorage.length }, (_, index) =>
+    localStorage.key(index),
+  ).find((item) => item?.includes("plugin") && localStorage.getItem(item)?.includes(CODE));
+  expect(key).toBeTruthy();
+  const raw = localStorage.getItem(key!)!;
+  const changedCode = CODE.replace("function(){}", "function(){ return 1; }");
+  localStorage.setItem(key!, raw.replace(CODE, changedCode));
+  reloadSavedPlugins();
+  expect(sandbox.stopped).toContain("coded");
+  expect(sandbox.loaded.at(-1)).toEqual(["coded", changedCode]);
+  dispose();
 });
 
 test("default plugin storage namespaces values by the owning worker", async () => {
@@ -222,7 +316,12 @@ test("default plugin storage namespaces values by the owning worker", async () =
   const originalWorker = globalThis.Worker;
   vi.stubGlobal("Worker", BridgeWorker as unknown as typeof Worker);
   try {
-    const sandbox = createDefaultPluginSandbox(async () => "");
+    const sandbox = createDefaultPluginSandbox(async () => ({
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+    }));
     sandbox.load("plugin.one", "code");
     sandbox.load("plugin.two", "code");
     const [one, two] = BridgeWorker.instances;
@@ -268,6 +367,104 @@ test("default plugin storage namespaces values by the owning worker", async () =
     expect(two.posted).toContainEqual({ type: "api-response", reqId: 4, ok: true, value: "two" });
     sandbox.stopAll();
   } finally {
+    vi.stubGlobal("Worker", originalWorker);
+  }
+});
+
+test("worker activation cannot read or edit a restricted workspace editor", async () => {
+  class EditorWorker implements SandboxWorker {
+    static instance: EditorWorker;
+    posted: HostMessage[] = [];
+    onmessage: ((event: { data: WorkerMessage }) => void) | null = null;
+    onerror = null;
+    constructor() {
+      EditorWorker.instance = this;
+    }
+    postMessage(message: HostMessage) {
+      this.posted.push(message);
+    }
+    terminate() {}
+  }
+  const originalWorker = globalThis.Worker;
+  vi.stubGlobal("Worker", EditorWorker);
+  const getValue = vi.fn(() => "private document");
+  const executeEdits = vi.fn(() => true);
+  const pushUndoStop = vi.fn(() => true);
+  setActiveEditor({
+    getModel: () => ({ getValue, getValueInRange: getValue, getFullModelRange: () => ({}) }),
+    getSelection: () => ({}),
+    executeEdits,
+    pushUndoStop,
+  });
+  patchWorkingPage({ workspaceRoot: "/workspace" });
+  setTrust("restricted");
+  const sandbox = createDefaultPluginSandbox();
+  sandbox.load("reader", "code");
+  try {
+    for (const [reqId, method, args] of [
+      [1, "getText", []],
+      [2, "getSelection", []],
+      [3, "setText", ["replacement"]],
+    ] as const)
+      EditorWorker.instance.onmessage?.({
+        data: {
+          type: "api-request",
+          pluginId: "spoofed",
+          reqId,
+          api: "editor",
+          method,
+          args: [...args],
+        },
+      });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getValue).not.toHaveBeenCalled();
+    expect(executeEdits).not.toHaveBeenCalled();
+    expect(
+      EditorWorker.instance.posted.filter((message) => message.type === "api-response"),
+    ).toHaveLength(3);
+    setTrust("trusted");
+    setRunMode("ask");
+    EditorWorker.instance.onmessage?.({
+      data: {
+        type: "api-request",
+        pluginId: "reader",
+        reqId: 4,
+        api: "editor",
+        method: "getText",
+        args: [],
+      },
+    });
+    EditorWorker.instance.onmessage?.({
+      data: {
+        type: "api-request",
+        pluginId: "reader",
+        reqId: 5,
+        api: "editor",
+        method: "setText",
+        args: ["blocked change"],
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getValue).toHaveBeenCalledOnce();
+    expect(executeEdits).not.toHaveBeenCalled();
+    setRunMode("all");
+    EditorWorker.instance.onmessage?.({
+      data: {
+        type: "api-request",
+        pluginId: "reader",
+        reqId: 6,
+        api: "editor",
+        method: "setText",
+        args: ["allowed change"],
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(executeEdits).toHaveBeenCalledWith("zoc.extension.setText", [
+      expect.objectContaining({ text: "allowed change" }),
+    ]);
+    expect(pushUndoStop).toHaveBeenCalledTimes(2);
+  } finally {
+    sandbox.stopAll();
     vi.stubGlobal("Worker", originalWorker);
   }
 });

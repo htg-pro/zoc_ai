@@ -207,6 +207,7 @@ from zocai_gateway.project_tests import (
 from zocai_gateway.react import McpDispatch, PermissionGate, ReActExecutor, ToolModelFn
 from zocai_gateway.reasoning import split_reasoning
 from zocai_gateway.remediation import RemediationLoop
+from zocai_gateway.run_history import CANCELLED_TAG
 from zocai_gateway.security import log_security_event
 from zocai_gateway.stage_view import StageState
 from zocai_gateway.stages import Stage
@@ -268,8 +269,75 @@ _ISOLATED_IGNORE_NAMES = frozenset(
         ".pytest_cache",
         ".venv",
         "venv",
+        # Build output from the engines and toolchains a workspace is *not* only ever a web repo.
+        # Added after a real incident: opening an Unreal project put its `Intermediate/` tree — several
+        # gigabytes of generated `.gen.cpp` — into the review copy, filled the target filesystem and
+        # took the run down with it. None of these is a source of truth; all of them regenerate.
+        "Intermediate",
+        "Binaries",
+        "DerivedDataCache",
+        "Saved",
+        "obj",
+        "out",
+        ".gradle",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".terraform",
+        ".ccls-cache",
+        ".sconsign.dblite",
     }
 )
+
+# Where review copies live: a real directory on disk, beside the other Desktop_Core-owned state.
+#
+# **Not** `tempfile.mkdtemp()`'s default. On most current Linux desktops `/tmp` is a `tmpfs`, which is
+# RAM — so copying a workspace there charged the copy against the same memory the model needs. On the
+# machine this was found on that meant a 6.7 GB copy in a 7.4 GB tmpfs on a 15 GB box already holding a
+# 10.7 GB model in VRAM: the filesystem hit ENOSPC, the run died, and the leaked copy went on occupying
+# a third of system memory until the next reboot.
+#
+# Read through `_review_root()`, never directly: this is the documented default for the unoverridden
+# case, and `ZOC_STUDIO_HOME` has to be able to redirect it.
+_REVIEW_ROOT = Path.home() / ".zoc-studio" / "reviews"
+
+
+def _review_root() -> Path:
+    """The directory review copies are made in, created if it does not exist.
+
+    ``$ZOC_STUDIO_HOME/.zoc-studio/reviews`` when it can be created, and the system temp directory when
+    it cannot — a read-only or quota-bound home must not stop a run, which is what the ``/tmp`` this
+    replaced always got right by accident. The env var is the convention ``security.py``,
+    ``memory/project_memory.py`` and ``context/index_store.py`` already resolve their paths through, and
+    resolving per call rather than at import is what makes it overridable at all.
+
+    Falling back to a possibly-``tmpfs`` location is safe now in a way it was not before, and for one
+    reason: the caller measures the copy against :func:`shutil.disk_usage` of *this* directory. On a
+    tmpfs, free space **is** free RAM, so the same check that refuses a copy too large for a disk refuses
+    one too large for memory. The failure mode this whole change exists to remove is closed either way.
+    """
+    home = Path(os.environ.get("ZOC_STUDIO_HOME", Path.home()))
+    root = home / ".zoc-studio" / "reviews"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+    except OSError:
+        return Path(tempfile.gettempdir())
+
+
+# A review copy older than this is from a run that is gone — a crash, a kill, or a power loss, none of
+# which reaches `cleanup()`. Swept on the next run rather than left to accumulate.
+_REVIEW_STALE_SECONDS = 6 * 60 * 60
+
+# Free space a review copy must leave behind, over and above its own measured size. A copy that fills
+# the disk to the last byte breaks everything else on the machine, so the check refuses earlier.
+_REVIEW_FREE_MARGIN_BYTES = 2 * 1024**3
+
+# How many failed paths a copy error names before it stops. `shutil.copytree` raises one `shutil.Error`
+# carrying *every* failure, and on an out-of-space copy of a large tree that is one log line of tens of
+# megabytes — the "very long log" symptom, and a real cost when the log is written to the same full
+# filesystem that caused it.
+_COPY_ERROR_SAMPLE = 3
 
 # Concrete tier stubs, one per Model_Tier, used by the default model loader so
 # the hot-swap can load a replacement tier without a real runtime.
@@ -392,6 +460,18 @@ class DefaultAgentBrain:
         return prompt
 
 
+class RunSetupError(RuntimeError):
+    """A run that cannot be *started*, with a message safe to show the user verbatim.
+
+    Distinct from :class:`ModelUnavailableError`, which is a failure of a run already under way: this is
+    raised out of ``RunPipeline.__init__`` before any model is contacted, and the only thing that raises
+    it today is the review-before-apply copy — a workspace too large for the free space, or a copy that
+    failed part-way. Both are conditions the user can act on ("free space, or turn review off"), which is
+    why the message is a sentence rather than a traceback, and why it is bounded: the failure it most
+    often reports arrives as a `shutil.Error` naming every file that could not be copied.
+    """
+
+
 class ModelUnavailableError(RuntimeError):
     """A model transport/provider failure that closes the run, naming the provider (R6.6).
 
@@ -406,6 +486,7 @@ class ModelUnavailableError(RuntimeError):
     def __init__(self, *, provider: str | None, cause: Exception | None = None) -> None:
         self.provider = provider
         self.cause = cause
+        self.code = getattr(cause, "code", ErrorCode.MODEL_UNAVAILABLE)
         name = provider or "unknown"
         detail = f": {cause}" if cause is not None else ""
         super().__init__(f"model provider {name!r} is unavailable{detail}")
@@ -441,7 +522,7 @@ class RuntimeAgentBrain(DefaultAgentBrain):
                 system_prompt=_thinking_system_prompt(context, user_prompt=thinking_request.prompt),
                 timeout=60.0,
             )
-        except ModelContextWindowError:
+        except (ModelContextWindowError, ProviderAuthError):
             raise
         except ModelRuntimeError as exc:
             # R6.6: a transport/provider failure is a real failure and closes
@@ -486,9 +567,11 @@ class RuntimeAgentBrain(DefaultAgentBrain):
                 response_format=response_format if supports_response_format else None,
                 timeout=120.0,
             )
-        except ModelContextWindowError:
+        except (ModelContextWindowError, ProviderAuthError):
             raise
-        except ModelRuntimeError:
+        except ModelRuntimeError as exc:
+            if getattr(exc, "code", None) == ErrorCode.OFFLINE:
+                raise
             if not supports_response_format:
                 raise
             supports_response_format = False
@@ -550,7 +633,7 @@ class RuntimeAgentBrain(DefaultAgentBrain):
                 ),
                 timeout=120.0,
             )
-        except ModelContextWindowError:
+        except (ModelContextWindowError, ProviderAuthError):
             raise
         except ModelRuntimeError as exc:
             raise RuntimeError(f"model planner failed: {exc}") from exc
@@ -591,7 +674,7 @@ class RuntimeAgentBrain(DefaultAgentBrain):
                 ),
                 timeout=120.0,
             )
-        except ModelContextWindowError:
+        except (ModelContextWindowError, ProviderAuthError):
             raise
         except ModelRuntimeError as exc:
             raise RuntimeError(f"model remediation failed: {exc}") from exc
@@ -1130,6 +1213,9 @@ class ReActApplyExecutor:
     check_permission: PermissionGate | None = None
     wait_for_approval: ReviewDecisionWaiter | None = None
     capability_gate: Callable[[Capability], Decision] | None = None
+    #: Pending user interjections, drained by the loop between steps (``POST /v1/agent/interject``).
+    interject_source: Callable[[], Sequence[str]] | None = None
+    check_cancelled: Callable[[], None] | None = None
 
     def apply(self) -> ApplyResult:
         outcome = ReActExecutor(
@@ -1147,6 +1233,8 @@ class ReActApplyExecutor:
             check_permission=self.check_permission,
             wait_for_permission=self.wait_for_approval,
             capability_gate=self.capability_gate,
+            interject_source=self.interject_source,
+            check_cancelled=self.check_cancelled,
         ).run()
         return ApplyResult(
             applied=outcome.applied_diffs,
@@ -1185,6 +1273,8 @@ class RunPipeline:
         model_loader: ModelLoader = default_model_loader,
         wait_for_review_decision: ReviewDecisionWaiter | None = None,
         wait_for_approval_decision: ReviewDecisionWaiter | None = None,
+        interject_source: Callable[[], Sequence[str]] | None = None,
+        cancellation_error_tag: Callable[[], str] | None = None,
         file_selector: FileSelector | None = None,
         workspace_indexer: WorkspaceIndexer | None = None,
         index_session_id: str | None = None,
@@ -1230,6 +1320,8 @@ class RunPipeline:
         self._ask_streamed = False
         self._wait_for_review_decision = wait_for_review_decision
         self._wait_for_approval_decision = wait_for_approval_decision
+        self._interject_source = interject_source
+        self._cancellation_error_tag = cancellation_error_tag
         self._project_test_runner = project_test_runner
         self.apply_strategy = apply_strategy
         self._run_with_tools = run_with_tools
@@ -1336,19 +1428,102 @@ class RunPipeline:
 
     @staticmethod
     def _create_isolated_workspace(source: Path) -> Path:
-        """Copy the workspace to a temp directory for review-before-apply runs."""
-        target = Path(tempfile.mkdtemp(prefix="zoc-agent-review-"))
+        """Copy the workspace to a review-before-apply directory on disk.
+
+        Three things this does that the one-line ``mkdtemp`` + ``copytree`` it replaces did not, each
+        one a failure seen on a real machine:
+
+        * **It copies to disk, never to RAM.** See :data:`_REVIEW_ROOT`.
+        * **It refuses a copy that will not fit**, naming the size and the free space, instead of
+          writing until ENOSPC and leaving a half-copy behind.
+        * **It bounds its own error.** ``shutil.copytree`` collects every per-file failure into a single
+          exception; on a large tree that message is tens of megabytes.
+        """
+        RunPipeline._sweep_stale_reviews()
+        root = _review_root()
+
         if not source.exists():
-            target.mkdir(parents=True, exist_ok=True)
-            return target
-        shutil.copytree(
-            source,
-            target,
-            dirs_exist_ok=True,
-            ignore=lambda _dir, names: [name for name in names if name in _ISOLATED_IGNORE_NAMES],
-        )
-        RunPipeline._link_isolated_dependencies(source, target)
+            return Path(tempfile.mkdtemp(prefix="zoc-agent-review-", dir=root))
+
+        needed = RunPipeline._measure_copy_bytes(source)
+        free = shutil.disk_usage(root).free
+        if needed + _REVIEW_FREE_MARGIN_BYTES > free:
+            raise RunSetupError(
+                "Cannot review changes in an isolated copy: it needs about "
+                f"{needed / 1024**3:.1f} GB and only {free / 1024**3:.1f} GB is free on "
+                f"{root}. Free space, or turn off review-before-apply to run in place."
+            )
+
+        target = Path(tempfile.mkdtemp(prefix="zoc-agent-review-", dir=root))
+        try:
+            shutil.copytree(
+                source,
+                target,
+                dirs_exist_ok=True,
+                ignore=lambda _dir, names: [
+                    name for name in names if name in _ISOLATED_IGNORE_NAMES
+                ],
+            )
+            RunPipeline._link_isolated_dependencies(source, target)
+        except BaseException as exc:
+            # A partial copy that looks like a workspace is worse than none: the agent would edit an
+            # incomplete tree and the merge would delete whatever failed to copy.
+            shutil.rmtree(target, ignore_errors=True)
+            raise RunSetupError(RunPipeline._describe_copy_failure(exc)) from exc
         return target
+
+    @staticmethod
+    def _measure_copy_bytes(source: Path) -> int:
+        """Size of what would actually be copied, with the pruned directories left out.
+
+        Walks rather than trusting ``du``: the prune list is the same one ``copytree``'s ``ignore``
+        applies, so the estimate and the copy cannot disagree about a multi-gigabyte build tree.
+        Symlinks are counted as nothing, which is what they cost — ``_link_isolated_dependencies``
+        deliberately links the heavy dependency trees rather than copying them.
+        """
+        total = 0
+        for current, dirnames, filenames in os.walk(source, followlinks=False):
+            dirnames[:] = [name for name in dirnames if name not in _ISOLATED_IGNORE_NAMES]
+            for name in filenames:
+                path = Path(current) / name
+                if path.is_symlink():
+                    continue
+                with contextlib.suppress(OSError):
+                    total += path.stat().st_size
+        return total
+
+    @staticmethod
+    def _describe_copy_failure(exc: BaseException) -> str:
+        """One short sentence from a `shutil.Error` that may carry thousands of entries."""
+        reasons = getattr(exc, "args", None)
+        entries = reasons[0] if reasons and isinstance(reasons[0], list) else None
+        if not entries:
+            return f"Could not create the isolated review copy: {exc}"
+        head = "; ".join(str(entry[-1])[:200] for entry in entries[:_COPY_ERROR_SAMPLE])
+        more = len(entries) - min(len(entries), _COPY_ERROR_SAMPLE)
+        suffix = f" (+{more} more)" if more > 0 else ""
+        return f"Could not create the isolated review copy: {head}{suffix}"
+
+    @staticmethod
+    def _sweep_stale_reviews() -> None:
+        """Delete review copies whose run is gone.
+
+        `cleanup()` runs when a run reaches a terminal state, which a crash, a SIGKILL and a power loss
+        all skip — so without this the copies accumulate until the filesystem is full. The legacy
+        ``/tmp`` location is swept too, because that is where every copy made before this change went and
+        those are the ones sitting in RAM right now.
+        """
+        cutoff = time.time() - _REVIEW_STALE_SECONDS
+        roots = [_review_root(), Path(tempfile.gettempdir())]
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for entry in root.glob("zoc-agent-review-*"):
+                if not entry.is_dir():
+                    continue
+                with contextlib.suppress(OSError):
+                    if entry.stat().st_mtime < cutoff:
+                        shutil.rmtree(entry, ignore_errors=True)
 
     @staticmethod
     def _link_isolated_dependencies(source: Path, target: Path) -> None:
@@ -1934,6 +2109,10 @@ class RunPipeline:
                         f"{decision.reason} Permission required for {name!r} "
                         f"({target!r}); approve to proceed or reject to skip."
                     ),
+                    # Same rule as `react.py`'s gate: the renderer's "always allow …" builds a command
+                    # allowlist entry from this, so only a terminal target — a real command line — is a
+                    # legitimate value. See the note there.
+                    operation=target if kind == "terminal" and target else None,
                 )
             )
             verdict = self._wait_for_approval_decision(_PERMISSION_DECISION_TIMEOUT_SECONDS)
@@ -2105,6 +2284,7 @@ class RunPipeline:
                 return self._run_ask(self.path)
             return self._run_agent()
         except RunCancelled:
+            self._mark_cancelled_in_diary()
             self._close()
             return RunResult(
                 mode=self.path.mode,
@@ -2112,6 +2292,37 @@ class RunPipeline:
                 stage=Stage.ERROR_CLOSED,
                 stages=(Stage.ERROR_CLOSED,),
             )
+
+    def _mark_cancelled_in_diary(self) -> None:
+        """Write the R3.10 error terminal so the run history knows this run stopped.
+
+        ``RunChannel.cancel`` already emitted the user-facing ``error`` frame coded
+        ``run_cancelled``, but that frame is put straight onto the SSE queue and never
+        passes the emit gate — so it is not mirrored to the Session_Diary (R9.3).
+        Nothing else marks the end either: this path returns without driving the FSM
+        to a terminal stage, so the diary's last word for a cancelled run was
+        whatever it happened to be doing. ``run_history`` reads that as *running*,
+        which is how a stopped run showed up in Activity as still going, for ever.
+
+        The gate mirrors independently of its sink, so this reaches the diary even
+        though the channel is already closed and drops the frame for SSE. The
+        ``cancelled`` tag is what tells ``run_history._state_of`` this was a Stop and
+        not a crash. Timeout and shutdown aborts use their supplied failure tag
+        so durable history retains the same outcome as the run registry.
+        """
+        try:
+            FSM(
+                initial=Stage.INTAKE,
+                run_id=self.run_id,
+                emit=self._emit,
+                emit_stage_reports=True,
+            ).fail(
+                self._cancellation_error_tag()
+                if self._cancellation_error_tag is not None
+                else CANCELLED_TAG
+            )
+        except Exception:  # pragma: no cover - a closing run must not raise here
+            logger.warning("failed to record cancellation of run %s in the diary", self.run_id)
 
     def _check_cancelled(self) -> None:
         """Stop at a side-effect boundary when this run alone was cancelled."""
@@ -2128,12 +2339,28 @@ class RunPipeline:
         three are emitted as raw text chunks on the Ask channel and then the
         stream is closed.
         """
-        result = path.execute(
-            self.original_request,
-            generate=lambda _prompt, context: self._ask_response(self.request.prompt, context),
-            workspace_root=self.workspace_root,
-            rag_matcher=self.rag_matcher,
-        )
+        try:
+            result = path.execute(
+                self.original_request,
+                generate=lambda _prompt, context: self._ask_response(self.request.prompt, context),
+                workspace_root=self.workspace_root,
+                rag_matcher=self.rag_matcher,
+            )
+        except ModelRuntimeError as exc:
+            # An inference failure is a failed turn, even when some answer
+            # tokens arrived first. Preserve the typed error so the composer
+            # can recover (for example, by asking for a replacement API key),
+            # and never persist the error as a successful assistant answer.
+            self._check_cancelled()
+            if self._failure_sink is not None:
+                self._failure_sink(str(exc), getattr(exc, "code", ErrorCode.RUN_FAILED))
+            self._close()
+            return RunResult(
+                mode=Mode.ASK,
+                run_id=self.run_id,
+                stage=Stage.ERROR_CLOSED,
+                stages=(Stage.ERROR_CLOSED,),
+            )
         self._check_cancelled()
         if isinstance(result, AskResponse):
             text = result.text
@@ -2153,28 +2380,19 @@ class RunPipeline:
         )
 
     def _ask_response(self, prompt: str, context: AskContext) -> str:
-        try:
-            configured = generate_text_stream(
-                self.request,
-                system_prompt=_ask_system_prompt(context),
-                timeout=60.0,
-                on_token=self._emit_ask_token,
-            )
-        except ModelRuntimeError as exc:
-            message = f"Model request failed: {exc}"
-            if self._ask_streamed:
-                self._channel.emit_text(f"\n\n{message}")
-            return message
+        configured = generate_text_stream(
+            self.request,
+            system_prompt=_ask_system_prompt(context),
+            timeout=60.0,
+            on_token=self._emit_ask_token,
+        )
         if configured:
             return configured
-        try:
-            configured = generate_text(
-                self.request,
-                system_prompt=_ask_system_prompt(context),
-                timeout=60.0,
-            )
-        except ModelRuntimeError as exc:
-            return f"Model request failed: {exc}"
+        configured = generate_text(
+            self.request,
+            system_prompt=_ask_system_prompt(context),
+            timeout=60.0,
+        )
         if configured:
             return configured
         return self.brain.ask_response(prompt, context)
@@ -2375,7 +2593,7 @@ class RunPipeline:
             reason = self._report_provider_auth(exc)
             fsm.fail(reason)
             stages.append(Stage.ERROR_CLOSED)
-            self._remember_failure(reason)
+            self._remember_failure(reason, code=exc.code)
             self._close()
             return RunResult(
                 mode=Mode.AGENT,
@@ -2403,7 +2621,7 @@ class RunPipeline:
             logger.exception("run %s failed during private thinking", self.run_id)
             fsm.fail(reason)
             stages.append(Stage.ERROR_CLOSED)
-            self._remember_failure(reason)
+            self._remember_failure(reason, code=getattr(exc, "code", ErrorCode.RUN_FAILED))
             self._close()
             return RunResult(
                 mode=Mode.AGENT,
@@ -2431,7 +2649,7 @@ class RunPipeline:
             logger.exception("run %s failed during MAP_FILES", self.run_id)
             fsm.fail(reason)
             stages.append(Stage.ERROR_CLOSED)
-            self._remember_failure(reason)
+            self._remember_failure(reason, code=getattr(exc, "code", ErrorCode.RUN_FAILED))
             self._close()
             return RunResult(
                 mode=Mode.AGENT,
@@ -2574,12 +2792,12 @@ class RunPipeline:
             )
             context = self._context_with_memory(context, memory)
         except Exception as exc:
-            if isinstance(exc, ModelContextWindowError):
+            if isinstance(exc, (ModelContextWindowError, ProviderAuthError)):
                 reason = str(exc)
                 failure_code = exc.code
             else:
                 reason = f"edit_plan failed: {type(exc).__name__}: {exc}"
-                failure_code = ErrorCode.RUN_FAILED
+                failure_code = getattr(exc, "code", ErrorCode.RUN_FAILED)
             logger.exception("run %s failed while planning edits", self.run_id)
             fsm.fail(reason)
             stages.append(Stage.ERROR_CLOSED)
@@ -2716,6 +2934,8 @@ class RunPipeline:
                         capability_gate=lambda capability: check_capability(
                             self.request.mode, approved=plan_approved, capability=capability
                         ),
+                        interject_source=self._interject_source,
+                        check_cancelled=self._check_cancelled,
                     )
                 else:
                     executor = SinglePassApplyExecutor(
@@ -3033,6 +3253,8 @@ def execute_run(
     rag_matcher: RagMatcher | None = None,
     wait_for_review_decision: ReviewDecisionWaiter | None = None,
     wait_for_approval_decision: ReviewDecisionWaiter | None = None,
+    interject_source: Callable[[], Sequence[str]] | None = None,
+    cancellation_error_tag: Callable[[], str] | None = None,
     file_selector: FileSelector | None = None,
     workspace_indexer: WorkspaceIndexer | None = None,
     index_session_id: str | None = None,
@@ -3080,6 +3302,8 @@ def execute_run(
             rag_matcher=rag_matcher,
             wait_for_review_decision=wait_for_review_decision,
             wait_for_approval_decision=wait_for_approval_decision,
+            interject_source=interject_source,
+            cancellation_error_tag=cancellation_error_tag,
             file_selector=file_selector,
             workspace_indexer=workspace_indexer,
             index_session_id=index_session_id,

@@ -9,7 +9,7 @@ import {
   serverForLanguage,
   type ServerName,
 } from "../lsp-registry";
-import type { LanguageServerState } from "../lsp-connection";
+import type { LanguageServerState, LanguageServerStatus } from "../lsp-connection";
 import { formatLspStatus, isLspActive, lspIndicatorViews } from "../lsp-status";
 
 const STATES: LanguageServerState[] = ["starting", "connected", "error"];
@@ -24,8 +24,10 @@ const languageIdArb = fc.oneof(
 );
 const openFilesArb = fc.array(fc.record({ language: languageIdArb }), { maxLength: 25 });
 const serverStatesArb = fc
-  .array(fc.tuple(fc.constantFrom(...SERVERS), fc.constantFrom(...STATES)), { maxLength: 3 })
-  .map((pairs) => new Map<ServerName, LanguageServerState>(pairs));
+  .array(fc.tuple(fc.constantFrom(...SERVERS), fc.record({ state: fc.constantFrom(...STATES) })), {
+    maxLength: 3,
+  })
+  .map((pairs) => new Map<ServerName, LanguageServerStatus>(pairs));
 
 describe("lsp-status formatter", () => {
   it("Property 9: Status view derivation — non-empty label + tone busy/ok/error", () => {
@@ -45,7 +47,7 @@ describe("lsp-status formatter", () => {
     fc.assert(
       fc.property(languageIdArb, serverStatesArb, (id, serverStates) => {
         const server = serverForLanguage(id);
-        const expected = server !== undefined && serverStates.get(server) === "connected";
+        const expected = server !== undefined && serverStates.get(server)?.state === "connected";
         expect(isLspActive(id, serverStates)).toBe(expected);
       }),
       { numRuns: 200 },
@@ -66,7 +68,7 @@ describe("lsp-status formatter", () => {
         // each view reflects its mapped server's state (default starting)
         for (const v of views) {
           const server = serverForLanguage(v.languageId) as ServerName;
-          expect(v.state).toBe(serverStates.get(server) ?? "starting");
+          expect(v.state).toBe(serverStates.get(server)?.state ?? "starting");
         }
       }),
       { numRuns: 200 },

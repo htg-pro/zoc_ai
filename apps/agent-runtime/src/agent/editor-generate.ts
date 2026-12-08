@@ -31,9 +31,15 @@
 
 import { streamText } from "ai";
 
-import { resolveKey, type SecretSource } from "../providers/keys.ts";
-import { resolveModel } from "../providers/registry.ts";
+import { fetchWithProviderKey, resolveKey, type SecretSource } from "../providers/keys.ts";
+import { isLocalProvider, resolveModel, type ModelRef } from "../providers/registry.ts";
 import type { EditorGenerateRequest } from "../http/editor-routes.ts";
+import {
+  modelFetchThrough,
+  qualifyLocalModelStatus,
+  type ModelQualifier,
+} from "./task-model-qualification.ts";
+import { ProviderDrainTracker } from "./provider-drain.ts";
 
 /** Providers that name no real model, so there is nothing to ask. */
 const UNCONFIGURED = new Set(["", "mock"]);
@@ -53,8 +59,33 @@ export interface EditorGeneratorDeps {
   readonly fetch?: typeof globalThis.fetch;
   /** Injected in tests, so the generator is assertable without a provider. */
   readonly streamImpl?: typeof streamText;
+  readonly qualifyModel?: ModelQualifier;
+  readonly cloudFetch?: typeof globalThis.fetch;
+  readonly acquireSlot?: (providerId: string, signal: AbortSignal) => Promise<() => void>;
 }
 
+function editorModelSelection(
+  selection: Pick<EditorGenerateRequest, "provider" | "modelId" | "baseUrl">,
+): ModelRef {
+  const provider = (selection.provider ?? "").trim();
+  const modelId = (selection.modelId ?? "").trim();
+  if (UNCONFIGURED.has(provider) || modelId.length === 0)
+    throw new Error("No editor model is selected.");
+  if (selection.baseUrl != null && !isLocalProvider(provider))
+    throw new Error("Custom cloud editor endpoints are unsupported.");
+  return {
+    provider,
+    modelId,
+    ...(selection.baseUrl == null ? {} : { baseUrl: selection.baseUrl }),
+  };
+}
+
+export async function qualifyEditorSelection(
+  selection: Pick<EditorGenerateRequest, "provider" | "modelId" | "baseUrl">,
+  qualify: ModelQualifier,
+): Promise<ModelRef> {
+  return qualify(editorModelSelection(selection));
+}
 /**
  * Build the `generate` port `registerEditorRoutes` takes.
  *
@@ -65,41 +96,51 @@ export function createEditorGenerator(
   deps: EditorGeneratorDeps,
 ): (request: EditorGenerateRequest) => AsyncIterable<string> {
   const stream = deps.streamImpl ?? streamText;
+  const qualify = deps.qualifyModel ?? ((model) => qualifyLocalModelStatus(model, null));
 
   return function generate(request: EditorGenerateRequest): AsyncIterable<string> {
     return (async function* run() {
-      const provider = (request.provider ?? "").trim();
-      const modelId = (request.modelId ?? "").trim();
-      if (UNCONFIGURED.has(provider) || modelId.length === 0) {
-        throw new Error("No editor model is selected.");
-      }
+      request.signal.throwIfAborted();
+      const submitted = editorModelSelection(request);
+      const release = await deps.acquireSlot?.(submitted.provider, request.signal);
+      const providerDrain = new ProviderDrainTracker(deps.fetch ?? globalThis.fetch);
+      try {
+        request.signal.throwIfAborted();
+        // A queued request cannot use a port that was reused while it waited.
+        const selected = await qualify(submitted, request.signal);
+        const apiKey = await resolveKey(selected, deps.secrets);
+        request.signal.throwIfAborted();
+        const resolved = resolveModel({
+          model: selected,
+          apiKey,
+          fetch: isLocalProvider(selected.provider)
+            ? modelFetchThrough(selected, providerDrain.fetch, qualify)
+            : fetchWithProviderKey(
+                selected, apiKey, deps.secrets,
+                deps.cloudFetch === undefined ? providerDrain.fetch : providerDrain.track(deps.cloudFetch),
+              ),
+        });
 
-      // Resolved before the model, and thrown from rather than defaulted: `resolveModel` raises
-      // `no_key_configured` for a cloud provider with no key, which the route turns into a quiet
-      // `done` — the same outcome the old Gateway path had when the key was missing from the body.
-      const apiKey = await resolveKey(provider, deps.secrets);
-      // `baseUrl` is deliberately absent from the editor bodies, so a local model resolves against
-      // `DEFAULT_LOCAL_BASE_URL` and `assertLoopback` still guarantees R13.5 — an editor request can
-      // name a local model but cannot redirect one off the loopback interface.
-      const resolved = resolveModel({
-        model: { provider, modelId },
-        apiKey,
-        ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
-      });
+        const result = stream({
+          model: resolved.model,
+          prompt: request.prompt,
+          temperature: request.temperature,
+          maxOutputTokens: request.maxOutputTokens,
+          ...(request.stopSequences.length === 0
+            ? {}
+            : { stopSequences: [...request.stopSequences] }),
+          abortSignal: request.signal,
+        });
 
-      const result = stream({
-        model: resolved.model,
-        prompt: request.prompt,
-        temperature: request.temperature,
-        maxOutputTokens: request.maxOutputTokens,
-        ...(request.stopSequences.length === 0
-          ? {}
-          : { stopSequences: [...request.stopSequences] }),
-        abortSignal: request.signal,
-      });
-
-      for await (const delta of result.textStream) {
-        yield delta;
+        for await (const delta of result.textStream) {
+          // Abort suppresses editor output while the provider stream drains. The
+          // shared inference lease remains held until the stream actually ends.
+          if (request.signal.aborted) continue;
+          yield delta;
+        }
+      } finally {
+        await providerDrain.drained();
+        release?.();
       }
     })();
   };

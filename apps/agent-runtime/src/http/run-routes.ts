@@ -30,13 +30,18 @@
 
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import type { RuntimeRunOptions, RuntimeRunInferenceResponse } from "@zoc-studio/shared-types";
 
 import type { RunManager, OpenRunStream } from "../agent/run-driver.ts";
+import type { ZocUIChunk } from "../agent/build-agent.ts";
 import { SlotQueueFullError } from "../agent/run-store.ts";
 import { SSE_HEADERS, encodeSseFrame } from "../agent/writer.ts";
+import { MAX_HOOK_TIMEOUT_MS } from "../hooks/runner.ts";
 import { ErrorCode, HttpError, envelope } from "./errors.ts";
+import { resolve } from "node:path";
 import { json, type Router } from "./routes.ts";
 import { readJsonBody, validate } from "./validate.ts";
+import { RunAdmissionRegistry } from "./run-admission.ts";
 
 /** How often an idle stream is nudged so an intermediary does not reap it. */
 export const KEEPALIVE_MS = 15_000;
@@ -106,9 +111,181 @@ const taskPinsSchema = z.strictObject({
  * runtime refuses it". The two are indistinguishable to a correct client and very
  * different to a client that has started leaking a credential into a request body.
  */
-const runBodySchema = z.strictObject({
+/**
+ * `PermissionConfig` on the wire — mirrors `permissions/engine.ts`'s interface.
+ *
+ * Written out rather than derived from the TypeScript type because this is a **trust boundary**: the
+ * body arrives from the renderer, and a policy is exactly the thing an attacker would want to widen.
+ * Every list is length-capped and every entry size-capped, so a hostile body cannot turn the gate into
+ * an allocation, and every protection is **required** — omitting one and having it default to `false`
+ * would silently widen the gate.
+ *
+ * `object`, not `strictObject`, unlike the request that carries it: a policy will gain fields, and a
+ * newer Chat_Surface sending one must not fail every run against an older runtime. The unknown key is
+ * dropped, so the effect of skew is a feature that does not apply yet rather than a run that cannot
+ * start — and never an unvalidated value reaching the gate.
+ */
+export const permissionConfigSchema = z.object({
+  trust: z.enum(["trusted", "restricted"]),
+  runMode: z.enum(["ask", "allowlist", "sandboxed", "all"]),
+  commandAllowlist: z.array(z.string().min(1).max(512)).max(500).default([]),
+  mcpAllowlist: z.array(z.string().min(1).max(512)).max(500).default([]),
+  networkAllowlist: z.array(z.string().min(1).max(512)).max(500).default([]),
+  protectDeletions: z.boolean(),
+  protectDotfiles: z.boolean(),
+  protectExternal: z.boolean(),
+});
+
+/**
+ * One hook, as Settings → Hooks holds it — P2 item 17.
+ *
+ * On the wire for the same reason `policy` is: the runtime is a separate process, and the page is the
+ * source of truth. Length-capped like the policy lists, because this body is a trust boundary and a
+ * hook is *shell* — the cap that matters most is on how many of them one call may fire.
+ *
+ * `command` and `args` are separate fields and stay that way: a single string would have to be split
+ * by a shell, and nothing here wants `sh -c` between the configured hook and the process that runs it.
+ */
+const hookSchema = z.strictObject({
+  event: z.enum(["PreToolUse", "PostToolUse"]),
+  /** An exact tool name or `"*"`. A literal, not a pattern — see `hooks/runner.ts`. */
+  matcher: z.string().max(128).optional(),
+  command: z.string().min(1).max(512),
+  args: z.array(z.string().max(1024)).max(64).default([]),
+  blocking: z.boolean().default(false),
+  timeoutMs: z.number().int().positive().max(MAX_HOOK_TIMEOUT_MS).optional(),
+});
+
+/**
+ * Exported so the wire contract can be asserted directly. `strictObject`, so a key neither side
+ * declared is a loud rejection rather than a silent ignore — at the top level that is right, because an
+ * unknown field there means the surface is speaking a protocol this runtime does not implement.
+ */
+export const runOptionsSchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   userMessageId: z.string().min(1).max(256).optional(),
+  idempotencyKey: z.string().min(1).max(256).optional(),
+  workspaceRoot: z.string().min(1).max(4096).optional(),
+  workspaceGeneration: z.string().min(1).max(256).optional(),
+  contextManifest: z
+    .strictObject({
+      entries: z
+        .array(
+          z
+            .strictObject({
+              path: z.string().min(1).max(4096),
+              hash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+              ranges: z
+                .array(
+                  z
+                    .strictObject({
+                      startLine: z.number().int().positive(),
+                      endLine: z.number().int().positive(),
+                      startColumn: z.number().int().positive().optional(),
+                      endColumn: z.number().int().positive().optional(),
+                    })
+                    .refine(
+                      (range) =>
+                        range.endLine >= range.startLine &&
+                        (range.startColumn === undefined) === (range.endColumn === undefined) &&
+                        (range.endLine > range.startLine ||
+                          range.startColumn === undefined ||
+                          range.endColumn! >= range.startColumn),
+                    ),
+                )
+                .max(100)
+                .optional(),
+              kind: z.enum([
+                "file",
+                "selection",
+                "attachment",
+                "rule",
+                "skill",
+                "summary",
+                "knowledge",
+                "diagnostics",
+                "terminal",
+              ]),
+              estimatedTokens: z.number().int().nonnegative().max(1_000_000),
+              truncated: z.boolean(),
+              destinationModel: z.string().max(384).optional(),
+              required: z.boolean().optional(),
+              dirty: z.boolean().optional(),
+              sourceId: z.string().min(1).max(200).optional(),
+              sourceRevision: z.number().int().positive().optional(),
+              sourceHash: z
+                .string()
+                .regex(/^sha256:[0-9a-f]{64}$/)
+                .optional(),
+              excerpt: z.string().min(1).max(4096).optional(),
+              workspaceRoot: z.string().min(1).max(4096).optional(),
+            })
+            .refine(
+              (entry) =>
+                entry.kind !== "knowledge" ||
+                (entry.sourceId !== undefined &&
+                  entry.sourceRevision !== undefined &&
+                  entry.sourceHash !== undefined),
+            )
+            .refine((entry) =>
+              entry.kind === "diagnostics" || entry.kind === "terminal"
+                ? entry.excerpt !== undefined &&
+                  entry.workspaceRoot !== undefined &&
+                  entry.destinationModel !== undefined
+                : entry.excerpt === undefined && entry.workspaceRoot === undefined,
+            ),
+        )
+        .max(200)
+        .refine(
+          (entries) =>
+            entries.filter(({ kind }) => kind === "diagnostics" || kind === "terminal").length <= 4,
+        ),
+    })
+    .optional(),
+  sampling: z
+    .strictObject({
+      temperature: z.number().min(0).max(2).optional(),
+      topP: z.number().positive().max(1).optional(),
+      topK: z.number().int().positive().max(100_000).optional(),
+      repeatPenalty: z.number().positive().max(10).optional(),
+      maxTokens: z.number().int().positive().max(1_000_000).optional(),
+    })
+    .optional(),
+  reasoningEffort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
+  budgets: z
+    .strictObject({
+      maxSteps: z.number().int().positive().max(100).optional(),
+      maxOutputTokens: z.number().int().positive().max(1_000_000).optional(),
+      maxDurationMs: z.number().int().min(100).max(3_600_000).optional(),
+      maxContextTokens: z.number().int().positive().max(1_000_000).optional(),
+    })
+    .optional(),
+  knowledge: z
+    .strictObject({
+      query: z.string().min(1).max(5000),
+      sourceIds: z.array(z.string().min(1).max(200)).max(200).optional(),
+      collectionId: z.string().min(1).max(100).optional(),
+      references: z
+        .array(
+          z.strictObject({
+            sourceId: z.string().min(1).max(200),
+            sourceRevision: z.number().int().positive(),
+            contentHash: z.string().regex(/^(sha256:)?[0-9a-f]{64}$/),
+          }),
+        )
+        .max(200)
+        .optional(),
+    })
+    .optional(),
+}) satisfies z.ZodType<RuntimeRunOptions>;
+
+export const steeringBodySchema = z.strictObject({
+  steeringId: z.string().min(1).max(256),
+  text: z.string().trim().min(1).max(20_000),
+});
+
+export const runBodySchema = z.strictObject({
+  ...runOptionsSchema.shape,
   prompt: z.string().min(1).max(200_000),
   mentions: z.array(mentionSchema).max(200).default([]),
   attachments: z.array(attachmentSchema).max(20).default([]),
@@ -122,6 +299,18 @@ const runBodySchema = z.strictObject({
   mode: z.enum(["ask", "plan", "agent"]),
   permissionMode: z.enum(["ask", "auto", "deny"]),
   /**
+   * The workspace's own permission policy — Settings → Permissions' `PermissionConfig`.
+   *
+   * Optional, and absent means `DEFAULT_PERMISSION_CONFIG`: that is what every caller sent before this
+   * field existed, so an older Chat_Surface keeps the behaviour it had. It is *not* a default the route
+   * invents — the page is the source of truth and this is the wire that carries it.
+   *
+   * Sent rather than read here because the runtime is a separate process with no access to the
+   * renderer's storage, and the alternative — a second policy store on this side — is the duplicate
+   * state `PermissionsPage.tsx` explicitly refuses to create.
+   */
+  policy: permissionConfigSchema.optional(),
+  /**
    * Run this one in its own git worktree — ui-rebuild UR9.1.
    *
    * Optional and defaulted false, which is UR9.6's other half: a workspace nobody has
@@ -132,6 +321,14 @@ const runBodySchema = z.strictObject({
   modelRef: modelRefSchema,
   /** Per-class overrides for this Session (UR10.4). Absent means the policy decides. */
   pins: taskPinsSchema.optional(),
+  /**
+   * Settings → Hooks, for this Run only.
+   *
+   * Defaulted to empty, so a surface that has never heard of hooks runs exactly as it did. A hook's
+   * command comes from here and nowhere else: no model output reaches this field, which is what keeps
+   * "a hook is arbitrary shell" from meaning "the model can run arbitrary shell".
+   */
+  hooks: z.array(hookSchema).max(50).default([]),
 });
 
 export type RunRequest = z.infer<typeof runBodySchema>;
@@ -154,10 +351,11 @@ export interface RunRoutesDeps {
    * `model_not_found`, a non-loopback local endpoint. Nothing here is caught, so
    * those reach the client with their own status and code.
    */
-  plan(request: RunRequest): Promise<RunPlan>;
+  plan(request: RunRequest, options?: { savedTask: true }): Promise<RunPlan>;
   newRunId?(): string;
   newMessageId?(): string;
   keepaliveMs?: number;
+  readonly supportedActions?: readonly string[];
 }
 
 /** `fromSeq` must be a whole number of parts already seen; nothing else parses. */
@@ -180,49 +378,162 @@ export function registerRunRoutes(router: Router, deps: RunRoutesDeps): void {
   const newRunId = deps.newRunId ?? (() => `run_${randomUUID()}`);
   const newMessageId = deps.newMessageId ?? (() => `msg_${randomUUID()}`);
   const keepaliveMs = deps.keepaliveMs ?? KEEPALIVE_MS;
+  const admissions = new RunAdmissionRegistry();
 
-  router.post("/v1/runs", async ({ req, res }) => {
+  router.post("/v1/runs", async ({ req, res, env }) => {
     const body = validate(runBodySchema, await readJsonBody(req), "run request");
-    const plan = await deps.plan(body);
+    const response = await admissions.admit(body, env.workspaceRoot, async () => {
+      const plan = await deps.plan(body);
 
-    const runId = newRunId();
-    const messageId = newMessageId();
+      const runId = newRunId();
+      const messageId = newMessageId();
 
-    let admitted;
-    try {
-      admitted = deps.manager.submit({
-        runId,
-        messageId,
-        sessionId: body.sessionId,
-        provider: plan.provider,
-        model: plan.model,
-        conversationMode: body.mode,
-        permissionMode: body.permissionMode,
-        isolated: body.isolation,
-        open: plan.open,
-      });
-    } catch (error) {
-      if (error instanceof SlotQueueFullError) {
-        // 429 rather than 503: the runtime is working exactly as configured and the
-        // request is refused because of load, which is the one case where a client
-        // backing off and retrying is the correct response rather than a guess.
-        throw new HttpError(
-          429,
-          envelope(
-            ErrorCode.SLOT_QUEUE_FULL,
-            "Too many runs are already waiting. Let one finish and try again.",
-            { retryable: true },
-          ),
-        );
+      let admitted;
+      try {
+        admitted = deps.manager.submit({
+          runId,
+          messageId,
+          ...(body.userMessageId === undefined ? {} : { userMessageId: body.userMessageId }),
+          sessionId: body.sessionId,
+          provider: plan.provider,
+          model: plan.model,
+          conversationMode: body.mode,
+          permissionMode: body.permissionMode,
+          isolated: body.isolation,
+          open: plan.open,
+        });
+      } catch (error) {
+        if (error instanceof SlotQueueFullError) {
+          // 429 rather than 503: the runtime is working exactly as configured and the
+          // request is refused because of load, which is the one case where a client
+          // backing off and retrying is the correct response rather than a guess.
+          throw new HttpError(
+            429,
+            envelope(
+              ErrorCode.SLOT_QUEUE_FULL,
+              "Too many runs are already waiting. Let one finish and try again.",
+              { retryable: true },
+            ),
+          );
+        }
+        throw error;
       }
-      throw error;
-    }
 
-    json(res, 200, {
-      runId,
-      streamUrl: `/v1/runs/${encodeURIComponent(runId)}/stream`,
-      queuePosition: admitted.queuePosition,
+      return {
+        runId,
+        streamUrl: `/v1/runs/${encodeURIComponent(runId)}/stream`,
+        queuePosition: admitted.queuePosition,
+      };
     });
+    if (deps.manager.record(response.runId) === null) {
+      throw HttpError.gone(
+        ErrorCode.RUN_NOT_FOUND,
+        "That turn was already admitted, but its replay window has expired. Start a new turn to continue.",
+      );
+    }
+    json(res, 200, response);
+  });
+
+  router.get("/v1/capabilities", ({ res }) => {
+    json(res, 200, {
+      status: "ready",
+      verifiedBy: "GET /v1/capabilities",
+      supportedActions: deps.supportedActions ?? ["chat.submit", "chat.cancel", "chat.steer"],
+      inference: {
+        status: deps.manager.unavailableProviders.length > 0 ? "unavailable" : "unverified",
+        reason:
+          deps.manager.unavailableProviders.length > 0
+            ? "A provider request did not stop. Restart the runtime or wait for it to settle."
+            : "Model readiness and inference must be qualified separately.",
+        unavailableProviders: deps.manager.unavailableProviders,
+      },
+    });
+  });
+
+  router.get("/v1/sessions/:sessionId/runs", ({ res, params, query, env }) => {
+    const expected = query.get("expectedWorkspaceRoot");
+    if (expected !== null && resolve(expected) !== resolve(env.workspaceRoot)) {
+      throw HttpError.conflict(
+        ErrorCode.CONTEXT_STALE,
+        "The workspace changed before this session could reconnect.",
+      );
+    }
+    const sessionId = params.sessionId as string;
+    json(res, 200, {
+      schemaVersion: 1,
+      workspaceRoot: env.workspaceRoot,
+      sessionId,
+      runs: deps.manager.store.activeForSession(sessionId).map((record) => ({
+        runId: record.runId,
+        sessionId,
+        messageId: deps.manager.driver(record.runId)?.messageId ?? `msg_${record.runId}`,
+        streamUrl: `/v1/runs/${encodeURIComponent(record.runId)}/stream`,
+        state: record.phase,
+        lastSeq: record.lastSeq,
+        snapshot: deps.manager.driver(record.runId)?.snapshot()?.message ?? null,
+      })),
+    });
+  });
+
+  router.post("/v1/runs/:id/steer", async ({ req, res, params }) => {
+    const body = validate(steeringBodySchema, await readJsonBody(req), "steering request");
+    const driver = deps.manager.driver(params.id as string);
+    if (driver === null || deps.manager.record(params.id as string) === null) {
+      throw HttpError.notFound(
+        ErrorCode.RUN_NOT_FOUND,
+        "That run is no longer available to instruct.",
+      );
+    }
+    json(res, 202, driver.steer(body));
+  });
+
+  router.get("/v1/runs/:id/inference", ({ res, params, query, env }) => {
+    const expectedRoot = query.get("expectedWorkspaceRoot");
+    if (expectedRoot !== null && resolve(expectedRoot) !== resolve(env.workspaceRoot)) {
+      throw HttpError.conflict(
+        ErrorCode.CONTEXT_STALE,
+        "The workspace changed before inference observations could be read.",
+      );
+    }
+    const runId = params.id as string;
+    const record = deps.manager.record(runId);
+    const driver = deps.manager.driver(runId);
+    if (record === null || driver === null) {
+      throw HttpError.notFound(
+        ErrorCode.RUN_NOT_FOUND,
+        "That run's inference observations are no longer available.",
+      );
+    }
+    const expectedSession = query.get("expectedSessionId");
+    if (expectedSession !== null && expectedSession !== record.sessionId) {
+      throw HttpError.conflict(
+        ErrorCode.CONTEXT_STALE,
+        "The selected session does not own that inference run.",
+      );
+    }
+    const message = driver.snapshot()?.message;
+    // The SDK's message assembly can lag the synchronous committed ring at settle.
+    // Read its newest canonical usage revision so an immediate observation is not empty.
+    const replay = record.replayFrom(Math.max(0, (record.ring.oldestSeq ?? 1) - 1));
+    const usage = replay.ok
+      ? replay.chunks
+          .map((entry) => entry.chunk)
+          .filter(
+            (part): part is Extract<ZocUIChunk, { type: "data-zoc-usage" }> =>
+              part.type === "data-zoc-usage",
+          )
+          .at(-1)
+      : message?.parts.filter((part) => part.type === "data-zoc-usage").at(-1);
+    const response: RuntimeRunInferenceResponse = {
+      schemaVersion: 1,
+      workspaceRoot: env.workspaceRoot,
+      runId,
+      sessionId: record.sessionId,
+      state: record.phase,
+      inferenceReceipts:
+        usage?.data.inferenceReceipts ?? message?.metadata?.inferenceReceipts ?? [],
+    };
+    json(res, 200, response);
   });
 
   /**

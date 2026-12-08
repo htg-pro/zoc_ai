@@ -1,5 +1,6 @@
 /**
  * Task discovery & parsing (develop.md Phase 6).
+ * Feature: zoc-agent-chat-rebuild.
  *
  * Pure functions that turn project config/manifests into a normalized `Task[]`:
  * VS Code `.vscode/tasks.json`, the Zoc `.zoc/tasks.json` fallback, and
@@ -23,6 +24,8 @@ export interface Task {
   isBackground?: boolean;
   /** Problem-matcher kind ("tsc"|"eslint"|"ruff"|"cargo") or null. */
   problemMatcher?: string | null;
+  /** A declared configuration that the bounded process runner cannot honour. */
+  unavailableReason?: string;
 }
 
 /** Strip `//` and block comments (JSONC) outside strings, plus trailing commas,
@@ -115,6 +118,7 @@ export function parseTasksJson(text: string, source: "vscode" | "zoc"): Task[] {
   if (!doc || !Array.isArray(doc.tasks)) return [];
   const out: Task[] = [];
   for (const t of doc.tasks) {
+    if (t === null || typeof t !== "object" || Array.isArray(t)) continue;
     const task = t as Record<string, unknown>;
     const label = String(task.label ?? task.taskName ?? "").trim();
     if (!label) continue;
@@ -128,7 +132,35 @@ export function parseTasksJson(text: string, source: "vscode" | "zoc"): Task[] {
       args = Array.isArray(task.args) ? task.args.map(String) : [];
     }
     if (!command) continue;
-    const options = task.options as { cwd?: string } | undefined;
+    const options =
+      task.options !== null && typeof task.options === "object" && !Array.isArray(task.options)
+        ? (task.options as { cwd?: string })
+        : undefined;
+    let unavailableReason: string | undefined;
+    if (task.options !== undefined && !options)
+      unavailableReason = "Task options must be an object.";
+    else if (typeof task.command !== "string" && task.type !== "npm")
+      unavailableReason = "Task executable must be a string.";
+    else if (task.type === "shell" || (source === "vscode" && task.type === undefined))
+      unavailableReason =
+        "Shell tasks are unavailable. Declare type: process with an executable and separate args.";
+    else if (task.type !== undefined && task.type !== "process" && task.type !== "npm")
+      unavailableReason = `Task type ${String(task.type)} is unavailable. Use an explicit process task.`;
+    else if (task.isBackground)
+      unavailableReason = "Background tasks are unavailable in the bounded task runner.";
+    else if (task.dependsOn)
+      unavailableReason = "Task dependencies are unavailable. Run each process task explicitly.";
+    else if (options && ("env" in options || "shell" in options))
+      unavailableReason =
+        "Custom task environment or shell options are unavailable in this runner.";
+    else if (task.windows || task.linux || task.osx)
+      unavailableReason =
+        "Platform overrides are unavailable. Declare an explicit process task for this host.";
+    else if (Array.isArray(task.args) && task.args.some((arg) => typeof arg !== "string"))
+      unavailableReason =
+        "Task arguments must be separate strings; shell quoting objects are unavailable.";
+    else if (options?.cwd !== undefined && typeof options.cwd !== "string")
+      unavailableReason = "Task working directory must be a string.";
     out.push({
       id: `${source}:${label}`,
       label,
@@ -139,9 +171,41 @@ export function parseTasksJson(text: string, source: "vscode" | "zoc"): Task[] {
       group: groupOf(task.group),
       isBackground: Boolean(task.isBackground),
       problemMatcher: normalizeMatcher(task.problemMatcher),
+      ...(unavailableReason ? { unavailableReason } : {}),
     });
   }
   return out;
+}
+
+/** Substitute only the workspace variable; arguments stay intact and never enter a shell. */
+export function resolveProcessTask(
+  task: Task,
+  root: string | null,
+): { ok: true; command: string; args: string[]; cwd: string } | { ok: false; reason: string } {
+  if (!root?.trim()) return { ok: false, reason: "Open a workspace folder to run a task." };
+  if (task.unavailableReason) return { ok: false, reason: task.unavailableReason };
+  const substitute = (text: string) => text.replaceAll("${workspaceFolder}", root);
+  const command = substitute(task.command);
+  const args = task.args.map(substitute);
+  const cwd = substitute(task.cwd ?? root);
+  const unsupported = [command, ...args, cwd]
+    .map((text) => text.match(/\$\{[^}]*\}/u)?.[0])
+    .find(Boolean);
+  if (unsupported)
+    return {
+      ok: false,
+      reason: `Task variable ${unsupported} is unavailable. Only \${workspaceFolder} is supported.`,
+    };
+  if (
+    !command.trim() ||
+    command.includes("\0") ||
+    args.some((arg) => arg.includes("\0")) ||
+    cwd.includes("\0")
+  )
+    return { ok: false, reason: "Task executable, arguments, or working directory are invalid." };
+  if (/\s/u.test(command) && !/[\\/]/u.test(command))
+    return { ok: false, reason: "Put only the executable in command and each argument in args." };
+  return { ok: true, command, args, cwd };
 }
 
 /** Detect tasks from a package.json `scripts` map. */

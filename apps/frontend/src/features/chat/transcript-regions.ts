@@ -133,6 +133,8 @@ export const ESTIMATED_ROW_HEIGHT: Readonly<Record<TranscriptRow["kind"], number
   diff: 220,
   permission: 32,
   sources: 48,
+  steering: 64,
+  activity: 36,
   unknown: 40,
 };
 

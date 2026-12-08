@@ -1,17 +1,9 @@
 /**
  * The `@perf` tier's Vitest config — zoc-agent-chat-rebuild task 17.6.
  *
- * A second config rather than a flag on the first one. `vitest.config.ts` excludes `*.perf.test.*` so
- * the default gate never launches a browser, and Vitest 2 has no CLI override for `include` — so the
- * only way to run exactly the excluded files is to point it at a config whose `include` is those files.
- *
- * Two deviations from the default, both required rather than stylistic:
- *
- *   - **`pool: "forks"` and no file parallelism.** Each file launches a Chromium and a Vite server, and
- *     two of those competing for the same machine is exactly the interference that makes a frame-interval
- *     measurement meaningless.
- *   - **Long timeouts.** Vite's first-run dependency optimisation plus a browser launch is minutes on a
- *     cold cache, and the `longtask` guard streams for 30 s by design.
+ * Runs the mounted transcript's deterministic render and RAF budgets separately from the default
+ * suite. These checks count commits and preserved events in jsdom; they do not claim browser frame
+ * timings. Keeping files serial also supports future browser timing checks without competing runners.
  */
 import { defineConfig } from "vitest/config";
 

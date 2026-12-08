@@ -34,7 +34,17 @@ ROOT = Path(__file__).resolve().parents[1]  # packages/shared-types
 PY_PKG = ROOT / "python"
 sys.path.insert(0, str(PY_PKG))
 
-from shared_schema import agent_events, message_parts, model_catalog, models  # noqa: E402
+from shared_schema import (  # noqa: E402
+    agent_events,
+    knowledge_contracts,
+    message_parts,
+    model_catalog,
+    models,
+    persistence_contracts,
+    runtime_contracts,
+    search_contracts,
+    task_contracts,
+)
 
 # Type mapping from JSON Schema to TypeScript
 TYPE_MAP = {
@@ -193,11 +203,23 @@ def generate_literal_alias_ts(name: str, literal_alias: Any) -> str:
     return f"export type {name} =\n  | " + "\n  | ".join(parts) + ";\n"
 
 
-def generate_interface_ts(name: str, model_class: type[BaseModel]) -> str:
+def generate_interface_ts(name: str, model_class: type[BaseModel], named_unions: dict[frozenset[str], str] | None = None) -> str:
     """Generate TypeScript interface for a Pydantic model."""
     from typing import Literal
 
-    schema = model_class.model_json_schema()
+    def resolve_unions(value: Any) -> Any:
+        if isinstance(value, list):
+            return [resolve_unions(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        if "oneOf" in value and "discriminator" in value:
+            refs = frozenset(item["$ref"].split("/")[-1] for item in value["oneOf"] if "$ref" in item)
+            alias = (named_unions or {}).get(refs)
+            if alias is not None and len(refs) == len(value["oneOf"]):
+                return {"$ref": f"#/$defs/{alias}"}
+        return {key: resolve_unions(item) for key, item in value.items()}
+
+    schema = resolve_unions(model_class.model_json_schema())
 
     # Get properties and required fields from schema
     properties = schema.get("properties", {})
@@ -268,6 +290,10 @@ def generate_interface_ts(name: str, model_class: type[BaseModel]) -> str:
                 }
                 break
 
+    if not properties and not extends:
+        # Configuration-only Pydantic bases carry no fields. `object` rejects
+        # primitive values without generating a lint-invalid empty interface.
+        return f"export type {name} = object;\n"
     lines = [f"export interface {name}{extends} {{"]
 
     for prop_name, prop_schema in properties.items():
@@ -407,8 +433,13 @@ def generate_typescript(
     if interfaces:
         lines.append("// ── Interfaces ────────────────────────────────────────────────────────")
         lines.append("")
+        named_unions = {
+            frozenset(member.__name__ for member in get_args(get_args(alias)[0]) if hasattr(member, "__name__")): alias_name
+            for alias_name, alias in unions
+            if get_args(alias)
+        }
         for name, model_class in sorted(interfaces):
-            lines.append(generate_interface_ts(name, model_class))
+            lines.append(generate_interface_ts(name, model_class, named_unions))
 
     # Generate unions
     if unions:
@@ -491,6 +522,11 @@ def generate_index_typescript() -> str:
             "// ── Model_Catalog (llama.cpp search + download, R1-R6) ─────────────────",
             "",
             'export * from "./model-catalog";',
+            'export * from "./runtime-contracts";',
+            'export * from "./persistence-contracts";',
+            'export * from "./knowledge-contracts";',
+            'export * from "./task-contracts";',
+            'export * from "./search-contracts";',
         ],
     )
 
@@ -536,6 +572,27 @@ def generated_files() -> dict[Path, str]:
         ROOT / "typescript" / "src" / "agent-events.ts": generate_agent_events_typescript(),
         ROOT / "typescript" / "src" / "message-parts.ts": generate_message_parts_typescript(),
         ROOT / "typescript" / "src" / "model-catalog.ts": generate_model_catalog_typescript(),
+        ROOT / "typescript" / "src" / "runtime-contracts.ts": generate_typescript(
+            runtime_contracts,
+            source_name="packages/shared-types/python/shared_schema/runtime_contracts.py",
+            footer=['import type { InferenceReceipt } from "./message-parts";'],
+        ),
+        ROOT / "typescript" / "src" / "persistence-contracts.ts": generate_typescript(
+            persistence_contracts,
+            source_name="packages/shared-types/python/shared_schema/persistence_contracts.py",
+        ),
+        ROOT / "typescript" / "src" / "knowledge-contracts.ts": generate_typescript(
+            knowledge_contracts,
+            source_name="packages/shared-types/python/shared_schema/knowledge_contracts.py",
+        ),
+        ROOT / "typescript" / "src" / "search-contracts.ts": generate_typescript(
+            search_contracts,
+            source_name="packages/shared-types/python/shared_schema/search_contracts.py",
+        ),
+        ROOT / "typescript" / "src" / "task-contracts.ts": generate_typescript(
+            task_contracts,
+            source_name="packages/shared-types/python/shared_schema/task_contracts.py",
+        ),
     }
     return {path: content.rstrip("\n") + "\n" for path, content in emitted.items()}
 

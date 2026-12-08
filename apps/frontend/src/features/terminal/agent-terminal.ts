@@ -281,8 +281,9 @@ export function deriveEventsFromCommand(
     started.add(key);
     events.push({ kind: "run-start", runId: key, command: event.command });
   }
-  if (event.outputDelta) {
-    events.push({ kind: "run-output", runId: key, chunk: event.outputDelta });
+  const output = event.outputDelta ?? (!book.ended.has(key) ? event.outputTail : null);
+  if (output) {
+    events.push({ kind: "run-output", runId: key, chunk: output });
   }
   if (event.exitCode != null && !ended.has(key)) {
     ended.add(key);

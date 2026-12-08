@@ -9,6 +9,15 @@
 import { unzipSync } from "fflate";
 import { parsePluginManifest, type ManifestParseResult } from "./plugin-manifest";
 
+/**
+ * Where the catalogue comes from.
+ *
+ * A document the app serves rather than a hosted endpoint, so a machine can point at a different
+ * registry by replacing one file and nothing here has to know about a network. `public/plugins.json`
+ * ships with the app.
+ */
+export const REGISTRY_URL = "/plugins.json";
+
 export interface RegistryPlugin {
   id: string;
   name: string;

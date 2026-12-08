@@ -65,7 +65,7 @@ def test_property_16_model_invoked_only_when_admitted(
     expected_admitted = settings_obj.is_loopback() or credential_valid
 
     with mock.patch("zocai_gateway.app.stream_completion_events", spy_stream):
-        app = create_app(settings=settings_obj)
+        app = create_app(settings=settings_obj, drive=False)
         with TestClient(app) as client:
             headers = {"X-Zoc-Studio-Token": presented} if presented is not None else {}
             resp = client.post("/v1/completions", json=_VALID_BODY, headers=headers)

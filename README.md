@@ -3,19 +3,28 @@
 Local-first agentic coding desktop app — llama.cpp-powered, shipped as a
 Tauri v2 binary with a bundled FastAPI sidecar.
 
-**Version:** see [`VERSION`](./VERSION) (current: `0.0.2`).
+The integrated workbench is under release qualification. Current implementation,
+automated checks, and remaining Linux acceptance gates are recorded in
+[IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md). Existing installer files
+do not establish that the current source was built or tested.
+
+**Version:** see [`VERSION`](./VERSION).
 
 ## Architecture
 
 ```
 zoc-studio/
 ├── apps/
-│   ├── desktop/          # Tauri v2 shell (Rust) — owns sidecar + window
-│   └── frontend/         # React + Vite + TS + Tailwind + shadcn/ui
+│   ├── desktop/          # Tauri v2 shell, secrets, processes, models, native filesystem
+│   ├── frontend/         # React + Vite + TypeScript, editor and chat screens
+│   └── agent-runtime/    # Node/AI SDK runtime, structured parts, tools and policies
 ├── services/
-│   └── agent/            # FastAPI sidecar (Python 3.11+, Pydantic v2)
+│   ├── gateway/          # Python workspace services, durable sessions, documents and MCP
+│   └── mcp_servers/      # Bundled documentation, search and Git tools
 ├── crates/
-│   └── hotpath/          # Rust crate: PTY, fs watch, code indexer (+ CLI)
+│   ├── hotpath/          # Search/indexing, checkpoints, patches and bounded processes
+│   └── hardware-probe/   # Hardware inventory and capability information
+├── python/               # Evolution engine and migration/build guard
 ├── packages/
 │   └── shared-types/     # Pydantic ↔ TS schema (source of truth)
 └── scripts/              # Release pipeline (version, sidecar, zip)
@@ -23,22 +32,48 @@ zoc-studio/
 
 ### Process model
 
-```
-┌────────────────────┐    spawn (Tauri sidecar)     ┌─────────────────────┐
-│   Tauri shell      │ ───────────────────────────► │  FastAPI agent      │
-│   (apps/desktop)   │                              │  (PyInstaller exe)  │
-│                    │ ◄── stdout: PORT=<n> ──────  │  loopback only      │
-│                    │                              └──────────┬──────────┘
-│                    │   invoke('agent_port') ──► port         │ child CLI
-│   React webview    │ ─── HTTP/WS to 127.0.0.1 ──► │          ▼
-│   (apps/frontend)  │                              │  hotpath CLI        │
-└────────────────────┘                              └─────────────────────┘
-```
+The Tauri supervisor starts the Python gateway, the TypeScript runtime, and
+llama.cpp. The gateway defaults to an OS-assigned loopback port and announces
+`ZOC_STUDIO_AGENT_PORT=<n>` after it is ready. The runtime waits for that endpoint
+before launching. Native tool calls use a separate authenticated bridge.
 
-- Agent binds to **loopback only**; the Tauri shell picks a free port and
-  exposes it through the `agent_port` IPC command.
-- The hot path is a child CLI, so the sidecar bundle (PyInstaller) stays
-  Python-only and trivial to build.
+Mounted chat and the task board use the TypeScript runtime's `/v1/runs` execution
+path, with versioned structured messages, run identities, steering, approvals,
+bounded delegation and reconnect cursors. Python stores sessions, transcripts,
+checkpoints, knowledge and task records. Production legacy inference endpoints
+adapt requests to Node through private launch discovery. Runtime failure is shown
+as unavailable; it cannot select an independent Python engine. Legacy diary migration
+preserves originals and imports inert historical sessions before the mounted session
+list loads, with visible conflicts and failures.
+
+Chat, tasks and editor AI share the local inference queue. Cancellation stops
+visible output while retaining capacity until the provider response drains. The
+mounted IDE includes exact filename/content search, selected replacement review,
+workspace-scoped task permissions and checkpointed Git operations. Extension
+commands/editor/storage/messages are connected. Extension commands use strict
+executable/argv requests through the canonical run manager, require exact human
+approval and their own isolated worktree, and retain durable receipts. Shell strings
+are refused. Local extension archives can be previewed and installed in Settings;
+storage failures remain visible and unreadable records are preserved.
+
+The hotpath CLI and llama-server are shipped binaries. Native commands bound
+their output and kill their process trees when cancelled or timed out. Autonomous
+Linux commands require the bubblewrap adapter; missing isolation disables them.
+Installed namespace enforcement remains a Linux qualification gate.
+
+Each chat turn includes an inspectable inference receipt with its actual provider,
+model, request state, first-output latency and provider token counters. Runtime
+request timing and native llama decoding timing are shown separately. Missing or
+inconsistent measurements stay unavailable. The installed Linux qualification
+harness binds these receipts to the submitted run and samples process-tree RSS
+and AMD device memory against a supplied hardware and model fixture; CPU runs
+report VRAM as not applicable. These collectors still need a real installed-app
+run before performance or release readiness can be claimed.
+
+Unreadable saved sessions retain current turns and local input, pause sending and
+draft saving, and expose an explicit restoration retry. Readable backup recovery
+preserves original records and identifies the recovered predecessor. Installed
+corruption/recovery workflows are authored and remain Linux qualification gates.
 
 ## Quickstart
 
@@ -58,10 +93,20 @@ pnpm dev
 
 ```bash
 pnpm dev               # full stack via Tauri
+pnpm dev:web           # browser + real gateway, fixed workspace, POSIX hosts
 pnpm dev:frontend      # frontend only (Vite on :1420)
 pnpm dev:agent         # agent only (auto-picked loopback port)
 cargo run -p zoc-studio-hotpath -- version
 ```
+
+For browser development, run `ZOC_STUDIO_WORKSPACE=/absolute/project pnpm dev:web`.
+It starts the real gateway on `127.0.0.1:3001` and Vite on `127.0.0.1:1420`,
+stops both on exit, and exposes a bounded filesystem bridge for that fixed
+workspace. The desktop sidecar does not expose those development filesystem
+routes. Native model loading and OS dialogs require the desktop shell.
+
+When running the services separately, set `ZOC_STUDIO_GATEWAY_PORT=3001` for
+`pnpm dev:agent` to match the frontend development proxy.
 
 Quality gates:
 
@@ -71,6 +116,12 @@ make lint
 make typecheck
 make fmt
 ```
+
+Pull requests run [application CI](.github/workflows/ci.yml): frontend and runtime
+checks, bundle budgets, Python 3.11/3.13, and Rust tests/Clippy. The restored
+`pnpm --filter @zoc-studio/frontend test:perf` checks actual mounted chat commits
+and event bursts in jsdom; browser frame timing and GPU/inference performance
+need a live host.
 
 ## Build / release
 
@@ -110,49 +161,55 @@ What `make release` does, step by step:
    FastAPI agent, copied to
    `apps/desktop/binaries/zoc-studio-agent-<rust-target-triple>` so Tauri's
    `externalBin` picks it up.
-5. `pnpm --filter @zoc-studio/desktop build` — Tauri bundler. Both
-   `zoc-studio-agent` (PyInstaller) and `zoc-studio-hotpath` (Rust) are
+5. Bundle the Node runtime with `python3 scripts/bundle_sidecar.py --target runtime`
+   and build llama-server with `python3 scripts/build_llamacpp.py`.
+6. `pnpm --filter @zoc-studio/desktop build` — Tauri bundler. The gateway,
+   Node runtime, hotpath, and llama-server are
    registered as `externalBin` in `tauri.conf.json`, so the installer ships
-   the hotpath binary next to the main executable. At runtime the Tauri shell
+   these binaries next to the main executable. At runtime the Tauri shell
    resolves it via `current_exe()` and exports `ZOC_STUDIO_HOTPATH_BIN` to
    the agent sidecar — no reliance on `PATH` or a developer's `target/` dir.
-   Outputs land under `target/release/bundle/`; the script collects all
-   installer file types **and** macOS `.app` bundles (directories) into
-   `dist/installers/`.
+   Tauri puts the native Linux bundles under `target/release/bundle/`.
+   The release script collects the `.deb` and `.rpm` and creates a portable
+   `.tar.gz` under `dist/installers/`.
 
-### Bundle targets per OS
+The integrated release targets Linux x86_64. Windows and macOS packaging and
+qualification follow the Linux release.
 
-`tauri.conf.json` requests `["deb", "rpm", "msi", "nsis", "dmg", "app"]`.
-On Linux, `scripts/release.sh` additionally produces a portable `.tar.gz`
-on top of Tauri's `.deb` and `.rpm` outputs. What you actually get depends
-on the host you build from:
+### Linux CI release builds
 
-| Host           | Produced                  | Missing → build on |
-| -------------- | ------------------------- | ------------------ |
-| Linux (x86_64) | `.deb`, `.rpm`, `.tar.gz` | macOS, Windows     |
-| macOS          | `.dmg`, `.app`            | Linux, Windows     |
-| Windows        | `.msi`, `.exe` (NSIS)     | Linux, macOS       |
+Push a `v*` tag matching `VERSION` or select that tag in a manual workflow run.
+CI tests the tagged source and builds independent CPU and Vulkan Linux packages.
+Each build produces `.deb`, `.rpm` and portable `.tar.gz` packages with verified
+contents, checksums and provenance. The Vulkan packages require a Vulkan loader
+and a compatible GPU driver. The workflow uploads both sets of candidate packages
+and records pending installed qualification. A separate six-job matrix installs
+each format for both backends in fresh runtime containers. The Debian package
+uses Debian 13 slim, RPM uses Fedora 44, and the portable archive uses Ubuntu
+24.04. Native package
+managers resolve the declared libraries. The portable case installs the runtime
+libraries listed in its release provenance, verifies the tarball, and unpacks it
+in a private directory. The portable CI job stops the installer after it stages
+the desktop executable, checks that the version directory is still unpublished,
+then retries with the same archive. The clean-install report includes the
+archive and staged executable hashes.
+The RPM jobs interrupt librpm during payload unpacking, remove the temporary
+files from that transaction, and retry through DNF. Each job checks RPM ownership
+and hashes for all installed executables.
+The Debian jobs interrupt `dpkg` during unpacking, verify the half-installed
+state, and explicitly reinstall the same archive through APT. They check
+package ownership and executable hashes before the offline smoke.
+Each case then starts the installed app and checks both sidecar protocols as an
+unprivileged user with loopback-only networking. Its evidence retains the
+actual image digest, package inventory, executable checks and startup result.
+Supply the successful build's run ID and attempt to the paired installed
+qualification workflow. It verifies that all six clean-install reports match
+the exact installed CPU and AMD Vulkan manifests, including recovery results
+for all three formats on both backends. Release publication follows
+installed app, model and hardware qualification. [Installed qualification](./scripts/fixtures/DESKTOP_QUALIFICATION.md)
+[`release.yml`](./.github/workflows/release.yml)
 
-To produce all installers you must run `make release` on each host (or a CI
-matrix). Cross-compiling Tauri bundles between OSes is not supported.
-
-### CI release publishing
-
-[`.github/workflows/release.yml`](./.github/workflows/release.yml) verifies and
-publishes the Linux artifacts committed under `dist/installers/`. It checks
-that the tag matches `VERSION`, requires the `.deb`, `.rpm`, `.tar.gz`, and
-`SHA256SUMS` files, verifies every checksum, and then creates or updates the
-GitHub Release using the repository-scoped `GITHUB_TOKEN`.
-
-Triggers:
-
-- Tag push matching `v*` — publish the committed packages for that tag.
-- `workflow_dispatch` — manually publish an existing tag/version.
-
-Build packages locally with `make release`, generate `SHA256SUMS`, and commit
-the artifacts before pushing the release tag. macOS and Windows installers
-still require native builds on their respective hosts; this Linux publishing
-workflow does not cross-compile them.
+Run `make release` locally to build packages on a supported Linux host.
 
 ### Code signing & notarization
 
@@ -168,31 +225,11 @@ Out of scope for the default build. To enable:
 
 ### Auto-update
 
-The Tauri updater plugin is **registered but inert**: `plugins.updater.active`
-is `false` and `pubkey` is empty in `tauri.conf.json`, so `check()` reports that
-no update is available and the app behaves exactly as if the feature were
-absent. The client side is fully wired — `apps/frontend/src/lib/auto-update.ts`
-plus the `UpdateBanner` at the top of the shell and Settings → About → Updates.
-
-To turn it on, in `tauri.conf.json`:
-
-```json
-"plugins": {
-  "updater": {
-    "active": true,
-    "endpoints": ["https://releases.zoc.studio/updates/{{target}}/{{arch}}/{{current_version}}"],
-    "dialog": false,
-    "pubkey": "<your minisign pubkey>"
-  }
-}
-```
-
-`dialog: false` is deliberate: the app renders its own non-blocking bar
-("Zoc AI v… is available — Release notes / Update now") which the user can
-dismiss for 24 h, instead of Tauri's modal. Generate the signing keypair with
-`pnpm --filter @zoc-studio/desktop exec tauri signer generate` and host signed
-update manifests at that endpoint. See
-[Tauri updater docs](https://v2.tauri.app/plugin/updater/).
+Release builds keep automatic updates disabled at the native command boundary.
+The release manifest also requires an inactive updater configuration. Enabling
+the updater requires a qualified signed feed, interrupted-update recovery, and
+installed data-preservation tests. The release process records these gates in
+[IMPLEMENTATION-STATUS.md](docs/IMPLEMENTATION-STATUS.md).
 
 ## Troubleshooting
 
@@ -223,11 +260,10 @@ update manifests at that endpoint. See
 
 ## Developer docs
 
-In-depth guides for working on the agent internals live in [`doc/dev/`](./doc/dev/):
-
-- [`doc/dev/README.md`](./doc/dev/README.md) — orientation, where things live, conventions, gotchas.
-- [`doc/dev/agent-run-flow.md`](./doc/dev/agent-run-flow.md) — the agent run + isolation/apply/discard lifecycle and SSE events.
-- [`doc/dev/frontend-agent-panel.md`](./doc/dev/frontend-agent-panel.md) — frontend store, pure modules, and agent UI.
-- [`doc/dev/testing.md`](./doc/dev/testing.md) — running and writing tests across all three languages.
+Start with the mounted chat's [actions](apps/frontend/src/screens/agent-chat-actions.ts)
+and [transcript store](apps/frontend/src/screens/agent-chat-store.ts), the
+[gateway](services/gateway/src/zocai_gateway/), and the separate
+[runtime](apps/agent-runtime/src/). Tests sit beside frontend/runtime modules
+and under `services/gateway/tests`; `make check` runs the workspace quality gates.
 
 See [`CHANGELOG.md`](./CHANGELOG.md) for release history.

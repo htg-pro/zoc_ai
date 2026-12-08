@@ -26,7 +26,7 @@ vi.mock("@/lib/tauri-bridge", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/tauri-bridge")>()),
   provenanceQuery: bridge.provenanceQuery,
 }));
-vi.mock("@/components/ui/toast", () => ({ toast: toasts }));
+vi.mock("@/lib/notify", () => ({ notify: toasts }));
 
 import { describeProvenance, provenanceAnswer } from "@/features/editor/provenance-lens";
 import type { ProvenanceRecord } from "@/lib/tauri-bridge";

@@ -53,3 +53,26 @@ def _isolate_transcript_store(
     """
     root = tmp_path_factory.mktemp("zoc_sessions")
     monkeypatch.setattr("zocai_gateway.transcripts.default_transcript_root", lambda: root)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_index_cache(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point the semantic-index cache at a temp directory.
+
+    The same problem ``_isolate_transcript_store`` describes, in the one place it was missed:
+    ``create_app()`` builds ``IndexPersistence()`` with no argument, so every test that stood up an app
+    wrote into the developer's real ``~/.zoc-studio/indices`` — and read it back on the next run. It also
+    made the suite fail outright wherever that directory is not writable, which is how it was found.
+
+    ``ZOC_STUDIO_HOME`` is set as well as the resolver patched: the env var is the convention
+    ``security.py`` and ``memory/project_memory.py`` already follow, so this covers a subprocess or a
+    late import that resolves its own path from it rather than through this module.
+    """
+    home = tmp_path_factory.mktemp("zoc_home")
+    monkeypatch.setenv("ZOC_STUDIO_HOME", str(home))
+    monkeypatch.setattr(
+        "zocai_gateway.context.index_store.default_indices_root",
+        lambda: home / ".zoc-studio" / "indices",
+    )

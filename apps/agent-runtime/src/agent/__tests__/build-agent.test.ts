@@ -35,8 +35,11 @@ import {
 } from "../build-agent.ts";
 import { COMPLETION_TOOL, type ToolDescriptor } from "../../tools/registry.ts";
 import { ErrorCode } from "../../http/errors.ts";
+import { RunSteering } from "../steering.ts";
 import type { AssembledRequest, CompactionContext } from "../compaction.ts";
 import type { AssembledInstructions } from "../system-instructions.ts";
+import type { InferenceReceipt } from "@zoc-studio/shared-types";
+import { qualifyLocalModelStatus } from "../task-model-qualification.ts";
 
 // ── Fixtures ──────────────────────────────────────────────────────────
 
@@ -236,6 +239,253 @@ function contextOf(overrides: Partial<RunContext> = {}): RunContext {
 async function run(overrides: Partial<RunContext> = {}): Promise<ZocUIChunk[]> {
   return convertReadableStreamToArray(streamRun(contextOf(overrides)));
 }
+
+describe("provider completion boundaries", () => {
+  it("surfaces a failed final checkpoint even when SDK step notifications swallow throws", async () => {
+    let checkpoints = 0;
+    const chunks = await run({
+      checkpoint: async () => {
+        if (++checkpoints > 1) throw new Error("Final checkpoint failed.");
+      },
+    });
+    expect(checkpoints).toBe(2);
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("failed");
+  });
+
+  it("blocks another model step after an incomplete finish containing a settled tool", async () => {
+    const partial = toolStep("parser.ts");
+    partial[partial.length - 1] = {
+      type: "finish",
+      finishReason: { unified: "content-filter", raw: undefined },
+      usage: usage(11, 7),
+    };
+    const model = modelOf([partial, completingStep("Wrong second step")]);
+    const reads: string[] = [];
+    const chunks = await run({
+      languageModel: model,
+      bind: () => ({ descriptors: [readTool((path) => reads.push(path)), completion] }),
+    });
+    expect(model.doStreamCalls).toHaveLength(1);
+    expect(reads).toEqual(["parser.ts"]);
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("failed");
+    expect(dataParts<{ code: string }>(chunks, "data-zoc-error").at(-1)?.code).toBe(
+      ErrorCode.PROVIDER_CONTENT_FILTERED,
+    );
+  });
+
+  it("keeps model eviction actionable after an earlier tool receipt without repeating it", async () => {
+    const calls: string[] = [];
+    let dispatches = 0;
+    const selected = {
+      provider: "local-llamacpp",
+      modelId: "local:parser",
+      baseUrl: "http://127.0.0.1:12345/v1",
+    };
+    const primary = new MockLanguageModelV3({
+      doStream: async () => {
+        if (dispatches++ > 0) {
+          qualifyLocalModelStatus(selected, null);
+          throw new Error("Unqualified dispatch unexpectedly continued.");
+        }
+        return {
+          stream: simulateReadableStream({
+            chunks: toolStep("parser.ts"),
+            initialDelayInMs: null,
+            chunkDelayInMs: null,
+          }),
+        };
+      },
+    });
+    const fallback = modelOf([completingStep("Fallback answer")]);
+    const chunks = await run({
+      languageModel: primary,
+      bind: () => ({ descriptors: [readTool((path) => calls.push(path)), completion] }),
+      fallbackModels: [
+        { provider: "openai", model: "fallback", languageModel: fallback, contextLimit: 100000 },
+      ],
+    });
+    expect(calls).toEqual(["parser.ts"]);
+    expect(fallback.doStreamCalls).toHaveLength(0);
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("failed");
+    expect(
+      dataParts<{ code: string; message: string; retryable: boolean }>(chunks, "data-zoc-error").at(
+        -1,
+      ),
+    ).toMatchObject({
+      code: "local_model_unavailable",
+      message: expect.stringContaining("Load it again"),
+      retryable: true,
+    });
+  });
+
+  it.each(["error", "content-filter", "length", "other", "missing"] as const)(
+    "keeps a partial %s provider response failed without restarting it",
+    async (reason) => {
+      const parts: StreamPart[] = [
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "partial" },
+        { type: "text-delta", id: "partial", delta: "The partial answer remains visible." },
+        { type: "text-end", id: "partial" },
+      ];
+      if (reason !== "missing")
+        parts.push({
+          type: "finish",
+          finishReason: { unified: reason, raw: undefined },
+          usage: usage(11, 7),
+        });
+      const fallback = modelOf([completingStep("Fallback answer")]);
+      const chunks = await run({
+        languageModel: modelOf([parts]),
+        fallbackModels: [
+          { provider: "openai", model: "fallback", languageModel: fallback, contextLimit: 100000 },
+        ],
+      });
+      expect(chunks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: "text-delta",
+            id: "partial",
+            delta: "The partial answer remains visible.",
+          }),
+        ]),
+      );
+      expect(fallback.doStreamCalls).toHaveLength(0);
+      expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("failed");
+      expect(
+        dataParts<{ code: string; retryable: boolean }>(chunks, "data-zoc-error").at(-1),
+      ).toMatchObject({
+        code:
+          reason === "content-filter"
+            ? ErrorCode.PROVIDER_CONTENT_FILTERED
+            : ErrorCode.MODEL_UNAVAILABLE,
+        retryable: reason !== "content-filter",
+      });
+    },
+  );
+});
+
+describe("canonical execution controls", () => {
+  it("includes managed child usage and steps in the remaining parent budget", async () => {
+    const model = modelOf([toolStep("a"), completingStep("done")]);
+    let drained = false;
+    const chunks = await run({
+      languageModel: model,
+      budgets: { maxOutputTokens: 10 },
+      maxOutputTokens: 8,
+      bind: () => ({
+        descriptors: [readTool(() => undefined), completion],
+        drainSubagentUsage: () => {
+          if (drained) return { inputTokens: 0, outputTokens: 0, steps: 0 };
+          drained = true;
+          return { inputTokens: 25, outputTokens: 4, steps: 2 };
+        },
+      }),
+    });
+    expect(model.doStreamCalls.map((call) => call.maxOutputTokens)).toEqual([8, 3]);
+    expect(
+      dataParts<{ inputTokens: number; outputTokens: number; stepsUsed: number }>(
+        chunks,
+        "data-zoc-usage",
+      ).at(-1),
+    ).toMatchObject({ inputTokens: 41, outputTokens: 14, stepsUsed: 4 });
+  });
+  it("applies queued steering once and keeps it before later tool results", async () => {
+    const steering = new RunSteering(() => undefined);
+    const model = modelOf([toolStep("a"), toolStep("b"), completingStep("done")]);
+    let reads = 0;
+    const chunks = await run({
+      languageModel: model,
+      steering,
+      bind: () => ({
+        descriptors: [
+          readTool(() => {
+            if (++reads === 1)
+              steering.queue({ steeringId: "steer1", text: "Check the edge case" });
+          }),
+          completion,
+        ],
+      }),
+    });
+    const events = dataParts<{ status: string; text: string }>(chunks, "data-zoc-steering");
+    expect(events).toMatchObject([{ status: "queued" }, { status: "applied" }]);
+    expect(model.doStreamCalls).toHaveLength(3);
+    const prompts = model.doStreamCalls.map((call) => JSON.stringify(call.prompt));
+    expect(prompts[0]).not.toContain("Check the edge case");
+    expect(prompts[1]?.match(/Check the edge case/g)).toHaveLength(1);
+    expect(prompts[2]?.match(/Check the edge case/g)).toHaveLength(1);
+    expect(prompts[2]?.indexOf("Check the edge case")).toBeLessThan(
+      prompts[2]?.lastIndexOf('"role":"tool"') ?? 0,
+    );
+  });
+
+  it("caps each provider call by the remaining cumulative output allowance", async () => {
+    const model = modelOf([toolStep("a"), completingStep("done")]);
+    const chunks = await run({
+      languageModel: model,
+      budgets: { maxOutputTokens: 10 },
+      maxOutputTokens: 8,
+      bind: () => ({ descriptors: [readTool(() => undefined), completion] }),
+    });
+    expect(model.doStreamCalls.map((call) => call.maxOutputTokens)).toEqual([8, 7]);
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("completed");
+  });
+
+  it("ends an exhausted step budget as a failure rather than claiming completion", async () => {
+    const model = modelOf([toolStep("a")]);
+    const chunks = await run({
+      languageModel: model,
+      budgets: { maxSteps: 1 },
+      bind: () => ({ descriptors: [readTool(() => undefined), completion] }),
+    });
+    expect(model.doStreamCalls).toHaveLength(1);
+    expect(dataParts<{ state: string; code: string }>(chunks, "data-zoc-run").at(-1)).toMatchObject(
+      { state: "failed", code: ErrorCode.BUDGET_EXCEEDED },
+    );
+  });
+
+  it("refuses oversized context before provider dispatch", async () => {
+    const model = modelOf([completingStep("done")]);
+    const chunks = await run({ languageModel: model, budgets: { maxContextTokens: 1 } });
+    expect(model.doStreamCalls).toHaveLength(0);
+    expect(dataParts<{ code: string }>(chunks, "data-zoc-error").at(-1)?.code).toBe(
+      ErrorCode.BUDGET_EXCEEDED,
+    );
+  });
+
+  it("sends temperature, topP and native local sampler options to the adapter", async () => {
+    const model = modelOf([completingStep("done")]);
+    await run({
+      languageModel: model,
+      temperature: 0.4,
+      topP: 0.9,
+      providerOptions: {
+        "local-llamacpp": { top_k: 30, repeat_penalty: 1.1, reasoningEffort: "high" },
+      },
+    });
+    expect(model.doStreamCalls[0]).toMatchObject({
+      temperature: 0.4,
+      topP: 0.9,
+      providerOptions: {
+        "local-llamacpp": { top_k: 30, repeat_penalty: 1.1, reasoningEffort: "high" },
+      },
+    });
+  });
+
+  it("classifies an execution deadline as budget exhaustion rather than user cancellation", async () => {
+    const model = new MockLanguageModelV3({
+      doStream: async (call) =>
+        new Promise((_resolve, reject) => {
+          call.abortSignal?.addEventListener("abort", () => reject(call.abortSignal?.reason), {
+            once: true,
+          });
+        }),
+    });
+    const chunks = await run({ languageModel: model, budgets: { maxDurationMs: 100 } });
+    expect(dataParts<{ state: string; code: string }>(chunks, "data-zoc-run").at(-1)).toMatchObject(
+      { state: "failed", code: ErrorCode.BUDGET_EXCEEDED },
+    );
+  });
+});
 
 /** The chunk types in order, which is what most of these assertions are about. */
 const typesOf = (chunks: readonly ZocUIChunk[]): string[] => chunks.map((chunk) => chunk.type);
@@ -821,6 +1071,112 @@ describe("failure", () => {
       ErrorCode.PROVIDER_CONTENT_FILTERED,
     );
   });
+
+  it("reports a provider-tool setup failure through the same terminal lifecycle", async () => {
+    const chunks = await run({
+      bind: () => ({
+        descriptors: [completion],
+        providerTools: {
+          authorizeWebSearch: async () => {
+            throw new Error("permission bridge disconnected");
+          },
+          descriptorsFor: () => [completion],
+        },
+      }),
+    });
+
+    expect(typesOf(chunks)).not.toContain("error");
+    expect(dataParts<{ code: string }>(chunks, "data-zoc-error")).toMatchObject([
+      { code: ErrorCode.INTERNAL },
+    ]);
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("failed");
+    expect(chunks.at(-2)?.type).toBe("finish");
+  });
+
+  it("uses a fallback when the initial provider fails before producing output", async () => {
+    const fallback = modelOf([completingStep("Fallback answer")]);
+    const chunks = await run({
+      languageModel: failing(),
+      classifyError: () => ({
+        code: ErrorCode.MODEL_UNAVAILABLE,
+        message: "The provider could not be reached.",
+        details: null,
+        retryable: true,
+      }),
+      fallbackModels: [
+        {
+          provider: "openai",
+          model: "fallback",
+          languageModel: fallback,
+          contextLimit: 100_000,
+        },
+      ],
+    });
+
+    expect(fallback.doStreamCalls).toHaveLength(1);
+    expect(dataParts<{ code: string }>(chunks, "data-zoc-error").map((part) => part.code)).toEqual([
+      ErrorCode.MODEL_FALLBACK,
+    ]);
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("completed");
+  });
+
+  it("does not restart the prompt on a fallback after a tool has already executed", async () => {
+    const calls: string[] = [];
+    let providerCall = 0;
+    const primary = new MockLanguageModelV3({
+      doStream: async () => {
+        if (providerCall++ > 0) throw new Error("provider connection lost");
+        return {
+          stream: simulateReadableStream({
+            chunks: toolStep("src/file.ts"),
+            initialDelayInMs: null,
+            chunkDelayInMs: null,
+          }),
+        };
+      },
+    });
+    const fallback = modelOf([toolStep("src/file.ts"), completingStep("done")]);
+    const chunks = await run({
+      languageModel: primary,
+      bind: () => ({ descriptors: [readTool((path) => calls.push(path)), completion] }),
+      classifyError: () => ({
+        code: ErrorCode.MODEL_UNAVAILABLE,
+        message: "The provider connection was lost.",
+        details: null,
+        retryable: true,
+      }),
+      fallbackModels: [
+        {
+          provider: "openai",
+          model: "fallback",
+          languageModel: fallback,
+          contextLimit: 100_000,
+        },
+      ],
+    });
+
+    expect(calls).toEqual(["src/file.ts"]);
+    expect(fallback.doStreamCalls).toHaveLength(0);
+    expect(dataParts<{ code: string }>(chunks, "data-zoc-error").map((part) => part.code)).toEqual([
+      ErrorCode.MODEL_UNAVAILABLE,
+    ]);
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("failed");
+  });
+
+  it("reports a timeout as a failed Run so the user can retry", async () => {
+    const chunks = await run({
+      languageModel: new MockLanguageModelV3({
+        doStream: async () => {
+          throw new DOMException("Timed out", "TimeoutError");
+        },
+      }),
+    });
+
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("failed");
+    expect(dataParts<{ code: string; retryable: boolean }>(chunks, "data-zoc-error")).toMatchObject(
+      [{ code: ErrorCode.MODEL_UNAVAILABLE, retryable: true }],
+    );
+  });
 });
 
 describe("cancellation", () => {
@@ -834,6 +1190,26 @@ describe("cancellation", () => {
     const states = dataParts<{ state: string }>(chunks, "data-zoc-run");
     expect(states.at(-1)?.state).toBe("cancelled");
     expect(dataParts(chunks, "data-zoc-error")).toEqual([]);
+  });
+
+  it("persists an already-cancelled Run as aborted without opening a provider request", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const model = modelOf([completingStep("hi")]);
+    const persisted: boolean[] = [];
+    const chunks = await run({
+      languageModel: model,
+      signal: controller.signal,
+      persistence: {
+        persist: async ({ aborted }) => {
+          persisted.push(aborted);
+        },
+      },
+    });
+
+    expect(model.doStreamCalls).toHaveLength(0);
+    expect(typesOf(chunks)).toContain("abort");
+    expect(persisted).toEqual([true]);
   });
 });
 
@@ -921,5 +1297,125 @@ describe("automatic compaction", () => {
     const chunks = await run({ request: crowdedRequest() });
     expect(dataParts(chunks, "data-zoc-compaction")).toEqual([]);
     expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("completed");
+  });
+});
+
+describe("canonical per-request inference receipts", () => {
+  it("separates two model steps from a long tool wait and persists the same receipts", async () => {
+    let at = 1000n * 1_000_000n;
+    let release!: () => void;
+    const toolWait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    const model = new MockLanguageModelV3({
+      doStream: async () => {
+        const first = calls++ === 0;
+        const parts = first ? toolStep("a.ts") : completingStep("answer");
+        let cursor = 0;
+        return {
+          stream: new ReadableStream<StreamPart>(
+            {
+              pull(controller) {
+                const part = parts[cursor++];
+                if (part === undefined) {
+                  if (first) release();
+                  controller.close();
+                  return;
+                }
+                if (part.type === "tool-input-delta" && first) at = 1100n * 1_000_000n;
+                if (part.type === "text-delta" && !first) at = 9100n * 1_000_000n;
+                if (part.type === "finish") at = (first ? 1200n : 9300n) * 1_000_000n;
+                controller.enqueue(part);
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        };
+      },
+    });
+    const read: ToolDescriptor = {
+      name: "workspace_read",
+      kind: "read",
+      description: "",
+      tool: tool({
+        inputSchema: z.object({ path: z.string() }),
+        execute: async () => {
+          await toolWait;
+          at = 9000n * 1_000_000n;
+          return { content: "data" };
+        },
+      }),
+    };
+    const saved: Parameters<RunPersistence["persist"]>[0][] = [];
+    const chunks = await run({
+      languageModel: model,
+      inferenceNowNs: () => at,
+      bind: () => ({ descriptors: [read, completion] }),
+      persistence: {
+        persist: async (input) => {
+          saved.push(input);
+        },
+      },
+    });
+    const final = dataParts<{ inferenceReceipts: InferenceReceipt[] }>(chunks, "data-zoc-usage").at(
+      -1,
+    )?.inferenceReceipts;
+    expect(final).toHaveLength(2);
+    expect(final?.[0]).toMatchObject({
+      requestStartedNs: "1000000000",
+      firstOutputNs: "1100000000",
+      completedNs: "1200000000",
+      outputTokens: 3,
+      firstOutputKind: "tool-input",
+      usageComplete: true,
+    });
+    expect(final?.[1]).toMatchObject({
+      requestStartedNs: "9000000000",
+      firstOutputNs: "9100000000",
+      completedNs: "9300000000",
+      outputTokens: 7,
+      usageComplete: true,
+    });
+    expect(final?.[0]?.requestId).not.toBe(final?.[1]?.requestId);
+    expect(saved[0]?.messages.at(-1)?.metadata?.inferenceReceipts).toEqual(final);
+    expect(
+      saved[0]?.messages
+        .at(-1)
+        ?.parts.filter((part) => part.type === "data-zoc-usage")
+        .at(-1)?.data.inferenceReceipts,
+    ).toEqual(final);
+  });
+
+  it("persists rejected model dispatch receipts with a failed canonical run", async () => {
+    let at = 1000n * 1_000_000n;
+    const saved: Parameters<RunPersistence["persist"]>[0][] = [];
+    const model = new MockLanguageModelV3({
+      doStream: async () => {
+        at = 1100n * 1_000_000n;
+        throw new Error("unavailable");
+      },
+    });
+    const chunks = await run({
+      languageModel: model,
+      inferenceNowNs: () => at,
+      persistence: {
+        persist: async (input) => {
+          saved.push(input);
+        },
+      },
+    });
+    const final = dataParts<{ inferenceReceipts: InferenceReceipt[] }>(chunks, "data-zoc-usage").at(
+      -1,
+    )?.inferenceReceipts;
+    expect(final?.length).toBeGreaterThan(0);
+    expect(
+      final?.every(
+        (receipt) =>
+          receipt.status === "failed" && !receipt.usageComplete && receipt.outputTokens === null,
+      ),
+    ).toBe(true);
+    expect(dataParts<{ state: string }>(chunks, "data-zoc-run").at(-1)?.state).toBe("failed");
+    expect(saved[0]?.messages.at(-1)?.metadata?.inferenceReceipts).toEqual(final);
   });
 });

@@ -1,0 +1,22 @@
+{
+  "notes": "Synthetic signature fixture",
+  "pub_date": "2026-12-05T00:00:00Z",
+  "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSakRUK3JCN3RWNnpzdVFPRHpDM1FBL3R4eUF3Z29SM2I3WlBmU3hzVHFoNzVGZWdHWStXVEYrOUpLenVzSmM4d1RoQ0lWdG1xZGtJMXJvRHU4cjlVWnJUcjJaR3I3UUFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDgwNTgyCWZpbGU6YXJ0aWZhY3QKa3AyeXhtYmFRcktDM3FWQVI2RU5tS1UwMzN6ZUh3ckNERy92Q0hYS1ExTVVGWEZrd0d5dVFOeWJySDh0S2p3TWdyOFYxaWdCc3pYMmZlZ0dYdmdYQlE9PQo=",
+  "url": "https://releases.zoc.studio/fixtures/zoc-1.3.0.deb",
+  "version": "1.3.0",
+  "zocRelease": {
+    "arch": "x86_64",
+    "artifactBytes": 35,
+    "artifactSha256": "37d4a93bbaed972665b1b4149b641497dac01cdd2a8c787d80435db16ee71b81",
+    "backend": "off",
+    "bundle": "deb",
+    "fromVersion": "1.2.3",
+    "provenanceSha256": "3472682207f313f87de36539800ca83d5531201d90b0b921ae8e17583031f9be",
+    "schemaVersion": 2,
+    "target": "linux"
+  },
+  "zocSignedFeed": {
+    "payload": "{\"notes\":\"Synthetic signature fixture\",\"pub_date\":\"2026-12-05T00:00:00Z\",\"signature\":\"dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSakRUK3JCN3RWNnpzdVFPRHpDM1FBL3R4eUF3Z29SM2I3WlBmU3hzVHFoNzVGZWdHWStXVEYrOUpLenVzSmM4d1RoQ0lWdG1xZGtJMXJvRHU4cjlVWnJUcjJaR3I3UUFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDgwNTgyCWZpbGU6YXJ0aWZhY3QKa3AyeXhtYmFRcktDM3FWQVI2RU5tS1UwMzN6ZUh3ckNERy92Q0hYS1ExTVVGWEZrd0d5dVFOeWJySDh0S2p3TWdyOFYxaWdCc3pYMmZlZ0dYdmdYQlE9PQo=\",\"url\":\"https://releases.zoc.studio/fixtures/zoc-1.3.0.deb\",\"version\":\"1.3.0\",\"zocRelease\":{\"arch\":\"x86_64\",\"artifactBytes\":35,\"artifactSha256\":\"37d4a93bbaed972665b1b4149b641497dac01cdd2a8c787d80435db16ee71b81\",\"backend\":\"off\",\"bundle\":\"deb\",\"fromVersion\":\"1.2.3\",\"provenanceSha256\":\"3472682207f313f87de36539800ca83d5531201d90b0b921ae8e17583031f9be\",\"schemaVersion\":2,\"target\":\"linux\"}}",
+    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSakRUK3JCN3RWNnp6Ykh1Q1BNRmlNdXVOZ09PdWZmYlQzcXZ5MW1XZkxIM0IvZXZxc3BDRHRHN1UyM1h1cTFqY3Y1ajdGcnZuSUdnNHdjdmpncFYvMkNETSt2L2puYmdnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDgwNTgyCWZpbGU6dmFsaWQuanNvbgplcXpsRldnWlRZSmJYbnJTMTA0VWMxcHZhUXphYTdzLzJIcDBKTFI1dEFEMXQ5V0w3NjQ4ZUd4SStXWjc1UXpTeHBja0dod0pXTkVTb3JXMUtZV2tBQT09Cg=="
+  }
+}

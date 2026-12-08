@@ -264,7 +264,7 @@ describe("mode isolation at the submit boundary", () => {
     expect(check.ok).toBe(false);
     if (!check.ok) {
       expect(check.code).toBe("no_workspace");
-      expect(check.message).toContain("Open a project folder");
+      expect(check.message).toContain("Open a workspace folder");
     }
   });
 

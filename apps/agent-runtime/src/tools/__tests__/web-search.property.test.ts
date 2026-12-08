@@ -43,7 +43,9 @@ function gateHarness(mode: ConversationMode, permissionMode: PermissionMode) {
       modeRefusal: () => undefined,
       toolRefusal: (_toolName, reason) => refusals.push(reason),
       providerToolRefusal: (toolName) => refusals.push(toolName),
-      approvalRequest: (request) => approvals.push(request),
+      approvalRequest: (request) => {
+        approvals.push(request);
+      },
       approvalTimeout: () => undefined,
       awaitingApproval: () => undefined,
     },

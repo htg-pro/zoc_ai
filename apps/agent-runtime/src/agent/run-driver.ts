@@ -25,10 +25,14 @@
  * would tear down the SDK stream before `onFinish` ran, and `onFinish` is where
  * R15.6 persists the partial message — the answer the user already read. So the
  * Run settles at 1500 ms while its abandoned stream drains quietly in the
- * background, and `droppedAfterClose` is what makes that observable.
+ * background, and `droppedAfterClose` is what makes that observable. Its inference
+ * slot stays occupied until that stream ends; visible cancellation cannot permit
+ * a second call to overlap an uncooperative provider.
  */
 
-import type { ZocUIChunk } from "./build-agent.ts";
+import { createUIMessageStream, readUIMessageStream, UIMessageStreamError } from "ai";
+import { randomUUID } from "node:crypto";
+import type { ZocUIChunk, ZocUIMessage } from "./build-agent.ts";
 import {
   createRunWriter,
   createSeqFraming,
@@ -37,8 +41,12 @@ import {
   type SeqFraming,
   type TerminalRunState,
 } from "./writer.ts";
-import { ErrorCode } from "../http/errors.ts";
+import type { RuntimeSteeringRequest, RuntimeSteeringResponse } from "@zoc-studio/shared-types";
+import { ErrorCode, HttpError } from "../http/errors.ts";
+import { RunSteering } from "./steering.ts";
+import type { InferenceTokenMeter } from "./task-inference-budget.ts";
 import type { RunRecord, RunStore, SlotManager } from "./run-store.ts";
+import type { TaskCommandBudget } from "../tools/workspace-client.ts";
 
 /** R16.1's grace, and design.md:1310's figure. */
 export const CANCEL_GRACE_MS = 1500;
@@ -54,6 +62,34 @@ export interface RunStreamBinding {
   readonly sessionId: string;
   /** `RunRecord.abort.signal` — the one `agent.stream()` must receive (R16.1). */
   readonly signal: AbortSignal;
+  readonly steering?: RunSteering;
+  readonly isolated?: boolean;
+  /** Trusted workspace scope for a read-only verification of an earlier isolated run. */
+  readonly workspaceRunId?: string;
+  /** Every effect in an explicitly continued task requires fresh call consent. */
+  readonly freshPermissions?: boolean;
+  /** Owns request accounting for one bounded task attempt, including descendants. */
+  readonly tokenMeter?: InferenceTokenMeter;
+  readonly taskCommandBudget?: TaskCommandBudget;
+  /** A staged task has an explicit handoff and does not consume the chat's prior turns. */
+  readonly stagedTask?: boolean;
+  /** Registers transport EOF tracking, which may outlive the SDK's abort terminal. */
+  readonly providerDrain?: (wait: () => Promise<void>) => void;
+  /** Receives the framed transcript, including synthetic terminal parts and committed sequence. */
+  readonly persistOnSettled?: (
+    persist: (
+      messages: readonly ZocUIMessage[],
+      aborted: boolean,
+      lastSeq: number,
+    ) => Promise<void>,
+  ) => void;
+  readonly persistOnCheckpoint?: (
+    persist: (
+      messages: readonly ZocUIMessage[],
+      aborted: boolean,
+      lastSeq: number,
+    ) => Promise<void>,
+  ) => void;
 }
 
 export type OpenRunStream = (
@@ -63,6 +99,7 @@ export type OpenRunStream = (
 export interface RunDriverOptions {
   readonly record: RunRecord;
   readonly messageId: string;
+  readonly userMessageId?: string;
   /**
    * Opens the Run's chunk stream — normally `streamRun`.
    *
@@ -79,7 +116,7 @@ export interface RunDriverOptions {
    *
    * Reported rather than thrown: `start()` is fire-and-forget from the route, so
    * a throw would surface as an unhandled rejection on a Run that still has to
-   * reach a terminal state and release its Slot.
+   * reach a terminal state. Its Slot releases after provider execution drains.
    */
   readonly onInternalError?: (error: unknown) => void;
 }
@@ -89,6 +126,8 @@ export class RunDriver {
   readonly messageId: string;
   /** Resolves with the state the Run settled in. Never rejects. */
   readonly settled: Promise<TerminalRunState>;
+  /** Provider execution may outlive the visible cancellation terminal. */
+  readonly inferenceDrained: Promise<void>;
 
   private readonly framing: SeqFraming;
   private readonly writer: RunWriter;
@@ -99,19 +138,49 @@ export class RunDriver {
   /** `toolCallId` → whether it has settled. Populated from the chunk stream. */
   private readonly inFlight = new Set<string>();
   private resolveSettled!: (state: TerminalRunState) => void;
+  private resolveDrained!: () => void;
+  private drained = false;
+  private readonly providerDrains: (() => Promise<void>)[] = [];
   private settledState: TerminalRunState | null = null;
   private started = false;
   private cancelRequested = false;
   private graceTimer: ReturnType<typeof setTimeout> | null = null;
+  private captureController: ReadableStreamDefaultController<ZocUIChunk> | null = null;
+  private captureDone: Promise<void> | null = null;
+  private captureClosed = false;
+  private captureStarted = false;
+  private liveMessage: ZocUIMessage | null = null;
+  private checkpointPersist:
+    | ((messages: readonly ZocUIMessage[], aborted: boolean, lastSeq: number) => Promise<void>)
+    | null = null;
+  private persistenceQueue: Promise<void> = Promise.resolve();
+  private persistedSeq = -1;
+  private persistenceFailure: { readonly error: unknown } | null = null;
+  private checkpointTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly userMessageId: string | undefined;
 
   constructor(options: RunDriverOptions) {
     this.record = options.record;
     this.messageId = options.messageId;
+    this.userMessageId = options.userMessageId;
     this.open = options.open;
     this.graceMs = options.graceMs ?? CANCEL_GRACE_MS;
     this.now = options.now ?? (() => new Date());
     this.onInternalError = options.onInternalError ?? (() => {});
-    this.framing = createSeqFraming({ sink: this.record });
+    this.framing = createSeqFraming({
+      deferCompletion: (entry) => {
+        if (this.captureDone === null) return false;
+        this.captureEntry(entry.chunk as ZocUIChunk, entry.seq);
+        return true;
+      },
+      sink: {
+        append: (entry) => {
+          this.record.append(entry);
+          this.captureEntry(entry.chunk as ZocUIChunk, entry.seq);
+        },
+        broadcast: (entry, frame) => this.record.broadcast(entry, frame),
+      },
+    });
     // The forced-close writer. Bound to the same framing as the Run's own parts,
     // so a cancellation lifecycle is numbered in sequence with everything before
     // it rather than being a second, unnumbered channel.
@@ -121,13 +190,146 @@ export class RunDriver {
       writer: { write: (chunk) => void this.framing.frame(chunk) },
       now: this.now,
     });
+    this.steering = new RunSteering((entry) => this.writer.steering(entry));
     this.settled = new Promise<TerminalRunState>((resolve) => {
       this.resolveSettled = resolve;
+    });
+    this.inferenceDrained = new Promise<void>((resolve) => {
+      this.resolveDrained = resolve;
     });
   }
 
   get lastSeq(): number {
     return this.framing.lastSeq;
+  }
+
+  /** A consistent structured resume snapshot. Cursor belongs to this assembled message. */
+  snapshot(): { message: ZocUIMessage; lastSeq: number } | null {
+    if (
+      this.framing.hasPendingCompletion ||
+      this.liveMessage == null ||
+      typeof this.liveMessage.metadata?.lastSeq !== "number" ||
+      this.liveMessage.metadata.lastSeq !== this.framing.lastSeq
+    )
+      return null;
+    return {
+      message: structuredClone(this.liveMessage),
+      lastSeq: this.liveMessage.metadata.lastSeq,
+    };
+  }
+
+  /** Flush structured receipts before an effectful tool or a periodic recovery checkpoint. */
+  async checkpointNow(): Promise<void> {
+    this.assertCheckpointActive();
+    const checkpoint = this.checkpointPersist;
+    if (checkpoint === null) {
+      const error = new Error("Durable run persistence is not registered.");
+      this.recordPersistenceFailure(error);
+      throw error;
+    }
+    // Yield so the chunk pump can commit the tool input that triggered this call.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    this.assertCheckpointActive();
+    let snapshot = this.snapshot();
+    for (let attempt = 0; snapshot === null && attempt < 20; attempt++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      this.assertCheckpointActive();
+      snapshot = this.snapshot();
+    }
+    if (snapshot === null) {
+      const error = new Error("The structured run checkpoint is not available yet.");
+      this.recordPersistenceFailure(error);
+      throw error;
+    }
+    if (snapshot.lastSeq <= this.persistedSeq) return;
+    const saved = snapshot;
+    // A rejected save poisons this queue. Later callers must not retry it and
+    // mistake a successful retry for permission to continue the interrupted run.
+    const queued = this.persistenceQueue.then(async () => {
+      this.assertCheckpointActive();
+      if (saved.lastSeq <= this.persistedSeq) return;
+      try {
+        await checkpoint([saved.message], this.cancelRequested, saved.lastSeq);
+        this.persistedSeq = saved.lastSeq;
+      } catch (error) {
+        this.recordPersistenceFailure(error);
+        throw error;
+      }
+    });
+    this.persistenceQueue = queued;
+    await queued;
+    // Approval/checkpoint waits can finish after cancellation or a forced close.
+    // A saved receipt does not authorize a tool to run after that boundary.
+    this.assertCheckpointActive();
+  }
+
+  async persistenceSettled(): Promise<void> {
+    await this.captureDone;
+    if (this.persistenceFailure !== null) throw this.persistenceFailure.error;
+  }
+
+  private assertCheckpointActive(): void {
+    if (this.persistenceFailure !== null) throw this.persistenceFailure.error;
+    this.record.abort.signal.throwIfAborted();
+    if (this.isSettled || this.framing.hasPendingCompletion)
+      throw HttpError.conflict(ErrorCode.RUN_CLOSED, "This run has stopped accepting work.");
+  }
+
+  private recordPersistenceFailure(error: unknown): void {
+    if (this.persistenceFailure !== null) return;
+    this.persistenceFailure = { error };
+    if (this.framing.hasPendingCompletion) {
+      // Its successful terminal frame has not been published. Resolve it to an
+      // explicit failure after capture closes instead of dropping the save error.
+      this.onInternalError(error);
+      return;
+    }
+    this.writer.error({
+      code: "transcript_save_failed",
+      message: "The run transcript could not be saved. Execution stopped before more changes.",
+      details: null,
+      retryable: true,
+    });
+    this.cancel();
+    this.onInternalError(error);
+  }
+
+  private captureEntry(chunk: ZocUIChunk, seq: number): void {
+    if (this.captureClosed || this.captureController === null) return;
+    // The SDK reconciles data parts by mutating their payloads. Capture owns a
+    // separate copy: replayed frames must retain their original content and seq.
+    const captured = structuredClone(chunk);
+    this.captureController.enqueue(
+      (captured.type === "finish"
+        ? { ...captured, messageMetadata: { ...captured.messageMetadata, lastSeq: seq } }
+        : captured) as ZocUIChunk,
+    );
+    if (chunk.type === "start") this.captureStarted = true;
+    if (this.captureStarted && chunk.type !== "finish")
+      this.captureController.enqueue({
+        type: "message-metadata",
+        messageMetadata: { lastSeq: seq },
+      } as ZocUIChunk);
+  }
+
+  readonly steering: RunSteering;
+  private isolated = false;
+
+  markIsolated(): void {
+    this.isolated = true;
+  }
+
+  steer(request: RuntimeSteeringRequest): RuntimeSteeringResponse {
+    const prior = this.steering.existing(request);
+    if (prior !== null) return { steeringId: prior.steeringId, status: prior.status };
+    if (this.isSettled || this.framing.hasPendingCompletion || this.record.abort.signal.aborted) {
+      throw HttpError.conflict(
+        ErrorCode.RUN_CLOSED,
+        "This run has stopped accepting instructions.",
+      );
+    }
+    const entry = this.steering.queue(request);
+    return { steeringId: entry.steeringId, status: entry.status };
   }
 
   /** Chunks the framing refused because the Run had already closed. */
@@ -186,6 +388,35 @@ export class RunDriver {
    */
   async start(): Promise<void> {
     if (this.started || this.isSettled) return;
+    try {
+      await this.pump();
+    } finally {
+      if (this.hasProviderDrain) await this.waitForProviderDrain();
+      this.drained = true;
+      this.resolveDrained();
+    }
+  }
+
+  get providerIsDraining(): boolean {
+    return this.started && !this.drained;
+  }
+
+  get hasProviderDrain(): boolean {
+    return this.providerDrains.length > 0;
+  }
+
+  async waitForProviderDrain(): Promise<void> {
+    await Promise.all(this.providerDrains.map((wait) => wait()));
+  }
+
+  private async pump(): Promise<void> {
+    if (this.started || this.isSettled) return;
+    // Cancellation can arrive while admission prepares an isolated worktree.
+    // No provider or tool has started yet, so do not dispatch after that request.
+    if (this.cancelRequested) {
+      this.cancelBeforeStart();
+      return;
+    }
     this.started = true;
     this.record.transitionTo("running");
 
@@ -195,26 +426,69 @@ export class RunDriver {
     } catch (error) {
       // `open` failing is a Run that never produced a chunk. It still needs a
       // terminal row, or the surface has a spinner with nothing behind it.
-      this.onInternalError(error);
-      this.failWithoutStream();
+      if (this.cancelRequested) this.forceClose();
+      else {
+        this.onInternalError(error);
+        if (error instanceof HttpError) {
+          this.writer.error(error.envelope);
+          this.failWithoutStream(error.envelope.message, error.envelope.code);
+        } else this.failWithoutStream();
+      }
       return;
     }
 
+    let streamFailed = false;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        // createUIMessageStream can turn an execute/setup failure into a native
+        // error chunk. It still represents a failed Run, even without a throw.
+        if (value.type === "error") streamFailed = true;
         this.observe(value);
+        // An accepted cancellation owns the outcome even if an uncooperative
+        // provider emits success before its grace expires. Do not stage that
+        // success behind a slow final save or let the grace settle it completed.
+        if (
+          this.cancelRequested &&
+          value.type === "data-zoc-run" &&
+          value.data.state === "completed"
+        ) {
+          this.forceClose();
+          continue;
+        }
         this.framing.frame(value as OutboundChunk);
       }
     } catch (error) {
+      streamFailed = true;
       this.onInternalError(error);
+    } finally {
+      reader.releaseLock();
     }
 
     // `streamRun` writes its own terminal lifecycle, so by here the framing
     // normally knows the state. The fallbacks cover the two ways it might not: a
     // stream that ended without one, and a cancel whose grace already fired.
-    this.settle(this.framing.terminalState ?? (this.cancelRequested ? "cancelled" : "completed"));
+    const terminal = this.framing.terminalState;
+    if (terminal !== null) {
+      await this.finishCapture();
+      this.resolveCompletion();
+      this.settle(this.framing.terminalState ?? terminal);
+    } else if (this.cancelRequested) this.forceClose();
+    else if (streamFailed)
+      this.failWithoutStream("This run stopped because its response stream failed.");
+    else {
+      // The client also needs the terminal part. Updating only the record phase
+      // closes SSE with a transcript that still says the Run is running.
+      this.writer.lifecycle({
+        state: "completed",
+        provider: this.record.provider,
+        model: this.record.model,
+      });
+      await this.finishCapture();
+      this.resolveCompletion();
+      this.settle(this.framing.terminalState ?? "completed");
+    }
   }
 
   /**
@@ -227,7 +501,9 @@ export class RunDriver {
    * tool.
    */
   cancel(): boolean {
-    if (this.isSettled) return false;
+    // Provider execution has already ended once its final commit begins. A late
+    // cancel cannot revoke an atomic save which may already have committed.
+    if (this.isSettled || this.framing.hasPendingCompletion) return false;
     if (this.cancelRequested) return true;
     this.cancelRequested = true;
 
@@ -274,7 +550,131 @@ export class RunDriver {
       messageId: this.messageId,
       sessionId: this.record.sessionId,
       signal: this.record.abort.signal,
+      steering: this.steering,
+      isolated: this.isolated,
+      providerDrain: (wait) => {
+        this.providerDrains.push(wait);
+      },
+      persistOnSettled: (persist) => this.attachPersistence(persist),
+      persistOnCheckpoint: (persist) => {
+        this.checkpointPersist = persist;
+        this.checkpointTimer = setInterval(() => {
+          if (this.snapshot() !== null) void this.checkpointNow().catch(() => {});
+        }, 1000);
+        this.checkpointTimer.unref?.();
+      },
     };
+  }
+
+  private attachPersistence(
+    persist: (
+      messages: readonly ZocUIMessage[],
+      aborted: boolean,
+      lastSeq: number,
+    ) => Promise<void>,
+  ): void {
+    if (this.captureDone !== null)
+      throw new Error("Run persistence was registered more than once.");
+    const source = new ReadableStream<ZocUIChunk>({
+      start: (controller) => {
+        this.captureController = controller;
+      },
+    });
+    const capture = createUIMessageStream<ZocUIMessage>({
+      generateId: () => this.messageId,
+      execute: ({ writer }) => writer.merge(source),
+      onError: (error) => {
+        // A native provider error is part of a failed response, while a malformed
+        // chunk makes the resume snapshot itself incomplete and unsafe to save.
+        if (UIMessageStreamError.isInstance(error)) this.recordPersistenceFailure(error);
+        return "The transcript could not be assembled.";
+      },
+      onFinish: async ({ messages, isAborted }) => {
+        const lastSeq = this.framing.lastSeq;
+        // Final persistence salvages the stopped partial even after a checkpoint
+        // failure. The original failure remains observable to the task owner.
+        await this.persistenceQueue.catch(() => {});
+        try {
+          await persist(
+            messages.map((message) => ({
+              ...message,
+              metadata: {
+                ...message.metadata,
+                lastSeq,
+                ...(this.userMessageId === undefined ? {} : { userMessageId: this.userMessageId }),
+              } as ZocUIMessage["metadata"],
+            })),
+            isAborted || this.cancelRequested,
+            lastSeq,
+          );
+        } catch (error) {
+          this.recordPersistenceFailure(error);
+          throw error;
+        }
+      },
+    });
+    this.captureDone = (async () => {
+      try {
+        for await (const message of readUIMessageStream<ZocUIMessage>({
+          stream: capture,
+          terminateOnError: false,
+          onError: (error) => {
+            if (UIMessageStreamError.isInstance(error)) this.recordPersistenceFailure(error);
+          },
+        })) {
+          // Keep the latest SDK snapshot; checkpoint/HTTP callers receive their own copy.
+          this.liveMessage = message;
+        }
+      } catch (error) {
+        this.recordPersistenceFailure(error);
+      }
+    })();
+    const prior = this.record.replayFrom(0);
+    if (prior.ok)
+      for (const entry of prior.chunks) this.captureEntry(entry.chunk as ZocUIChunk, entry.seq);
+    if (this.isSettled) void this.finishCapture();
+  }
+
+  private async finishCapture(): Promise<void> {
+    if (this.captureController !== null && !this.captureClosed) {
+      this.captureClosed = true;
+      this.captureController.close();
+    }
+    await this.captureDone;
+  }
+
+  private resolveCompletion(): void {
+    if (!this.framing.hasPendingCompletion) return;
+    if (this.persistenceFailure === null) {
+      this.framing.resolvePendingCompletion();
+      return;
+    }
+    const chunks: OutboundChunk[] = [];
+    const writer = createRunWriter({
+      runId: this.record.runId,
+      messageId: this.messageId,
+      writer: {
+        write: (chunk) => {
+          chunks.push(chunk);
+        },
+      },
+      now: this.now,
+    });
+    const failure = {
+      code: "transcript_save_failed",
+      message: "The final response could not be saved. Keep this chat open and retry saving.",
+      details: null,
+      retryable: true,
+    };
+    writer.error(failure);
+    writer.lifecycle({
+      state: "failed",
+      code: failure.code,
+      message: failure.message,
+      provider: this.record.provider,
+      model: this.record.model,
+    });
+    this.framing.resolvePendingCompletion(chunks);
   }
 
   /**
@@ -359,11 +759,18 @@ export class RunDriver {
    * type name in it and a thrown internal is exactly the kind of string that
    * breaks that.
    */
-  private failWithoutStream(): void {
+  refuseStart(message: string, code = "isolation_unavailable"): void {
+    if (!this.started && !this.isSettled) this.failWithoutStream(message, code);
+  }
+
+  private failWithoutStream(
+    message = "This run could not be started.",
+    code: string = ErrorCode.INTERNAL,
+  ): void {
     this.writer.lifecycle({
       state: "failed",
-      code: ErrorCode.INTERNAL,
-      message: "This run could not be started.",
+      code,
+      message,
       provider: this.record.provider,
       model: this.record.model,
     });
@@ -371,14 +778,24 @@ export class RunDriver {
   }
 
   private settle(state: TerminalRunState): void {
+    if (this.checkpointTimer !== null) {
+      clearInterval(this.checkpointTimer);
+      this.checkpointTimer = null;
+    }
     if (this.graceTimer !== null) {
       clearTimeout(this.graceTimer);
       this.graceTimer = null;
     }
     if (this.settledState !== null) return;
     this.settledState = state;
+    if (!this.started) {
+      this.drained = true;
+      this.resolveDrained();
+    }
     this.record.transitionTo(state);
     this.resolveSettled(state);
+    // Forced cancellation keeps its wall-clock grace; the stamped partial is saved in the background.
+    void this.finishCapture();
   }
 }
 
@@ -390,6 +807,7 @@ export interface RunManagerOptions {
   readonly graceMs?: number;
   readonly now?: () => Date;
   readonly onInternalError?: (error: unknown) => void;
+  readonly providerDrainTimeoutMs?: number;
   /**
    * Give a Run its own workspace before its stream opens — ui-rebuild UR9.1, UR9.5.
    *
@@ -408,6 +826,7 @@ export interface IsolationOutcome {
 export interface RunSubmission {
   readonly runId: string;
   readonly messageId: string;
+  readonly userMessageId?: string;
   readonly sessionId: string;
   readonly provider: string;
   readonly model: string;
@@ -417,6 +836,10 @@ export interface RunSubmission {
   readonly parentRunId?: string | null;
   /** The user asked for this Run to run in its own worktree (UR9.1). */
   readonly isolated?: boolean;
+  /** A writing task must never fall back to the main workspace. */
+  readonly requireIsolation?: boolean;
+  /** Trusted task preparation; persisted workspace ownership settles before opening any stream. */
+  readonly prepareIsolation?: (runId: string) => Promise<IsolationOutcome>;
 }
 
 export interface Admitted {
@@ -429,9 +852,9 @@ export interface Admitted {
  * Submission, admission, and the queue drain in one place.
  *
  * It exists so the three run routes are HTTP and nothing else. The drain is the
- * reason it cannot live in the route module: a Slot frees when a Run *settles*,
- * which is a stream event, so the thing that starts the next Run has to be
- * subscribed to the previous one's settlement — not to a request.
+ * reason it cannot live in the route module: a Slot frees after provider execution
+ * drains, which may outlive the visible cancellation terminal. Promotion listens
+ * to physical drain rather than an HTTP request or visible settlement.
  */
 export class RunManager {
   readonly store: RunStore;
@@ -450,6 +873,29 @@ export class RunManager {
    * its id.
    */
   private readonly awaitingIsolation = new Set<string>();
+  private readonly requiredIsolation = new Set<string>();
+  private readonly isolationPreparations = new Map<
+    string,
+    (runId: string) => Promise<IsolationOutcome>
+  >();
+  private readonly inferenceLeases = new Map<
+    string,
+    { start: () => void; fail: (error: unknown) => void }
+  >();
+  private readonly drainBlocks = new Map<string, string>();
+  private readonly providerDrainTimeoutMs: number;
+  /** A streaming parent releases inference capacity while its managed children run. */
+  private readonly childWaits = new Map<
+    string,
+    {
+      count: number;
+      queued: boolean;
+      resumed: Promise<void>;
+      resolve: () => void;
+      reject: (error: unknown) => void;
+      onAbort: () => void;
+    }
+  >();
 
   constructor(options: RunManagerOptions) {
     this.store = options.store;
@@ -458,6 +904,7 @@ export class RunManager {
     this.now = options.now;
     this.onInternalError = options.onInternalError;
     this.isolate = options.isolate;
+    this.providerDrainTimeoutMs = options.providerDrainTimeoutMs ?? 30_000;
   }
 
   driver(runId: string): RunDriver | null {
@@ -468,9 +915,187 @@ export class RunManager {
     return this.store.get(runId);
   }
 
+  /** Editor inference uses the same FIFO and local-provider ceiling as chat and tasks. */
+  acquireInferenceSlot(providerId: string, signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    this.assertProviderAvailable(providerId);
+    const id = `editor:${randomUUID()}`;
+    return new Promise((resolve, reject) => {
+      let active = false;
+      let released = false;
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      const release = (): void => {
+        if (released) return;
+        released = true;
+        signal.removeEventListener("abort", abort);
+        this.inferenceLeases.delete(id);
+        if (drainTimer !== null) clearTimeout(drainTimer);
+        if (this.drainBlocks.get(providerId) === id) this.drainBlocks.delete(providerId);
+        this.promote(this.slots.release(id));
+        this.reannounceQueue();
+      };
+      const abort = (): void => {
+        // A running provider retains capacity until its generator actually
+        // settles. Releasing on abort would let an uncooperative fetch race chat.
+        if (active) {
+          drainTimer = setTimeout(() => {
+            if (!released) this.blockProvider(providerId, id);
+          }, this.providerDrainTimeoutMs);
+          drainTimer.unref?.();
+          return;
+        }
+        release();
+        reject(signal.reason ?? new Error("Editor inference cancelled."));
+      };
+      this.inferenceLeases.set(id, {
+        start: () => {
+          active = true;
+          resolve(release);
+        },
+        fail: (error) => {
+          release();
+          reject(error);
+        },
+      });
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        const admission = this.slots.submit({ runId: id, providerId });
+        if (admission.admitted) this.begin(id);
+        else this.reannounceQueue();
+      } catch (error) {
+        signal.removeEventListener("abort", abort);
+        this.inferenceLeases.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  get unavailableProviders(): readonly string[] {
+    return [...this.drainBlocks.keys()];
+  }
+
+  private assertProviderAvailable(provider: string): void {
+    if (this.drainBlocks.has(provider))
+      throw HttpError.conflict(
+        "provider_drain_unavailable",
+        "The previous provider request has not stopped. Restart the runtime before requesting more inference.",
+      );
+  }
+
+  private retainUntilDrained(driver: RunDriver): void {
+    const id = driver.record.runId;
+    const provider = driver.record.provider;
+    const timer = setTimeout(() => {
+      if (!driver.providerIsDraining || !this.slots.activeRunIds.includes(id)) return;
+      this.blockProvider(provider, id);
+    }, this.providerDrainTimeoutMs);
+    timer.unref?.();
+    void driver.inferenceDrained.then(() => {
+      clearTimeout(timer);
+      if (this.drainBlocks.get(provider) === id) this.drainBlocks.delete(provider);
+      this.promote(this.slots.release(id));
+    });
+  }
+
+  private blockProvider(provider: string, id: string): void {
+    this.drainBlocks.set(provider, id);
+    const failure = HttpError.conflict(
+      "provider_drain_unavailable",
+      "The previous provider request did not stop. Inference is unavailable until it settles or the runtime is restarted.",
+    );
+    this.onInternalError?.(failure);
+    for (const queued of [...this.slots.queuedRunIds]) {
+      if (this.slots.providerFor(queued) !== provider) continue;
+      const lease = this.inferenceLeases.get(queued);
+      if (lease !== undefined) lease.fail(failure);
+      else this.drivers.get(queued)?.refuseStart(failure.envelope.message, failure.envelope.code);
+    }
+  }
+
   /** Whether a Run is streaming on this Session — the compact-now 409's question. */
   hasActiveRun(sessionId: string): boolean {
     return this.store.activeForSession(sessionId).length > 0;
+  }
+
+  /**
+   * Feature: zoc-agent-chat-rebuild, task 29.1 (R25.1, R25.6).
+   * A parent cannot hold the only local inference slot while waiting for a child.
+   * All concurrent child tools share one suspension, and each waits for the same
+   * FIFO readmission before returning to the parent's provider loop.
+   */
+  async withChildSlot<T>(parentRunId: string, work: () => Promise<T>): Promise<T> {
+    const parent = this.drivers.get(parentRunId);
+    if (parent === undefined || parent.isSettled)
+      throw new Error("Managed children require an active parent run.");
+    parent.record.abort.signal.throwIfAborted();
+    if (parent.hasProviderDrain) {
+      await parent.waitForProviderDrain();
+      parent.record.abort.signal.throwIfAborted();
+      if (parent.isSettled) throw new Error("Managed children require an active parent run.");
+    }
+    let wait = this.childWaits.get(parentRunId);
+    if (wait === undefined) {
+      if (!this.slots.activeRunIds.includes(parentRunId))
+        throw new Error("Managed children require an admitted parent run.");
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const resumed = new Promise<void>((done, failed) => {
+        resolve = done;
+        reject = failed;
+      });
+      // Cancellation can reject before a non-cooperative child finishes.
+      void resumed.catch(() => {});
+      wait = {
+        count: 0,
+        queued: false,
+        resumed,
+        resolve,
+        reject,
+        onAbort: () => {
+          this.slots.cancelQueued(parentRunId);
+          reject(parent.record.abort.signal.reason ?? new Error("Parent run cancelled."));
+          this.reannounceQueue();
+        },
+      };
+      this.childWaits.set(parentRunId, wait);
+      parent.record.abort.signal.addEventListener("abort", wait.onAbort, { once: true });
+      this.promote(this.slots.release(parentRunId));
+    } else if (wait.queued) {
+      // A concurrently dispatched tool may arrive while readmission is pending.
+      this.slots.cancelQueued(parentRunId);
+      wait.queued = false;
+      this.reannounceQueue();
+    }
+    wait.count++;
+    try {
+      return await work();
+    } finally {
+      wait.count--;
+      if (wait.count === 0) {
+        if (parent.isSettled || parent.record.abort.signal.aborted) {
+          this.childWaits.delete(parentRunId);
+          parent.record.abort.signal.removeEventListener("abort", wait.onAbort);
+          wait.reject(parent.record.abort.signal.reason ?? new Error("Parent run ended."));
+        } else {
+          try {
+            wait.queued = true;
+            const admission = this.slots.submit({
+              runId: parentRunId,
+              providerId: parent.record.provider,
+            });
+            if (admission.admitted) this.begin(parentRunId);
+            else this.reannounceQueue();
+          } catch (error) {
+            // No unbudgeted provider continuation if the ordinary queue is full.
+            this.childWaits.delete(parentRunId);
+            parent.record.abort.signal.removeEventListener("abort", wait.onAbort);
+            wait.reject(error);
+            this.cancel(parentRunId);
+          }
+        }
+      }
+      await wait.resumed;
+    }
   }
 
   /**
@@ -483,6 +1108,7 @@ export class RunManager {
    * indistinguishable from failure.
    */
   submit(submission: RunSubmission): Admitted {
+    this.assertProviderAvailable(submission.provider);
     const clock = this.now;
     const record = this.store.create({
       runId: submission.runId,
@@ -495,9 +1121,22 @@ export class RunManager {
       ...(clock === undefined ? {} : { now: () => clock().getTime() }),
     });
 
+    // RunStore prunes finished records on creation. Its companion driver holds
+    // the same resume ring and Run-scoped closures, so retaining stale drivers
+    // would bypass the store's memory cap on every subsequent conversation.
+    for (const [runId, retained] of this.drivers) {
+      if (retained.isSettled && this.store.get(runId) === null) {
+        this.drivers.delete(runId);
+        this.awaitingIsolation.delete(runId);
+      }
+    }
+
     const driver = new RunDriver({
       record,
       messageId: submission.messageId,
+      ...(submission.userMessageId === undefined
+        ? {}
+        : { userMessageId: submission.userMessageId }),
       open: submission.open,
       ...(this.graceMs === undefined ? {} : { graceMs: this.graceMs }),
       ...(this.now === undefined ? {} : { now: this.now }),
@@ -506,10 +1145,25 @@ export class RunManager {
     this.drivers.set(submission.runId, driver);
 
     void driver.settled.then(() => {
-      this.promote(this.slots.release(submission.runId));
+      const wait = this.childWaits.get(submission.runId);
+      if (wait !== undefined) {
+        this.childWaits.delete(submission.runId);
+        record.abort.signal.removeEventListener("abort", wait.onAbort);
+        wait.reject(new Error("Parent run ended before inference readmission."));
+      }
+      this.requiredIsolation.delete(submission.runId);
+      this.awaitingIsolation.delete(submission.runId);
+      this.isolationPreparations.delete(submission.runId);
+      this.retainUntilDrained(driver);
     });
 
-    if (submission.isolated === true) this.awaitingIsolation.add(submission.runId);
+    if (submission.isolated === true || submission.requireIsolation === true)
+      this.awaitingIsolation.add(submission.runId);
+    if (submission.requireIsolation === true) this.requiredIsolation.add(submission.runId);
+    if (submission.prepareIsolation !== undefined) {
+      this.awaitingIsolation.add(submission.runId);
+      this.isolationPreparations.set(submission.runId, submission.prepareIsolation);
+    }
 
     let admission;
     try {
@@ -521,6 +1175,7 @@ export class RunManager {
       // The Slot was refused, so this Run will never stream. Drop it rather than
       // leaving a `queued` record the stream route would happily attach to.
       this.awaitingIsolation.delete(submission.runId);
+      this.isolationPreparations.delete(submission.runId);
       this.drivers.delete(submission.runId);
       this.store.delete(submission.runId);
       throw error;
@@ -549,8 +1204,8 @@ export class RunManager {
    * *descendant* starts — emitting `running` for a sub-agent that dies a tick later,
    * so the surface shows a sub-agent starting *because* its parent was stopped. That
    * cannot happen, and not for the reason it first appears: a Slot is released from
-   * `driver.settled`, which is a microtask at the earliest and R16.1's 1500 ms grace
-   * in the usual case, by which point every `cancelQueued` below has run. Ordering
+   * `driver.inferenceDrained` after settlement, which is a microtask at the earliest.
+   * Every `cancelQueued` below therefore runs before capacity promotes work. Ordering
    * the walk deepest-first would look like the fix and assert nothing — it was tried,
    * and no test could tell the two orders apart. What the guarantee actually rests on
    * is that this loop is not deferred, which is what Property 60's third case pins.
@@ -574,7 +1229,8 @@ export class RunManager {
     // it is settled here rather than being given a grace it cannot use.
     if (this.slots.positionOf(runId) !== null) {
       this.slots.cancelQueued(runId);
-      driver.cancelBeforeStart();
+      if (this.childWaits.has(runId)) driver.cancel();
+      else driver.cancelBeforeStart();
       this.reannounceQueue();
       return true;
     }
@@ -609,10 +1265,38 @@ export class RunManager {
    * round-trip needs nothing here either: `start` is a no-op once the grace has settled it.
    */
   private begin(runId: string): void {
+    const inference = this.inferenceLeases.get(runId);
+    if (inference !== undefined) {
+      inference.start();
+      return;
+    }
     const driver = this.drivers.get(runId);
     if (driver === undefined) return;
 
-    const isolate = this.isolate;
+    const wait = this.childWaits.get(runId);
+    if (wait !== undefined && wait.queued) {
+      this.childWaits.delete(runId);
+      driver.record.abort.signal.removeEventListener("abort", wait.onAbort);
+      if (driver.isSettled || driver.record.abort.signal.aborted) {
+        wait.reject(driver.record.abort.signal.reason ?? new Error("Parent run ended."));
+        this.promote(this.slots.release(runId));
+      } else {
+        // The stream and isolation already exist; only inference capacity resumes.
+        wait.resolve();
+      }
+      return;
+    }
+
+    const isolate = this.isolationPreparations.get(runId) ?? this.isolate;
+    this.isolationPreparations.delete(runId);
+    const required = this.requiredIsolation.delete(runId);
+    if (required && isolate === undefined) {
+      this.awaitingIsolation.delete(runId);
+      driver.refuseStart(
+        "This writing task requires a separate worktree. Isolation is unavailable.",
+      );
+      return;
+    }
     if (isolate === undefined || !this.awaitingIsolation.delete(runId)) {
       void driver.start();
       return;
@@ -620,13 +1304,28 @@ export class RunManager {
 
     void isolate(runId).then(
       (outcome) => {
+        if (!outcome.isolated && required) {
+          driver.refuseStart(
+            outcome.reason ?? "This writing task requires a separate worktree. Isolation failed.",
+          );
+          return;
+        }
         if (!outcome.isolated) driver.noteIsolationUnavailable(outcome.reason ?? null);
+        else driver.markIsolated();
         void driver.start();
       },
       (error: unknown) => {
-        // Reported, never fatal: a Run that cannot be isolated is still a Run the user
-        // asked for, and refusing it here would turn a degraded worktree into a dead turn.
+        // A scoped refusal (for example, a different selected workspace) applies
+        // even when making a worktree would otherwise be optional.
+        if (error instanceof HttpError) {
+          driver.refuseStart(error.envelope.message, error.envelope.code);
+          return;
+        }
         this.onInternalError?.(error);
+        if (required) {
+          driver.refuseStart("This writing task could not create its required worktree.");
+          return;
+        }
         driver.noteIsolationUnavailable(null);
         void driver.start();
       },

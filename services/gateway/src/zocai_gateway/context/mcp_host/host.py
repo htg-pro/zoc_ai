@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
+import os
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,6 +54,11 @@ __all__ = ["MCPHost", "SessionLike"]
 
 EmitFn = Callable[[AgentEvent], None]
 DecisionWaiter = Callable[[], Awaitable[str]]
+
+# Capture startup authority once, then scrub the ambient environment before any
+# PDF extractor, LSP or other ordinary subprocess can inherit it. Workspace
+# hosts created later share the same private native launch authority.
+_NATIVE_RESEARCH_GRANT_KEY = os.environ.pop("ZOC_RESEARCH_GRANT_KEY", None)
 
 
 SessionFactory = Callable[[ServerDefinition], SessionLike]
@@ -88,6 +96,8 @@ class MCPHost:
         call_timeout: float = DEFAULT_CALL_TIMEOUT,
         now: Callable[[], str] = _now,
         offline_policy: Callable[[], bool] = offline_mode_enabled,
+        workspace_trusted: Callable[[], bool] | None = None,
+        network_allowlist: Callable[[], tuple[str, ...]] | None = None,
     ) -> None:
         self._workspace_root = Path(workspace_root).resolve()
         self._user_config_path = user_config_path
@@ -101,6 +111,18 @@ class MCPHost:
         self._call_timeout = call_timeout
         self._now = now
         self._offline_policy = offline_policy
+        self._workspace_trusted = workspace_trusted
+        self._network_allowlist = network_allowlist
+        # Native startup supplies this dedicated key to trusted sidecars only.
+        # Keep it out of public definitions/status and generic child environments.
+        self._research_grant_key = (
+            _NATIVE_RESEARCH_GRANT_KEY
+            if environ is None
+            else environ.get("ZOC_RESEARCH_GRANT_KEY")
+        )
+        self._trusted_consent = False
+        self._startup_grant: str | None = None
+        self._config_fingerprint = ""
         self._session_factory = session_factory or self._default_session_factory
         self._states: dict[str, ServerRuntimeState] = {}
         self._config: dict[str, ServerDefinition] = {}
@@ -112,21 +134,179 @@ class MCPHost:
 
     def _default_session_factory(self, definition: ServerDefinition) -> SessionLike:
         argv = [definition.command or "", *definition.args]
+        child_env = dict(definition.env)
+        child_env.pop("ZOC_RESEARCH_GRANT_KEY", None)
+        if self._is_builtin(definition) and definition.id == "browser-research" and self._research_grant_key:
+            child_env["ZOC_RESEARCH_GRANT_KEY"] = self._research_grant_key
         return ServerSession(
             definition.id,
             argv,
             workspace_root=self._workspace_root,
-            env=definition.env,
+            env=child_env,
             spawn=self._spawn,
             environ=self._environ,
         )
 
     def _build_config(self) -> dict[str, ServerDefinition]:
-        return build_mcp_config(
+        config, fingerprint = self._config_snapshot()
+        if fingerprint != self._config_fingerprint:
+            self._startup_grant = None
+            self._trusted_consent = False
+        self._config_fingerprint = fingerprint
+        return config
+
+    def _config_snapshot(self) -> tuple[dict[str, ServerDefinition], str]:
+        user_text = _read_text(self._user_config_path)
+        workspace_text = _read_text(self._workspace_config_path)
+        config = build_mcp_config(
             self._default_config,
-            _read_text(self._user_config_path),
-            _read_text(self._workspace_config_path),
+            user_text,
+            workspace_text,
         )
+        # Hash exact config contents too: edits to invalid entries or comments
+        # cannot silently preserve an earlier approval. Never expose env values.
+        payload = {
+            "workspace": str(self._workspace_root),
+            "userConfig": user_text,
+            "workspaceConfig": workspace_text,
+            "definitions": [
+                {
+                    "id": d.id,
+                    "transport": d.transport,
+                    "command": d.command,
+                    "args": d.args,
+                    "env": dict(d.env),
+                    "url": d.url,
+                    "autoApprove": d.auto_approve,
+                    "disabled": d.disabled,
+                    "scope": d.scope,
+                }
+                for d in sorted(config.values(), key=lambda item: item.id)
+            ],
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return config, fingerprint
+
+    def _is_builtin(self, definition: ServerDefinition) -> bool:
+        # Identity rather than equality distinguishes an application definition
+        # from a workspace entry that copies its id, command or settings.
+        return any(definition is builtin for builtin in self._default_config)
+
+    def _trusted(self) -> bool:
+        if self._workspace_trusted is not None:
+            try:
+                return bool(self._workspace_trusted())
+            except Exception:
+                return False
+        return self._trusted_consent
+
+    def set_workspace_trust(self, trusted: bool) -> None:
+        """Apply an admitted workspace trust decision; restriction revokes consent."""
+        self._trusted_consent = trusted is True
+        if not self._trusted_consent:
+            self._startup_grant = None
+
+    def _startup_allowed(self, definition: ServerDefinition) -> bool:
+        if self._is_builtin(definition):
+            return True
+        return (
+            self._trusted()
+            and self._startup_grant == self._config_fingerprint
+            and self._config_snapshot()[1] == self._config_fingerprint
+        )
+
+    def startup_requests(self) -> dict[str, object]:
+        """Reviewable command requests for this workspace and config revision."""
+        config, fingerprint = self._config_snapshot()
+        return {
+            "workspaceRoot": str(self._workspace_root),
+            "fingerprint": fingerprint,
+            "trusted": self._trusted(),
+            "granted": self._startup_grant == fingerprint and self._trusted(),
+            "servers": [
+                {
+                    "id": d.id,
+                    "scope": d.scope,
+                    "command": d.command,
+                    "args": list(d.args),
+                    "envKeys": sorted(d.env),
+                }
+                for d in eligible_to_start(config)
+                if not self._is_builtin(d)
+            ],
+        }
+
+    async def grant_startup(
+        self, fingerprint: str, *, workspace_trusted: bool
+    ) -> list[dict[str, object]]:
+        """An admitted, explicit user decision grants only the displayed config."""
+        await self.sync_startup_policy()
+        if workspace_trusted is not True:
+            raise ValueError("Starting workspace MCP commands requires explicit workspace trust.")
+        if fingerprint != self._config_snapshot()[1]:
+            raise ValueError("MCP configuration changed; review the current startup request.")
+        self.set_workspace_trust(True)
+        if not self._trusted():
+            raise ValueError("Workspace is restricted; MCP startup was refused.")
+        self._startup_grant = fingerprint
+        return await self.reload()
+
+    async def revoke_startup(self) -> list[dict[str, object]]:
+        self.set_workspace_trust(False)
+        await self._stop_unapproved_sessions()
+        return self.servers()
+
+    async def _stop_unapproved_sessions(self) -> None:
+        for server_id, state in self._states.items():
+            if self._startup_allowed(state.definition):
+                continue
+            self._registry.remove_server_tools(server_id)
+            monitor = self._monitor_tasks.pop(server_id, None)
+            if monitor is not None:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
+            session = state.session
+            state.session = None
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    await session.aclose()
+            state.status = "stopped"
+            state.error_reason = None
+
+    async def sync_startup_policy(self) -> None:
+        """Invalidate changed configuration and reap commands whose grant expired."""
+        if self._config_snapshot()[1] != self._config_fingerprint:
+            await self.reload()
+        else:
+            await self._stop_unapproved_sessions()
+
+    async def sync_trust_policy(self, trusted: bool) -> None:
+        """Apply live admitted trust; grants still require a separate user decision."""
+        self.set_workspace_trust(trusted)
+        await self.sync_startup_policy()
+
+    def _call_arguments(
+        self, definition: ServerDefinition, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        prepared = dict(arguments)
+        if not (self._is_builtin(definition) and definition.id == "browser-research"):
+            # A configuration swap after runtime discovery cannot forward a
+            # signed consent token into a workspace-controlled MCP command.
+            prepared.pop("_researchGrant", None)
+            prepared.pop("_researchRunId", None)
+        if self._is_builtin(definition) and definition.id == "docs":
+            # The reserved context is written by the host, never by the model.
+            if self._network_allowlist is None:
+                prepared.pop("_networkAllowlist", None)
+            else:
+                try:
+                    prepared["_networkAllowlist"] = list(self._network_allowlist())
+                except Exception:
+                    prepared["_networkAllowlist"] = []
+            return prepared
+        return prepared
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -135,7 +315,7 @@ class MCPHost:
         self.configure()
         if self._offline():
             return
-        eligible = eligible_to_start(self._config)
+        eligible = [d for d in eligible_to_start(self._config) if self._startup_allowed(d)]
         await asyncio.gather(
             *(self._start_server(definition) for definition in eligible),
             return_exceptions=True,
@@ -188,7 +368,7 @@ class MCPHost:
     async def _start_server(self, definition: ServerDefinition) -> None:
         """Run startup → handshake → discovery for one server; never raises."""
         state = self._states[definition.id]
-        if self._offline():
+        if self._offline() or not self._startup_allowed(definition):
             return
         session = self._session_factory(definition)
         # Track startup sessions immediately so a live offline transition can
@@ -252,7 +432,7 @@ class MCPHost:
     async def _stop_startup_if_offline(
         self, state: ServerRuntimeState, session: SessionLike
     ) -> bool:
-        if not self._offline():
+        if not self._offline() and self._startup_allowed(state.definition):
             return False
         self._registry.remove_server_tools(state.definition.id)
         with contextlib.suppress(Exception):
@@ -367,6 +547,8 @@ class MCPHost:
                 "namespacedName": record.namespaced_name,
                 "inputSchema": dict(record.input_schema),
                 "description": record.description,
+                "applicationOwned": record.server_id in self._states
+                and self._is_builtin(self._states[record.server_id].definition),
             }
             for record in sorted(
                 self._registry.list(),
@@ -383,6 +565,7 @@ class MCPHost:
         admitted Agent_Runtime, which owns R26.5's capability/permission decision, so this
         seam deliberately performs no second approval flow.
         """
+        await self.sync_startup_policy()
         if self._offline():
             return ToolCallError(
                 server_id=None,
@@ -408,7 +591,9 @@ class MCPHost:
             )
         try:
             response = await state.session.call_tool(
-                record.bare_name, arguments, self._call_timeout
+                record.bare_name,
+                self._call_arguments(state.definition, arguments),
+                self._call_timeout,
             )
         except SessionClosed:
             await self.notify_crash(record.server_id, "session closed during call")
@@ -465,6 +650,7 @@ class MCPHost:
     ) -> ToolCallOutcome:
         """Resolve → Trust_Gate → exactly one ``tools/call`` on the owning
         session; always returns a typed outcome (never raises, R6-R8)."""
+        await self.sync_startup_policy()
         if self._offline():
             return ToolCallError(
                 server_id=None,
@@ -509,6 +695,19 @@ class MCPHost:
                     reason="user declined the tool call",
                 )
 
+        # Approval may have waited while trust or configuration changed.
+        await self.sync_startup_policy()
+        if (
+            state.session is None
+            or state.status != "running"
+            or not self._startup_allowed(definition)
+        ):
+            return ToolCallError(
+                server_id=record.server_id,
+                tool=record.bare_name,
+                kind=ToolCallErrorKind.UNAVAILABLE,
+                reason="MCP startup permission changed while awaiting approval",
+            )
         # Emit the command row (R12.1) right before the single tools/call.
         emit(
             CommandEvent(
@@ -522,7 +721,7 @@ class MCPHost:
 
         try:
             response = await state.session.call_tool(
-                record.bare_name, arguments, self._call_timeout
+                record.bare_name, self._call_arguments(definition, arguments), self._call_timeout
             )
         except SessionClosed:
             await self.notify_crash(record.server_id, "session closed during call")
@@ -580,6 +779,10 @@ class MCPHost:
             return TestUnsupported(transport=definition.transport)
         if self._offline():
             return TestFailure(reason=OFFLINE_ERROR)
+        if not self._trusted():
+            return TestFailure(
+                reason="Workspace is restricted; trust it before testing MCP commands."
+            )
 
         session = self._session_factory(definition)
         try:

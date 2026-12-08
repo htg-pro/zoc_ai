@@ -7,7 +7,7 @@ migration reader can parse pre-upgrade conversations (R23.1, R23.2).
 Wire keys are camelCase; Python attributes are snake_case with aliases and
 `populate_by_name` enabled, matching `agent_events.py`.
 
-Thirteen discriminants. `source` and `compaction` land here in M1 even though
+The discriminants are additive. `source` and `compaction` land here in M1 even though
 the behaviour that produces them ships in M2, so that every transcript
 persisted from M1 onward is shaped by the final union (R7.9).
 
@@ -39,6 +39,8 @@ PartType = Literal[
     "error",
     "source",
     "compaction",
+    "steering",
+    "run-activity",
 ]
 
 #: Terminal and non-terminal Run states (R7.2, R16.1). `awaiting-approval` is
@@ -265,6 +267,8 @@ class DiffPart(PartBase):
 
     type: Literal["diff"] = "diff"
     plan_id: str = Field(alias="planId")
+    #: Hash of the complete proposed mutation, including base hashes and bytes.
+    proposal_id: str | None = Field(default=None, alias="proposalId")
     #: The post-apply path, matching `PlanFile.path` (R10.14).
     path: str
     action: HunkAction
@@ -302,6 +306,7 @@ class PermissionRequestPart(PartBase):
 
     type: Literal["permission-request"] = "permission-request"
     request_id: str = Field(alias="requestId")
+    proposal_id: str | None = Field(default=None, alias="proposalId")
     tool_call_id: str = Field(alias="toolCallId")
     tool_name: str = Field(alias="toolName")
     kind: ToolKind
@@ -312,7 +317,9 @@ class PermissionRequestPart(PartBase):
     paths: list[str] = Field(default_factory=list)
     #: Why approval is required even in `auto` mode: `out-of-plan-path` (R11.5),
     #: `destructive` (R11.6), or `mode-ask` (R11.2).
-    reason: Literal["mode-ask", "out-of-plan-path", "destructive"]
+    reason: Literal[
+        "mode-ask", "out-of-plan-path", "destructive", "main-workspace", "external-access"
+    ]
     #: Grant scopes the surface may offer for this request (R11.7).
     offered_scopes: list[PermissionScope] = Field(
         default_factory=_all_permission_scopes,
@@ -352,6 +359,107 @@ class RunLifecyclePart(PartBase):
 # ── 10. Usage ─────────────────────────────────────────────────────────────
 
 
+class InferenceError(BaseModel):
+    """Bounded runtime classification, without provider request bodies or credentials."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    code: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=1024)
+
+
+class NativeInferenceTimings(BaseModel):
+    """Validated final llama-server counters and native engine durations."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    source: Literal["llama-server-timings"] = "llama-server-timings"
+    prompt_tokens: int = Field(alias="promptTokens", ge=0)
+    prompt_ms: float = Field(alias="promptMs", ge=0, allow_inf_nan=False)
+    predicted_tokens: int = Field(alias="predictedTokens", gt=0)
+    predicted_ms: float = Field(alias="predictedMs", gt=0, allow_inf_nan=False)
+
+
+class InferenceReceipt(BaseModel):
+    """One runtime-observed provider stream request, separate from queue/tool time.
+
+    Nanoseconds are decimal strings to preserve integer precision in JavaScript.
+    These are process-monotonic observations, never native engine or per-token
+    timestamps. Throughput uses the provider's count over the entire request,
+    including prefill and transport. It is unavailable without complete usage.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    request_id: str = Field(alias="requestId", min_length=1, max_length=256)
+    provider_id: str = Field(alias="providerId", min_length=1, max_length=128)
+    model_id: str = Field(alias="modelId", min_length=1, max_length=256)
+    runtime_pid: int = Field(alias="runtimePid", gt=0)
+    clock: Literal["linux-clock-monotonic-ns", "process-monotonic-ns"]
+    #: Distinguishes observations made by different runtime process lifetimes.
+    clock_id: str = Field(alias="clockId", min_length=1, max_length=256)
+    request_started_ns: str = Field(
+        alias="requestStartedNs", pattern=r"^(0|[1-9][0-9]*)$", max_length=30
+    )
+    first_output_ns: str | None = Field(
+        default=None, alias="firstOutputNs", pattern=r"^(0|[1-9][0-9]*)$", max_length=30
+    )
+    completed_ns: str = Field(alias="completedNs", pattern=r"^(0|[1-9][0-9]*)$", max_length=30)
+    first_output_kind: Literal["text", "reasoning", "tool-input", "tool-call", "file"] | None = (
+        Field(default=None, alias="firstOutputKind")
+    )
+    #: A provider finish total, including zero; never a character/chunk estimate.
+    output_tokens: int | None = Field(default=None, alias="outputTokens", ge=0)
+    source: Literal["runtime-provider-usage"] = "runtime-provider-usage"
+    status: Literal["completed", "failed", "cancelled"]
+    #: Normal stream completion, provider finish, and a valid provider token total.
+    usage_complete: bool = Field(alias="usageComplete")
+    provider_response_id: str | None = Field(
+        default=None, alias="providerResponseId", max_length=1024
+    )
+    finish_reason: str | None = Field(default=None, alias="finishReason", max_length=128)
+    error: InferenceError | None = None
+    native_timings: NativeInferenceTimings | None = Field(default=None, alias="nativeTimings")
+    native_timings_unavailable_reason: str | None = Field(
+        default=None, alias="nativeTimingsUnavailableReason", max_length=256
+    )
+
+    @model_validator(mode="after")
+    def observations_are_consistent(self) -> Self:
+        start = int(self.request_started_ns)
+        completion = int(self.completed_ns)
+        if completion < start:
+            raise ValueError("inference completion precedes its request")
+        if (
+            self.first_output_ns is not None
+            and not start <= int(self.first_output_ns) <= completion
+        ):
+            raise ValueError("first output is outside its inference request")
+        if (self.first_output_ns is None) != (self.first_output_kind is None):
+            raise ValueError("first output timestamp and kind must be present together")
+        if self.usage_complete and (
+            self.status != "completed" or self.output_tokens is None or self.finish_reason is None
+        ):
+            raise ValueError(
+                "complete inference usage requires a completed provider finish and count"
+            )
+        if (self.status == "completed") != (self.error is None):
+            raise ValueError(
+                "failed or cancelled inference requires an error; completed must omit it"
+            )
+        if self.native_timings is not None and (
+            self.provider_id != "local-llamacpp"
+            or not self.usage_complete
+            or not (self.provider_response_id and self.provider_response_id.strip())
+            or self.native_timings.predicted_tokens != self.output_tokens
+            or self.native_timings.prompt_ms + self.native_timings.predicted_ms
+            > (completion - start) / 1_000_000
+            or self.native_timings_unavailable_reason is not None
+        ):
+            raise ValueError("native timings require matching complete llama-server usage")
+        return self
+
+
 class UsagePart(PartBase):
     """Token accounting for a Run (R12.5, R12.8, R13.8, R27.1-R27.3).
 
@@ -362,6 +470,7 @@ class UsagePart(PartBase):
     type: Literal["usage"] = "usage"
     input_tokens: int = Field(alias="inputTokens", ge=0)
     output_tokens: int = Field(alias="outputTokens", ge=0)
+    steps_used: int | None = Field(default=None, alias="stepsUsed", ge=0)
     reasoning_tokens: int = Field(default=0, alias="reasoningTokens", ge=0)
     cached_input_tokens: int = Field(default=0, alias="cachedInputTokens", ge=0)
     #: The selected model's context limit, for the usage proportion (R27.3).
@@ -372,6 +481,10 @@ class UsagePart(PartBase):
     #: *generation* time (R13.8). Null until the first output token has arrived,
     #: because before that there is no generation interval to divide by.
     tokens_per_second: float | None = Field(default=None, alias="tokensPerSecond", ge=0)
+    #: Exact per-request measurements; separate from the live UI rate approximation.
+    inference_receipts: list[InferenceReceipt] | None = Field(
+        default=None, alias="inferenceReceipts", max_length=4096
+    )
     #: ── The context census R12.8 asks for. ───────────────────────────────
     #: These ride here rather than on `CompactionPart` because R12.8 requires
     #: them for the active Session *always*, including a Session that has never
@@ -530,6 +643,44 @@ class CompactionPart(PartBase):
         return self
 
 
+class SteeringPart(PartBase):
+    """An admitted instruction, acknowledged and then applied at a model step."""
+
+    type: Literal["steering"] = "steering"
+    steering_id: str = Field(alias="steeringId", min_length=1, max_length=256)
+    status: Literal["queued", "applied"]
+    text: str = Field(min_length=1, max_length=20_000)
+
+
+class HookProgress(BaseModel):
+    """Execution status without command arguments or process output."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    kind: Literal["hook"]
+    event: Literal["PreToolUse", "PostToolUse"]
+    tool_name: str = Field(alias="toolName", min_length=1, max_length=256)
+    command: str = Field(min_length=1, max_length=512)
+    state: Literal["running", "completed", "failed", "blocked", "cancelled"]
+    exit_code: int | None = Field(default=None, alias="exitCode", strict=True)
+    timed_out: bool = Field(default=False, alias="timedOut", strict=True)
+
+
+class SubagentProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    kind: Literal["subagent"]
+    child_run_id: str = Field(alias="childRunId", min_length=1, max_length=256)
+    label: str = Field(min_length=1, max_length=64)
+    state: Literal["queued", "running", "completed", "failed", "cancelled", "interrupted"]
+
+
+class RunActivityPart(PartBase):
+    """A reconciled progress row backed by one hook invocation or admitted child run."""
+
+    type: Literal["run-activity"] = "run-activity"
+    activity_id: str = Field(alias="activityId", min_length=1, max_length=256)
+    progress: HookProgress | SubagentProgress
+
+
 # ── Union + validation entrypoint ─────────────────────────────────────────
 
 MessagePart = Annotated[
@@ -545,7 +696,9 @@ MessagePart = Annotated[
     | UsagePart
     | ErrorPart
     | SourcePart
-    | CompactionPart,
+    | CompactionPart
+    | SteeringPart
+    | RunActivityPart,
     Field(discriminator="type"),
 ]
 
@@ -567,10 +720,14 @@ __all__ = [
     "ConversationMode",
     "DiffPart",
     "ErrorPart",
+    "HookProgress",
     "Hunk",
     "HunkAction",
+    "InferenceError",
+    "InferenceReceipt",
     "MessagePart",
     "MessagePartModel",
+    "NativeInferenceTimings",
     "PartBase",
     "PartType",
     "PermissionDecision",
@@ -579,10 +736,13 @@ __all__ = [
     "PlanFile",
     "PlanPart",
     "ReasoningPart",
+    "RunActivityPart",
     "RunLifecyclePart",
     "RunState",
     "SourceKind",
     "SourcePart",
+    "SteeringPart",
+    "SubagentProgress",
     "TextPart",
     "ToolErrorPart",
     "ToolInputPart",

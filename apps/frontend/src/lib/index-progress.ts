@@ -21,6 +21,7 @@ export function workspaceIndexProgressUrl(port: number): string {
 export async function subscribeWorkspaceIndexProgress(
   onProgress: (progress: WorkspaceIndexProgress) => void,
   socketFactory: SocketFactory = (url) => new WebSocket(url) as unknown as IndexProgressSocket,
+  onStatus?: (status: "connected" | "disconnected") => void,
 ): Promise<() => void> {
   const { port } = await resolveWorkspaceServicesEndpoint();
   const url = workspaceIndexProgressUrl(port);
@@ -31,20 +32,28 @@ export async function subscribeWorkspaceIndexProgress(
 
   const connect = () => {
     if (disposed) return;
-    socket = socketFactory(url);
-    socket.onopen = () => {
+    const connected = socketFactory(url);
+    socket = connected;
+    connected.onopen = () => {
+      if (disposed || socket !== connected) return;
       reconnectDelay = INITIAL_RECONNECT_MS;
+      onStatus?.("connected");
     };
-    socket.onmessage = (event) => {
+    connected.onmessage = (event) => {
+      if (disposed || socket !== connected) return;
       const parsed = parseIndexProgress(event.data);
       if (parsed) onProgress(parsed);
     };
-    socket.onerror = () => {
-      socket?.close();
+    connected.onerror = () => {
+      if (disposed || socket !== connected) return;
+      onStatus?.("disconnected");
+      connected.close();
     };
-    socket.onclose = () => {
+    connected.onclose = () => {
+      if (socket !== connected) return;
       socket = null;
       if (disposed) return;
+      onStatus?.("disconnected");
       reconnectTimer = setTimeout(connect, reconnectDelay);
       reconnectDelay = Math.min(MAX_RECONNECT_MS, reconnectDelay * 2);
     };
@@ -79,6 +88,7 @@ export function parseIndexProgress(payload: string): WorkspaceIndexProgress | nu
   }
   if (
     typeof value.sessionId !== "string" ||
+    value.sessionId.length === 0 ||
     !isNonnegativeNumber(value.processedFiles) ||
     !isNonnegativeNumber(value.totalFiles) ||
     !isNonnegativeNumber(value.indexedFiles) ||
@@ -86,6 +96,13 @@ export function parseIndexProgress(payload: string): WorkspaceIndexProgress | nu
   ) {
     return null;
   }
+  if (
+    (value.message !== undefined && value.message !== null && typeof value.message !== "string") ||
+    (value.currentFile !== undefined &&
+      value.currentFile !== null &&
+      typeof value.currentFile !== "string")
+  )
+    return null;
   return value as unknown as WorkspaceIndexProgress;
 }
 
@@ -94,5 +111,5 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isNonnegativeNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }

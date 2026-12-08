@@ -18,6 +18,14 @@
  * `useApp.getState()`, and keybinding matching is a pure function of the
  * KeyboardEvent so it can be unit-tested without a DOM.
  */
+import {
+  COMMAND_ALIASES,
+  executeCommand,
+  hasMountedCommands,
+  contributedCommands,
+  setContributedCommands,
+} from "@/keyboard/command-registry";
+export { setContributedCommands };
 import { useApp, type AppState } from "./store";
 // The Conversation_Mode the two Agent commands set lives in the Chat_Surface's store since 25.6 — the
 // app store's `agentMode` is read by no mounted composer, so setting it changed nothing on screen.
@@ -55,69 +63,25 @@ export interface Command {
   enabled?: (s: AppState) => boolean;
   /** Why the command is disabled — surfaced in the palette. */
   disabledReason?: (s: AppState) => string | null;
+  unavailable?: () => string | null;
   run: () => void | Promise<void>;
 }
 
-export function isMacPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const p = `${navigator.platform || ""} ${navigator.userAgent || ""}`.toLowerCase();
-  return p.includes("mac");
-}
-
-/** Pretty-print a normalized keybinding for display (⌘⇧P / Ctrl+Shift+P). */
-export function formatKeybinding(kb: string | undefined, mac = isMacPlatform()): string {
-  if (!kb) return "";
-  const parts = kb.split("+");
-  const out = parts.map((part) => {
-    switch (part) {
-      case "mod":
-        return mac ? "⌘" : "Ctrl";
-      case "shift":
-        return mac ? "⇧" : "Shift";
-      case "alt":
-        return mac ? "⌥" : "Alt";
-      case ",":
-        return ",";
-      default:
-        return part.length === 1 ? part.toUpperCase() : part;
-    }
-  });
-  return mac ? out.join("") : out.join("+");
-}
-
-/** Normalize a KeyboardEvent into the same grammar the registry uses, or null
- *  when no modifier that we bind on is held. */
-export function eventToKeybinding(e: KeyboardEvent): string | null {
-  const mod = e.metaKey || e.ctrlKey;
-  if (!mod) return null;
-  const key = e.key.toLowerCase();
-  // Ignore bare modifier presses.
-  if (key === "control" || key === "meta" || key === "shift" || key === "alt") return null;
-  const parts = ["mod"];
-  if (e.shiftKey) parts.push("shift");
-  if (e.altKey) parts.push("alt");
-  parts.push(key);
-  return parts.join("+");
-}
+export { isMacPlatform, formatKeybinding, eventToKeybinding } from "./keybinding-format";
+import { eventToKeybinding } from "./keybinding-format";
 
 let registry: Command[] = [];
 
 /** Commands contributed by enabled plugins (develop.md Phase 12). Kept separate
  *  from the built-in `registry` so enabling/disabling a plugin can swap them
  *  wholesale without touching the core set. */
-let contributed: Command[] = [];
-
-/** Replace the contributed-command set (called by the plugin host on change). */
-export function setContributedCommands(cmds: Command[]): void {
-  contributed = cmds;
-}
-
 export function getCommands(): Command[] {
+  const contributed = contributedCommands();
   return contributed.length ? [...registry, ...contributed] : registry;
 }
 
 export function getCommand(id: string): Command | undefined {
-  return registry.find((c) => c.id === id) ?? contributed.find((c) => c.id === id);
+  return registry.find((c) => c.id === id) ?? contributedCommands().find((c) => c.id === id);
 }
 
 /** True when the command may run given current app state. */
@@ -141,6 +105,16 @@ export function matchKeybinding(e: KeyboardEvent, s: AppState): Command | undefi
 /** Run a command by id (records it in the recent-commands list). No-op when
  *  the command is unknown or currently disabled. */
 export async function runCommand(id: string): Promise<void> {
+  if (hasMountedCommands()) {
+    const result = await executeCommand(COMMAND_ALIASES[id] ?? id, () => ({
+      handlers: {},
+      snapshot: {},
+    }));
+    if (result.status !== "executed")
+      throw new Error(result.status === "failed" ? result.reason : result.availability.reason);
+    recordRecentCommand(id);
+    return;
+  }
   const cmd = getCommand(id);
   if (!cmd) return;
   if (!isCommandEnabled(cmd, useApp.getState())) return;

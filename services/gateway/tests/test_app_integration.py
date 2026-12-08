@@ -78,3 +78,41 @@ def test_diary_endpoint_empty_without_workspace() -> None:
     # Without a workspace-backed diary, recovery returns an empty feed.
     with TestClient(create_app()) as client:
         assert client.get("/v1/agent/diary").json() == []
+
+
+def test_run_history_folds_a_finished_run_out_of_the_diary(tmp_path: Path) -> None:
+    """``GET /v1/agent/runs`` answers "what runs have happened here" (Overview §2.1).
+
+    The distinction from the test above is the whole point of the route: ``/diary``
+    replays one run for a renderer that already knows its id, while this is the only
+    way to learn that a run existed at all. ``RunLifecycle`` is in-memory and the
+    registry drops a closed run, so the diary on disk is the sole record.
+    """
+    app = create_app(workspace_root=tmp_path, brain=DefaultAgentBrain())
+    with TestClient(app) as client:
+        run_id = client.post(
+            "/v1/agent/run", json={"prompt": "build the thing", "mode": "agent"}
+        ).json()["runId"]
+        _drain_events(client, run_id)
+
+        runs = client.get("/v1/agent/runs").json()
+
+        assert [run["runId"] for run in runs] == [run_id]
+        row = runs[0]
+        # The user's own words, from IntentEvent.text — not the run id.
+        assert row["title"] == "build the thing"
+        # A drained run reached `done`, so it has a verdict rather than "running".
+        assert row["state"] in {"merged", "failed"}
+        assert row["modelTier"] == "local-slm"
+        # A tier, never a model name: no event in the contract carries one, so the
+        # Overview's run row cannot claim one either.
+        assert "modelName" not in row
+        assert isinstance(row["durationMs"], int)
+
+
+def test_run_history_empty_without_workspace() -> None:
+    # Same contract as the diary route: no workspace is an empty list, not a 500.
+    # The Overview draws that as "No runs yet", which is also what a fresh
+    # workspace draws — neither is an error state.
+    with TestClient(create_app()) as client:
+        assert client.get("/v1/agent/runs").json() == []

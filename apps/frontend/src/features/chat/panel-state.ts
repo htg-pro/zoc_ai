@@ -25,8 +25,24 @@
 import type { ConversationMode, RunLifecyclePart, UsagePart } from "@zoc-studio/shared-types";
 
 import type { ContextCensus } from "./composer/context-figures";
-import type { RunPillState } from "./header/RunStatusPill";
 import type { ZocUIMessage } from "./wire/ui-message";
+
+/**
+ * The Run states a status indicator draws — `useChat`'s status plus the terminal lifecycle states.
+ *
+ * Declared here rather than in the component that renders it: the rebuild replaces the pill, and a
+ * union owned by whichever component happens to draw it dies with that component. This module is the
+ * one that derives the state, so it owns the type.
+ */
+export type RunPillState =
+  | "idle"
+  | "queued"
+  | "running"
+  | "awaiting-approval"
+  | "completed"
+  | "cancelled"
+  | "failed"
+  | "interrupted";
 
 /** `useChat`'s four-value status, restated so this module does not import the hook. */
 export type ChatRunStatus = "submitted" | "streaming" | "ready" | "error";

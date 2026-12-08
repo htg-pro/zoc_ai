@@ -12,7 +12,7 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class _Base(BaseModel):
@@ -240,6 +240,7 @@ class Session(_Base):
     id: UUID = Field(default_factory=uuid4)
     title: str
     status: SessionStatus = SessionStatus.active
+    pinned: bool = False
     workspace_root: str
     provider: str | None = None
     model: str | None = None
@@ -719,6 +720,17 @@ class UpdateSessionRequest(_Base):
     #: had to invent a second route; `PATCH /sessions/{id}` already carries the
     #: other three fields and now carries this one.
     status: SessionStatus | None = None
+    pinned: bool | None = None
+
+    @field_validator("title")
+    @classmethod
+    def usable_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value or len(value) > 200:
+            raise ValueError("a session title must contain between 1 and 200 characters")
+        return value
 
 
 class PostMessageRequest(_Base):
@@ -836,11 +848,11 @@ __all__ = [
     "ProjectRulesInfo",
     "ProviderDescriptor",
     "ProviderKind",
+    "RuleDocument",
     "RunAgentRequest",
     "RunLifecycleEvent",
     "RunModelBenchmarkRequest",
     "RunSlashCommandRequest",
-    "RuleDocument",
     "Session",
     "SessionStatus",
     "SettingsSnapshot",

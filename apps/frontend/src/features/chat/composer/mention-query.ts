@@ -3,11 +3,10 @@
  *
  * Feature: zoc-agent-chat-rebuild, task 20.1 (R12.1, R12.3, R12.4).
  *
- * Re-authored from `lib/context-mentions.ts` with behaviour preserved exactly. It moves because it is
- * composer logic and the composer is a feature: `lib` is for what more than one feature uses, and after
- * 26.2 nothing outside `features/chat` parses a mention. The legacy module stays where it is until that
- * deletion, per the cutover discipline — this is a copy, not a move, and the two are identical by
- * construction because the property below generates against both.
+ * Re-authored from `lib/context-mentions.ts` with behaviour preserved exactly, and the only module that
+ * parses a mention now: the composer is the one caller, so this lives with it rather than in `lib`. The
+ * legacy copy waited on that cutover and has been deleted with it — its test generated the same
+ * properties against the same rules, which `mention-filtering.property.test.ts` still does here.
  *
  * ## The rule that carries the weight
  *

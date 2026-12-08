@@ -28,7 +28,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
-use crate::hardware_fit::{classify_fit, FitInputs, FitState};
+use crate::hardware_fit::{best_of, classify_fit, FitInputs, FitState};
 use crate::net_guard::NetGuard;
 
 /// The only host this module ever contacts (R8.3). Requests are built by
@@ -812,22 +812,48 @@ fn fit_estimator(
         if !measurable || size_bytes == 0 {
             return None;
         }
-        // `n_gpu_layers: 0` — the CPU-only verdict. Offload is a per-model
-        // setting the user has not made yet at browse time, and judging against
-        // VRAM they have not opted into would report `exceeds` for models that
-        // run fine.
-        Some(
+        // The question a browse-time badge answers is "could this machine run this model", and no
+        // placement has been chosen yet — so the verdict is the **best** of the placements available,
+        // not one of them picked in advance.
+        //
+        // It used to be the CPU-only verdict alone, on the reasoning that judging against VRAM the user
+        // had not opted into would report `exceeds` for models that run fine. True, and the opposite
+        // error was the one that actually cost something: on a machine with 15 GB of RAM (6.5 free) and
+        // a 12 GB card, a 10 GB model needs 12.5 GB resident — `exceeds` against RAM, comfortable on the
+        // card. The catalogue told the user a model was too large for a machine that runs it, and the
+        // download they skipped was the right one.
+        //
+        // `block_count` is `None` throughout: these are catalogue entries on a Hub page, not headers on
+        // this disk, so the model's depth is not knowable here. That only matters for a *partial*
+        // offload, and neither placement below is partial — one charges everything to RAM, the other
+        // everything to VRAM.
+        let placement = |n_gpu_layers: u32| {
             classify_fit(FitInputs {
                 model_size_bytes: size_bytes,
                 total_memory_gb: profile.system_memory_gb,
                 available_memory_gb: profile.available_memory_gb,
                 vram_gb: profile.gpu_memory_gb,
-                n_gpu_layers: 0,
+                n_gpu_layers,
+                block_count: None,
+                ..FitInputs::default()
             })
-            .state,
-        )
+            .state
+        };
+        let on_cpu = placement(0);
+        // Only when there is a card to weigh against. Without a VRAM reading `classify_fit` falls back
+        // to judging an offload against RAM, which would just be the CPU verdict twice.
+        Some(match profile.gpu_memory_gb {
+            Some(_) => best_of(on_cpu, placement(ALL_LAYERS_SENTINEL)),
+            None => on_cpu,
+        })
     }
 }
+
+/// llama.cpp's "offload everything" count, for the full-VRAM placement the browse verdict considers.
+///
+/// Named rather than inlined so it is obvious this is the *sentinel* and not a layer count: with no
+/// `block_count` to compare against, `gpu_share` treats anything at or above 99 as the whole model.
+const ALL_LAYERS_SENTINEL: u32 = 99;
 
 // ── Download manager: pure seams (Phase 3) ────────────────────────────────
 //
@@ -851,10 +877,19 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 pub const PROGRESS_EVENT: &str = "modelcatalog://download-progress";
 
 /// No timeout on a body read: a 15 GB file over a slow link is not an error, and
-/// [`HTTP_TIMEOUT`] would abort it mid-stream. Progress stalling is visible in the
-/// UI through `bytes_per_sec`, and cancellation is the user's remedy — a
-/// deliberate difference from the metadata requests, which do deserve a deadline.
+/// [`HTTP_TIMEOUT`] would abort it mid-stream — a deliberate difference from the
+/// metadata requests, which do deserve a deadline.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A stall bound, which is not the same thing as a deadline (P3 item 19).
+///
+/// The paragraph above used to end "progress stalling is visible in the UI through `bytes_per_sec`, and
+/// cancellation is the user's remedy". That asked the user to notice a number that had stopped moving
+/// and to guess whether the connection was slow or dead. `read_timeout` resets on every successful read,
+/// so a slow link is still unaffected — but a transfer that connects and then stops now fails, and a
+/// failed download is *pausable*: it lands in the paused list with a reason and resumes from its
+/// `.part`, which is the remedy the user actually wants.
+const READ_STALL_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Streamed progress for one download (R3.1). Mirrors
 /// `shared_schema/model_catalog.py::DownloadProgress` field for field.
@@ -1204,12 +1239,14 @@ impl DownloadManager {
 /// Three differences from [`client`], each load-bearing:
 /// - **No whole-request timeout.** [`HTTP_TIMEOUT`] is a deadline for a metadata
 ///   response; applied here it would abort a 15 GB download at 20 seconds.
-///   `connect_timeout` still bounds the part that can hang without progress.
+///   `connect_timeout` bounds the part that can hang before any bytes arrive, and
+///   [`READ_STALL_TIMEOUT`] the part that can hang after them.
 /// - **A pinned redirect policy** (R8.3) — see [`host_is_allowed`].
 /// - Nothing else; the user agent and TLS config are the same.
 fn download_client() -> Result<reqwest::Client, CatalogError> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_STALL_TIMEOUT)
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
@@ -2400,6 +2437,79 @@ mod tests {
 
     fn no_fit(_: u64) -> Option<FitState> {
         None
+    }
+
+    /// A probe result, so a browse verdict can be asked of an exact machine.
+    fn machine(
+        total: Option<f64>,
+        avail: Option<f64>,
+        vram: Option<f64>,
+    ) -> hardware_probe::HardwareProfile {
+        hardware_probe::HardwareProfile {
+            system_memory_gb: total,
+            available_memory_gb: avail,
+            gpu_memory_gb: vram,
+            ..hardware_probe::HardwareProfile::default()
+        }
+    }
+
+    fn gb(n: f64) -> u64 {
+        (n * 1_073_741_824.0) as u64
+    }
+
+    #[test]
+    fn a_browse_verdict_takes_the_best_placement_the_machine_offers() {
+        // The machine this was written on: 15 GB of RAM with 6.5 free, and an 11.98 GB card. An 8 GB
+        // model needs 10 GB resident — past what is free in RAM, and 1.98 GB clear on the card.
+        //
+        // The old estimator asked only the CPU-only question and answered `exceeds`, telling the user a
+        // model was too large for a machine that runs it. The download they skipped was the right one.
+        let host = machine(Some(15.0), Some(6.5), Some(11.98));
+        let fit = fit_estimator(&host);
+        assert_eq!(
+            fit(gb(8.0)),
+            Some(FitState::Fits),
+            "the card runs this comfortably"
+        );
+
+        // Same model, same RAM, no card: now `exceeds` is the honest answer.
+        let headless = machine(Some(15.0), Some(6.5), None);
+        let cpu_only = fit_estimator(&headless);
+        assert_eq!(cpu_only(gb(8.0)), Some(FitState::Exceeds));
+
+        // `best_of` is a ranking, not a boolean: a 9 GB model needs 11.25 GB, which leaves 0.73 GB on
+        // the card — inside the tightness floor. `tight` beats the RAM verdict's `exceeds` and is still
+        // the warning it should be, rather than being rounded up to `fits`.
+        assert_eq!(fit(gb(9.0)), Some(FitState::Tight));
+    }
+
+    #[test]
+    fn a_model_past_both_pools_still_exceeds() {
+        // The guard against the fix becoming optimism: 30 GB needs 37.5 GB resident, which neither
+        // 6.5 GB of free RAM nor a 12 GB card can hold. Considering both placements must not invent one.
+        let host = machine(Some(15.0), Some(6.5), Some(11.98));
+        let fit = fit_estimator(&host);
+        assert_eq!(fit(gb(30.0)), Some(FitState::Exceeds));
+    }
+
+    #[test]
+    fn a_small_model_fits_by_either_route() {
+        let host = machine(Some(64.0), Some(40.0), Some(24.0));
+        let fit = fit_estimator(&host);
+        assert_eq!(fit(gb(4.0)), Some(FitState::Fits));
+    }
+
+    #[test]
+    fn an_unmeasurable_machine_still_omits_the_badge() {
+        // R2.5: no reading at all means no verdict, not an optimistic one. Considering a second
+        // placement must not turn a machine we could not measure into one we can answer for.
+        let blind = machine(None, None, Some(24.0));
+        let fit = fit_estimator(&blind);
+        assert_eq!(fit(gb(4.0)), None);
+        // …and a zero-size entry is never judged either.
+        let host = machine(Some(64.0), Some(40.0), Some(24.0));
+        let measured = fit_estimator(&host);
+        assert_eq!(measured(0), None);
     }
 
     #[test]

@@ -62,9 +62,10 @@ chmod +x "$HP_DST" 2>/dev/null || true
 # clean by default, so a stale sidecar binary is never shipped.
 echo "==> [3/4] Bundling Gateway sidecar (clean — guarantees fresh backend code)"
 if command -v uv >/dev/null 2>&1; then
-  uv run --package zocai-gateway --with pyinstaller python3 scripts/bundle_sidecar.py
+  PYINSTALLER_VERSION="$(python3 scripts/install_manifest.py --version pyinstaller)"
+  uv run --package zocai-gateway --with "pyinstaller==$PYINSTALLER_VERSION" python3 scripts/bundle_sidecar.py --target python
 else
-  python3 scripts/bundle_sidecar.py
+  python3 scripts/bundle_sidecar.py --target python
 fi
 
 # 4. Node Agent_Runtime -----------------------------------------------------
@@ -74,5 +75,8 @@ fi
 # Ask, Plan, and Agent all appear broken even when the runtime source is fine.
 echo "==> [4/4] Bundling Agent_Runtime"
 python3 scripts/bundle_sidecar.py --target runtime
+
+echo "==> Building the pinned local inference engine"
+python3 scripts/build_llamacpp.py
 
 echo "==> prepare_tauri_build: externalBins are current."

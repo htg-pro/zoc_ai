@@ -5,7 +5,7 @@ Uses PyInstaller to produce ``zoc-studio-agent`` (or ``.exe`` on Windows)
 and copies it into ``apps/desktop/binaries/`` under the Tauri ``externalBin``
 naming convention: ``<name>-<rust-target-triple>``.
 
-Falls back to a no-op shim warning if PyInstaller is unavailable.
+Missing build tools are fatal; release packages never contain a no-op sidecar.
 """
 
 from __future__ import annotations

@@ -69,6 +69,8 @@ export const REASON_LABELS: Readonly<Record<PermissionRequestPart["reason"], str
   "mode-ask": "Approval mode is on",
   "out-of-plan-path": "Outside the plan's paths",
   destructive: "Destructive action",
+  "main-workspace": "Changes the main workspace",
+  "external-access": "Requires external access",
 };
 
 /** Whether a request is still awaiting a decision. */

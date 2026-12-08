@@ -1,5 +1,6 @@
 /**
  * Terminal manager (develop.md Phase 8).
+ * Feature: zoc-agent-chat-rebuild.
  *
  * Owns the live xterm.js instances + their PTY sessions (via the agent
  * sidecar) OUTSIDE React, keyed by the store's terminal id. Each instance keeps
@@ -12,6 +13,7 @@
  */
 import { getAgentClient, type TerminalStreamEvent } from "./agent-client";
 import { ErrorCodes, formatUserError, normalizeError } from "./errors";
+import { getTerminalScrollback } from "./settings";
 import { resolveTerminalCwd, terminalMatchesWorkspace } from "./terminal-cwd";
 import type { TerminalProfile } from "./store";
 
@@ -32,7 +34,8 @@ interface Instance {
   abort: AbortController | null;
   backendId: string | null;
   observer: ResizeObserver | null;
-  mockBuf: string;
+  client: Awaited<ReturnType<typeof getAgentClient>> | null;
+  state: TerminalConnectionState;
   output: string;
   /** Workspace root this PTY was started in; drives reuse across workspaces. */
   cwd: string | null;
@@ -43,7 +46,41 @@ type OpenLinkCb = (path: string, line?: number) => void;
 
 const instances = new Map<string, Instance>();
 const pendingCreations = new Map<string, Promise<void>>();
+const reconciliations = new Map<string, Promise<void>>();
+const requestedRoots = new Map<string, string | null>();
+const pendingOutput = new Map<string, { cwd: string | null; text: string }>();
 const terminalOutputListeners = new Map<string, Set<() => void>>();
+const terminalStateListeners = new Map<string, Set<() => void>>();
+export interface TerminalConnectionState {
+  status: "starting" | "running" | "exited" | "unavailable";
+  message: string | null;
+}
+const NOT_STARTED: TerminalConnectionState = { status: "starting", message: null };
+export function getTerminalState(id: string): TerminalConnectionState {
+  return instances.get(id)?.state ?? NOT_STARTED;
+}
+export function subscribeTerminalState(id: string, listener: () => void): () => void {
+  const listeners = terminalStateListeners.get(id) ?? new Set<() => void>();
+  listeners.add(listener);
+  terminalStateListeners.set(id, listeners);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size) terminalStateListeners.delete(id);
+  };
+}
+function connectionState(inst: Instance, state: TerminalConnectionState): void {
+  if (instances.get(inst.id) !== inst) return;
+  inst.state = state;
+  for (const listener of terminalStateListeners.get(inst.id) ?? []) listener();
+}
+function reportUnavailable(inst: Instance, cause: unknown): void {
+  if (instances.get(inst.id) !== inst || inst.state.status === "unavailable") return;
+  const message = formatUserError(normalizeError(cause, ErrorCodes.terminalSpawnFailed));
+  connectionState(inst, { status: "unavailable", message });
+  const text = `\r\n[Terminal unavailable: ${message}]\r\n`;
+  inst.term.write(text);
+  appendCapturedOutput(inst, text);
+}
 const MAX_CAPTURED_OUTPUT = 64 * 1024;
 const ANSI_OSC_RE = new RegExp("\\x1B\\][^\\x07]*(?:\\x07|\\x1B\\\\)", "g");
 const ANSI_CSI_RE = new RegExp("\\x1B\\[[0-?]*[ -/]*[@-~]", "g");
@@ -128,12 +165,42 @@ export async function ensureTerminalCwd(
   profile: TerminalProfile,
   cwd: string | null,
 ): Promise<void> {
-  const existing = instances.get(id);
-  if (existing && terminalMatchesWorkspace(existing.cwd, cwd)) return;
-  if (existing) {
-    await disposeTerminal(id);
+  requestedRoots.set(id, cwd);
+  const previous = reconciliations.get(id);
+  const next = (async () => {
+    await previous?.catch(() => undefined);
+    if (requestedRoots.get(id) !== cwd) return;
+    await pendingCreations.get(id)?.catch(() => undefined);
+    const existing = instances.get(id);
+    if (
+      existing &&
+      terminalMatchesWorkspace(existing.cwd, cwd) &&
+      existing.state.status !== "unavailable"
+    )
+      return;
+    if (existing) await disposeTerminal(id, true);
+    if (requestedRoots.get(id) !== cwd) return;
+    await createTerminal(id, profile, cwd);
+  })();
+  reconciliations.set(id, next);
+  try {
+    await next;
+  } finally {
+    if (reconciliations.get(id) === next) reconciliations.delete(id);
   }
-  await createTerminal(id, profile, cwd);
+}
+
+/** Explicit retry also stops any unreachable old process before starting a new one. */
+export async function restartTerminal(
+  id: string,
+  profile: TerminalProfile,
+  cwd: string | null,
+): Promise<void> {
+  const previous = instances.get(id);
+  const output = previous && terminalMatchesWorkspace(previous.cwd, cwd) ? previous.output : "";
+  await disposeTerminal(id);
+  if (output) pendingOutput.set(id, { cwd, text: output });
+  await ensureTerminalCwd(id, profile, cwd);
 }
 
 async function createTerminalInstance(
@@ -148,11 +215,21 @@ async function createTerminalInstance(
   ]);
   const container = document.createElement("div");
   container.className = "h-full w-full min-h-0";
+  const colors = getComputedStyle(document.documentElement);
+  const color = (token: string) => colors.getPropertyValue(token).trim() || undefined;
   const term = new Terminal({
     fontFamily: "JetBrains Mono, ui-monospace, monospace",
     fontSize: 12,
+    // 05-settings-pages.md §5.5's "Scrollback — older lines are dropped once the buffer is full".
+    // Read at construction because xterm takes it as an option; a pane already open keeps its buffer,
+    // which is the honest behaviour for a setting that decides how much history to allocate.
+    scrollback: getTerminalScrollback(),
     cursorBlink: true,
-    theme: { background: "#0a0a0d", foreground: "#e6e6e8", cursor: "#a78bfa" },
+    theme: {
+      background: color("--color-bg-0"),
+      foreground: color("--color-text-1"),
+      cursor: color("--color-accent"),
+    },
     convertEol: true,
   });
   const fit = new FitAddon();
@@ -167,11 +244,13 @@ async function createTerminalInstance(
     abort: null,
     backendId: null,
     observer: null,
-    mockBuf: "",
+    client: null,
+    state: { status: "starting", message: null },
     output: "",
     cwd: null,
   };
   instances.set(id, inst);
+  connectionState(inst, inst.state);
 
   registerLinks(term);
 
@@ -179,14 +258,22 @@ async function createTerminalInstance(
   // is what let the sidecar fall back to its own directory.
   const decision = resolveTerminalCwd(cwd);
   if (!decision.ok) {
+    pendingOutput.delete(id);
     const line = `# ${decision.message}\n`;
     term.writeln(`\x1b[38;5;141m$ \x1b[0m\x1b[2m${decision.message}\x1b[0m`);
     appendCapturedOutput(inst, line);
+    connectionState(inst, { status: "unavailable", message: decision.message });
     return;
   }
   inst.cwd = decision.cwd;
+  const queued = pendingOutput.get(id);
+  pendingOutput.delete(id);
+  if (queued && (queued.cwd === null || terminalMatchesWorkspace(queued.cwd, decision.cwd))) {
+    inst.term.write(queued.text);
+    appendCapturedOutput(inst, queued.text);
+  }
 
-  // Try a real PTY through the sidecar; fall back to a local-echo mock offline.
+  // Input is forwarded only after a real process was accepted.
   try {
     const client = await getAgentClient();
     const session = await client.spawnTerminal(profile.command, {
@@ -195,20 +282,32 @@ async function createTerminalInstance(
       args: profile.args,
       cwd: decision.cwd,
     });
+    if (typeof session.id !== "string" || !session.id.trim())
+      throw new Error("Terminal services returned no valid process identity.");
+    if (!terminalMatchesWorkspace(session.cwd, decision.cwd)) {
+      await client.stopTerminal(session.id).catch(() => undefined);
+      throw new Error(
+        "Terminal services did not confirm the requested workspace. Wait for workspace services to synchronize, then retry.",
+      );
+    }
+    if (instances.get(id) !== inst) {
+      await client.stopTerminal(session.id).catch(() => undefined);
+      return;
+    }
+    inst.client = client;
     inst.backendId = session.id;
+    connectionState(inst, { status: "running", message: null });
     const abort = new AbortController();
     inst.abort = abort;
     void streamInto(client, session.id, inst, abort.signal);
     term.onData((data: string) => {
-      if (inst.backendId) void client.writeTerminal(inst.backendId, data).catch(() => undefined);
+      if (inst.backendId && inst.state.status === "running")
+        void client
+          .writeTerminal(inst.backendId, data)
+          .catch((cause: unknown) => reportUnavailable(inst, cause));
     });
   } catch (err) {
-    const message = formatUserError(normalizeError(err, ErrorCodes.terminalSpawnFailed));
-    term.writeln("\x1b[38;5;141m$ \x1b[0m# agent sidecar offline — mock terminal");
-    term.writeln(`\x1b[2m${message}\x1b[0m`);
-    term.write("\x1b[38;5;141m$ \x1b[0m");
-    appendCapturedOutput(inst, `# agent sidecar offline — mock terminal\n${message}\n`);
-    wireMock(inst);
+    reportUnavailable(inst, err);
   }
 }
 
@@ -223,6 +322,7 @@ async function streamInto(
       backendId,
       signal,
     ) as AsyncIterable<TerminalStreamEvent>) {
+      if (instances.get(inst.id) !== inst || signal.aborted) return;
       if (ev.type === "data") {
         inst.term.write(ev.chunk);
         appendCapturedOutput(inst, ev.chunk);
@@ -239,35 +339,22 @@ async function streamInto(
               : `[process exited with code ${ev.code ?? "?"}]`;
         inst.term.write(`\r\n\x1b[2m${label}\x1b[0m\r\n`);
         appendCapturedOutput(inst, `\r\n${label}\r\n`);
+        connectionState(inst, { status: "exited", message: label });
         onExit(inst.id, ev.code ?? null);
+        return;
       } else if (ev.type === "error") {
-        const message = formatUserError(normalizeError(ev.message, ErrorCodes.terminalSpawnFailed));
-        const line = `\r\n[${message}]\r\n`;
-        inst.term.write(`\r\n\x1b[31m[${message}]\x1b[0m\r\n`);
-        appendCapturedOutput(inst, line);
+        reportUnavailable(inst, ev.message);
+        return;
       }
     }
-  } catch {
-    /* aborted on dispose */
+    if (!signal.aborted)
+      reportUnavailable(
+        inst,
+        "The terminal output connection closed. Retry to start a new process.",
+      );
+  } catch (cause) {
+    if (!signal.aborted) reportUnavailable(inst, cause);
   }
-}
-
-function wireMock(inst: Instance): void {
-  inst.term.onData((data: string) => {
-    if (data === "\r") {
-      inst.term.write("\r\n");
-      inst.mockBuf = "";
-      inst.term.write("\x1b[38;5;141m$ \x1b[0m");
-    } else if (data === "\u007f") {
-      if (inst.mockBuf.length > 0) {
-        inst.mockBuf = inst.mockBuf.slice(0, -1);
-        inst.term.write("\b \b");
-      }
-    } else {
-      inst.mockBuf += data;
-      inst.term.write(data);
-    }
-  });
 }
 
 const FILE_LINK_RE = /([\w./\\-]+\.[A-Za-z]{1,6}):(\d+)(?::(\d+))?/;
@@ -315,10 +402,10 @@ export function mountTerminal(id: string, parent: HTMLElement): void {
   inst.term.focus();
   const onResize = () => {
     inst.fit.fit();
-    if (inst.backendId) {
-      void getAgentClient()
-        .then((c) => c.resizeTerminal(inst.backendId!, inst.term.cols, inst.term.rows))
-        .catch(() => undefined);
+    if (inst.backendId && inst.client && inst.state.status === "running") {
+      void inst.client
+        .resizeTerminal(inst.backendId, inst.term.cols, inst.term.rows)
+        .catch((cause: unknown) => reportUnavailable(inst, cause));
     }
   };
   inst.observer?.disconnect();
@@ -373,9 +460,20 @@ export function clearTerminal(id: string): void {
 
 /** Write raw text to a terminal's xterm view (used to stream agent
  *  `run_command` output into the live pane). No-op if the instance is gone. */
-export function writeToTerminal(id: string, data: string): void {
+export function writeToTerminal(id: string, data: string, expectedCwd?: string | null): void {
   const instance = instances.get(id);
-  if (!instance) return;
+  if (!instance) {
+    if (!expectedCwd) return;
+    const queued = pendingOutput.get(id);
+    pendingOutput.set(id, {
+      cwd: expectedCwd ?? null,
+      text: ((queued?.cwd === (expectedCwd ?? null) ? queued.text : "") + data).slice(
+        -MAX_CAPTURED_OUTPUT,
+      ),
+    });
+    return;
+  }
+  if (expectedCwd && !terminalMatchesWorkspace(instance.cwd, expectedCwd)) return;
   instance.term.write(data);
   appendCapturedOutput(instance, data);
 }
@@ -385,27 +483,28 @@ export async function killTerminal(id: string): Promise<void> {
   const inst = instances.get(id);
   if (!inst?.backendId) return;
   try {
-    const client = await getAgentClient();
-    await client.stopTerminal(inst.backendId);
+    await inst.client?.stopTerminal(inst.backendId);
   } catch {
     /* already gone */
   }
 }
 
 /** Fully dispose: kill the backend, abort the stream, destroy the xterm. */
-export async function disposeTerminal(id: string): Promise<void> {
+export async function disposeTerminal(id: string, preserveRequest = false): Promise<void> {
+  if (!preserveRequest) requestedRoots.delete(id);
   const pending = pendingCreations.get(id);
   if (pending) await pending.catch(() => undefined);
+  pendingOutput.delete(id);
   const inst = instances.get(id);
   if (!inst) return;
   instances.delete(id);
-  terminalOutputListeners.delete(id);
+  for (const listener of terminalStateListeners.get(id) ?? []) listener();
+  pendingOutput.delete(id);
   inst.abort?.abort();
   inst.observer?.disconnect();
   if (inst.backendId) {
     try {
-      const client = await getAgentClient();
-      await client.stopTerminal(inst.backendId);
+      await inst.client?.stopTerminal(inst.backendId);
     } catch {
       /* ignore */
     }

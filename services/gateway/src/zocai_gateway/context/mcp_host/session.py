@@ -37,6 +37,42 @@ __all__ = [
 PROTOCOL_VERSION = "2024-11-05"
 _CLIENT_INFO = {"name": "zoc-studio", "version": "0.0.1"}
 
+# Runtime essentials only. Provider credentials, proxy settings, loader hooks,
+# and application admission tokens must never flow into an MCP subprocess.
+INHERITED_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "SYSTEMROOT",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "LANG",
+        "LANGUAGE",
+        "LC_ALL",
+        "TZ",
+        "LC_CTYPE",
+        "LC_NUMERIC",
+        "LC_TIME",
+        "LC_COLLATE",
+        "LC_MONETARY",
+        "LC_MESSAGES",
+        "LC_PAPER",
+        "LC_NAME",
+        "LC_ADDRESS",
+        "LC_TELEPHONE",
+        "LC_MEASUREMENT",
+        "LC_IDENTIFICATION",
+    }
+)
+
 
 class SessionError(Exception):
     """A session-level failure carrying a category naming the failed phase."""
@@ -111,7 +147,10 @@ class ServerSession:
         self._root = Path(workspace_root).resolve()
         self._config_env = dict(env or {})
         self._spawn = spawn
-        self._inherited_env = dict(os.environ if environ is None else environ)
+        source = os.environ if environ is None else environ
+        self._inherited_env = {
+            key: value for key, value in source.items() if key in INHERITED_ENV_KEYS
+        }
         self._process: McpProcess | None = None
         self._reader: AsyncByteReader | None = None
         self._writer: AsyncByteWriter | None = None
@@ -125,7 +164,7 @@ class ServerSession:
         return self._process
 
     def _merged_env(self) -> dict[str, str]:
-        """Inherited environment updated by the configured entries (R2.2)."""
+        """Minimal runtime environment plus explicitly configured entries."""
         merged = dict(self._inherited_env)
         merged.update(self._config_env)
         return merged

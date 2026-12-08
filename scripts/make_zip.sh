@@ -51,6 +51,11 @@ copy_release_installers() {
       cp -a "$artifact" "$dest/"
     fi
   done < <(find_release_installers)
+  for evidence in PROVENANCE.json SHA256SUMS dependency-locks; do
+    if [ -e "$INSTALLERS_DIR/$evidence" ]; then
+      cp -a "$INSTALLERS_DIR/$evidence" "$TOP/dist/installers/"
+    fi
+  done
 }
 
 list_release_installers() {

@@ -125,14 +125,24 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.12: the SSE contract, carried
     expect(replacement).toBe("");
   });
 
-  it("falls back to the concatenated tokens when the stream truncates before done", async () => {
+  it("rejects replacement text marked incomplete by the runtime", async () => {
+    const replacement = await consumeInlineEditStream(
+      sseBody([
+        tokenFrame("partial"),
+        'event: done\ndata: {"text":"partial","complete":false}\n\n',
+      ]),
+    );
+    expect(replacement).toBe("");
+  });
+
+  it("discards a partial replacement when the stream truncates before done", async () => {
     const tokens: string[] = [];
     const replacement = await consumeInlineEditStream(
       sseBody([tokenFrame("par"), tokenFrame("tial")]),
       { onToken: (c) => tokens.push(c) },
     );
     expect(tokens).toEqual(["par", "tial"]);
-    expect(replacement).toBe("partial");
+    expect(replacement).toBe("");
   });
 });
 
@@ -177,7 +187,7 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.12: the runtime target", () =
     expect((init.headers as Record<string, string>).authorization).toBe("Bearer launch-token");
   });
 
-  it("sends exactly the eight fields the runtime's closed schema accepts (R7.8)", async () => {
+  it("sends the closed request with the selected local endpoint (R7.8)", async () => {
     mockFetch().mockResolvedValue({ ok: true, body: sseBody([doneFrame("edited")]) });
     await streamInlineEdit(req);
 
@@ -190,18 +200,18 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.12: the runtime target", () =
       filePath: "/f.ts",
       provider: "local-llamacpp",
       model: "qwen2.5-coder",
+      baseUrl: "http://127.0.0.1:9090/v1",
     });
   });
 
-  it("never puts the resolver's apiKey or baseUrl on the wire", async () => {
+  it("pins the selected local endpoint while keeping credentials off the wire", async () => {
     mockFetch().mockResolvedValue({ ok: true, body: sseBody([doneFrame("edited")]) });
     await streamInlineEdit(req);
 
     const body = sentBody();
-    // The active-model resolver still returns both — it is shared with the completions client and
-    // predates the split — so a spread would silently reintroduce them and get every ⌘K rejected.
+    // Select the local endpoint explicitly; credentials from the active selection stay off wire.
     expect(body).not.toHaveProperty("apiKey");
-    expect(body).not.toHaveProperty("baseUrl");
+    expect(body).toHaveProperty("baseUrl", "http://127.0.0.1:9090/v1");
     expect(JSON.stringify(body)).not.toContain("should-never-travel");
   });
 
@@ -210,6 +220,7 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.12: the runtime target", () =
     await streamInlineEdit({ ...req, provider: "anthropic", model: "claude-opus-5" });
 
     expect(sentBody()).toMatchObject({ provider: "anthropic", model: "claude-opus-5" });
+    expect(sentBody()).not.toHaveProperty("baseUrl");
   });
 
   it("resolves to an empty string quietly when already aborted, without a request", async () => {

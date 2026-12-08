@@ -28,7 +28,10 @@ function deps(): ApiDeps {
         open: () => new ReadableStream(),
       })),
     },
-    catalogue: { toolDescriptors: () => [] },
+    catalogue: {
+      toolDescriptors: () => [],
+      skills: async () => ({ skills: [], problems: [] }),
+    },
     benchmark: {
       benchmarkHistory: vi.fn(async () => ({
         ok: true as const,
@@ -65,6 +68,7 @@ function deps(): ApiDeps {
 /** Every endpoint 9.7 is responsible for, as method and path. */
 const EXPECTED: ReadonlyArray<readonly [string, string]> = [
   ["POST", "/v1/runs"],
+  ["GET", "/v1/sessions/s1/runs"],
   ["GET", "/v1/runs/run_1/stream"],
   ["POST", "/v1/runs/run_1/cancel"],
   ["POST", "/v1/runs/run_1/approvals"],

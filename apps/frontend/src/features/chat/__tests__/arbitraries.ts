@@ -541,6 +541,7 @@ function makeSession(fields: {
     id: fields.id,
     title: fields.title,
     status: fields.status,
+    pinned: false,
     workspace_root: fields.workspaceRoot,
     provider: fields.provider,
     model: fields.model,

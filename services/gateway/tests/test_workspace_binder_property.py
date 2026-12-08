@@ -10,7 +10,7 @@ from pathlib import Path
 
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from zocai_gateway.workspace_binder import WorkspaceBinder, WorkspaceOutsideError
+from zocai_gateway.workspace_binder import WORKSPACE_ENV_VAR, WorkspaceBinder, WorkspaceOutsideError
 
 # Directory names that are safe on the filesystem (no separators / dots-only).
 _dir_names = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_", min_size=1, max_size=12)
@@ -18,6 +18,24 @@ _dir_names = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_", min_size=
 
 def _write_config(config_path: Path, root: Path) -> None:
     config_path.write_text(json.dumps({"workspace_root": str(root)}), encoding="utf-8")
+
+
+def test_explicit_workspace_clear_does_not_reopen_launch_folder(tmp_path: Path) -> None:
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    config = tmp_path / "desktop.json"
+    binder = WorkspaceBinder(config_path=config, env={WORKSPACE_ENV_VAR: str(launch)})
+    assert binder.require().root == launch
+    config.write_text("{}")
+    assert binder.require().root == launch
+    config.write_text('{"workspace_root": null}')
+    assert binder.resolve() is None and binder.resolve() is None
+    config.write_text('{"workspace_root":')
+    assert binder.resolve() is None
+    other = tmp_path / "other"
+    other.mkdir()
+    _write_config(config, other)
+    assert binder.require().root == other
 
 
 # ── Property 1: binder resolves the latest persisted root ────────────────────

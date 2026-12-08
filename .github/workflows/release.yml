@@ -1,185 +1,200 @@
-name: Build engine and publish committed Linux release
+name: Build tested Linux release from tagged source
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v0.0.2)"
+        description: VERSION-matching source tag
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
-# R13.1/13.2 — the engine is built from the vendored submodule in CI so a
-# broken toolchain or upstream CMake change surfaces here, not in a user's
-# installer. This job does not publish; the publish job below stays exactly
-# the "committed packages" flow it was (this repo commits per-OS installers
-# and uploads them), and its verification now double-checks the staged engine.
+defaults:
+  run:
+    shell: python3 scripts/ci_evidence.py --kind release-build --script {0}
+
 jobs:
-  engine:
-    name: Build llama-server (${{ matrix.os }})
+  source:
+    name: Bind release source to every validation gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the selected tag and reusable checks to test the same source
+        env:
+          ZOC_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          ZOC_VALIDATION_COMMIT: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          from release_manifest import ROOT, source_identity
+          source = source_identity(ROOT, require_tag=True)
+          if source["tag"] != os.environ["ZOC_RELEASE_TAG"]:
+              sys.exit("::error::The selected tag must match the checkout's VERSION.")
+          if source["commit"] != os.environ["ZOC_VALIDATION_COMMIT"]:
+              sys.exit("::error::The selected release tag differs from the workflow revision. Dispatch this workflow from the selected release tag so every reusable CI gate tests the packaged source.")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: release-source-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/ci-evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+  checks:
+    needs: source
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    needs: checks
+    name: Linux packages (${{ matrix.backend }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            triple: x86_64-unknown-linux-gnu
-            exe: ""
-            py: python3
-            cache-dir: ~/.cache/ccache
-            toolchain: sudo apt-get update && sudo apt-get install -y cmake ninja-build build-essential ccache
-          - os: macos-latest
-            triple: aarch64-apple-darwin
-            exe: ""
-            py: python3
-            cache-dir: ~/Library/Caches/ccache
-            toolchain: brew install cmake ninja ccache
-          - os: windows-latest
-            triple: x86_64-pc-windows-msvc
-            exe: ".exe"
-            py: python
-            cache-dir: ""
-            toolchain: ""
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Check out tagged source (with submodule)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-          submodules: recursive
-
-      # The gitlink SHA is the cache key and the build's own freshness stamp —
-      # read once, here, because everything downstream keys on it (12.2).
-      - name: Read the pinned llama.cpp commit
-        shell: bash
-        run: |
-          set -euo pipefail
-          pin="$(git ls-files -s vendor/llama.cpp | awk '{print $2}')"
-          test -n "$pin"
-          echo "LLAMA_PIN=$pin" >> "$GITHUB_ENV"
-          echo "pinned at $pin"
-
-      # Windows needs nothing installed: hosted runners ship CMake and MSVC,
-      # and ccache cannot wrap MSVC anyway (see the cache step).
-      - name: Install C++ toolchain
-        if: matrix.toolchain != ''
-        shell: bash
-        run: ${{ matrix.toolchain }}
-
-      # 12.2 — keyed on the pinned commit, so a release with no llama.cpp bump
-      # restores a warm cache and a bump rebuilds from scratch. Windows gets no
-      # cache: ccache cannot wrap MSVC, and sccache-on-MSVC needs a whole extra
-      # action for one platform. ponytail: skip it until Windows CI time hurts.
-      - name: Cache ccache (Linux/macOS)
-        if: matrix.cache-dir != ''
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ matrix.cache-dir }}
-          key: llamacpp-${{ matrix.os }}-${{ runner.arch }}-${{ env.LLAMA_PIN }}
-          restore-keys: |
-            llamacpp-${{ matrix.os }}-${{ runner.arch }}-
-
-      - name: Configure ccache
-        if: matrix.cache-dir != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          ccache -o max_size=2G
-          ccache -o compression=true
-          ccache -z
-
-      # `GGML_CCACHE` defaults ON upstream, so ccache is picked up with no flag
-      # of ours. The script builds portable (`GGML_NATIVE=OFF`) by default —
-      # a CI binary compiled `-march=native` would SIGILL on user hardware.
-      - name: Build llama-server from the vendored submodule
-        shell: bash
-        run: |
-          set -euo pipefail
-          ${{ matrix.py }} scripts/build_llamacpp.py
-          staged="apps/desktop/binaries/llama-server-${{ matrix.triple }}${{ matrix.exe }}"
-          test -f "$staged"
-          test "$(cat "$staged.commit")" = "$LLAMA_PIN"
-
-      # Proves the build actually runs on the runner, not just that it linked.
-      - name: Smoke-test the engine
-        shell: bash
-        run: |
-          set -euo pipefail
-          "./apps/desktop/binaries/llama-server-${{ matrix.triple }}${{ matrix.exe }}" --version
-
-      - name: ccache stats
-        if: matrix.cache-dir != ''
-        shell: bash
-        run: ccache -s
-
-      - name: Upload the engine
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: llama-server-${{ matrix.triple }}
-          path: apps/desktop/binaries/llama-server-${{ matrix.triple }}${{ matrix.exe }}
-          if-no-files-found: error
-
-  publish:
-    name: Verify and publish committed packages
-    # A release whose engine does not build on a supported OS is not a release.
-    needs: engine
-    runs-on: ubuntu-latest
+          - backend: "off"
+            runner: ubuntu-22.04
+          - backend: vulkan
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
+      ZOC_RELEASE_REQUIRE_TAGGED_SOURCE: "1"
+      ZOC_STUDIO_TARGET_TRIPLE: x86_64-unknown-linux-gnu
+      ZOC_LLAMACPP_GPU: ${{ matrix.backend }}
     steps:
-      - name: Check out tagged source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ inputs.tag || github.ref }}
-
-      - name: Verify version and Linux packages
-        shell: bash
+          # The source gate verified this immutable revision against the selected tag.
+          ref: ${{ github.sha }}
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: Install build and installed-app test dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build build-essential ccache libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev bubblewrap rpm cpio xvfb
+      - name: Install the Vulkan build toolchain
+        if: matrix.backend == 'vulkan'
+        run: sudo apt-get install -y libvulkan-dev glslc spirv-headers
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: corepack enable && corepack prepare pnpm@9.15.9 --activate
+      - run: python -m pip install uv==0.11.16
+      - run: pnpm install --frozen-lockfile && uv sync --frozen --all-packages
+      - name: Verify the exact source tag before building
+        run: python3 scripts/release_manifest.py --check-source
+      # Reusable checks and these backend checks now share the source-gated revision.
+      - name: Test the tagged frontend and canonical runtime
         run: |
-          set -euo pipefail
-          version="$(tr -d '[:space:]' < VERSION)"
-          test "$RELEASE_TAG" = "v$version"
-          test -f "dist/installers/Zoc AI_${version}_amd64.deb"
-          test -f "dist/installers/Zoc AI-${version}-1.x86_64.rpm"
-          test -f "dist/installers/zoc-studio-${version}-linux-x86_64.tar.gz"
-          test -f dist/installers/SHA256SUMS
-          (cd dist/installers && sha256sum --check SHA256SUMS)
-
-      # R13.3 — the committed packages must actually carry the engine. Tauri
-      # strips the target triple when it installs an externalBin, so the name
-      # inside the archive is bare `llama-server`.
-      - name: Verify the engine shipped in the committed packages
-        shell: bash
+          uv run --no-sync python packages/shared-types/scripts/generate_ts.py --check
+          pnpm lint
+          pnpm typecheck
+          pnpm --filter @zoc-studio/frontend test
+          pnpm --filter @zoc-studio/agent-runtime test
+      - name: Test Python and Rust from the exact selected tag
         run: |
-          set -euo pipefail
-          version="$(tr -d '[:space:]' < VERSION)"
-          tarball="dist/installers/zoc-studio-${version}-linux-x86_64.tar.gz"
-          if ! tar -tzf "$tarball" | grep -qE '(^|/)llama-server$'; then
-            echo "::error::$tarball has no llama-server — the release would ship" \
-                 "without an inference engine (R13.3). Rebuild with a llama.cpp" \
-                 "toolchain present so scripts/build_llamacpp.py stages it."
-            exit 1
-          fi
-          echo "engine present in $(basename "$tarball")"
-
-      - name: Create or update GitHub Release
-        shell: bash
+          uv run --no-sync ruff check .
+          uv run --no-sync mypy services/gateway/src packages/shared-types/python python/zocai_evolution/src python/zocai_migration/src
+          uv run --no-sync pytest -m "not integration"
+          uv run --no-sync pytest python/zocai_migration/tests -m integration
+          cargo test --workspace --locked
+      - name: Check signed-feed interoperability with disposable keys
+        if: matrix.backend == 'off'
         run: |
-          set -euo pipefail
-          mapfile -d '' assets < <(
-            find dist/installers -maxdepth 1 -type f \
-              \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' -o -name 'SHA256SUMS' \) \
-              -print0 | sort -z
-          )
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-          else
-            gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --title "Zoc AI $RELEASE_TAG" \
-              --notes-file "RELEASE_NOTES_${RELEASE_TAG}.md" \
-              --verify-tag
-          fi
+          for tool in dpkg-deb rpm rpmbuild rpm2cpio; do
+            command -v "$tool"
+          done
+          uv run --no-sync pytest scripts/tests/test_build_update_feed.py -m integration
+      - name: Test native namespace enforcement on unrestricted Linux
+        run: cargo test -p zoc-studio-desktop --lib integration_linux_bubblewrap_enforces_required_isolation -- --ignored --nocapture
+      - name: Build all Linux installers and required sidecars from this checkout
+        run: bash scripts/release.sh
+      - name: Verify fresh package bytes, dependency lock evidence, and provenance
+        run: python3 scripts/verify_linux_packages.py
+      - name: Retain the verified manifest for the installed qualification preflight
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-release-provenance-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/installers/PROVENANCE.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Install the Debian candidate for the read-only model qualification preflight
+        run: sudo apt-get install -y ./dist/installers/*.deb
+      - name: Record the pending installed desktop and model qualification gates
+        run: python3 scripts/desktop_qualification.py --manifest dist/installers/PROVENANCE.json --output dist/qualification/QUALIFICATION.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-release-qualification-gates-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/qualification/QUALIFICATION.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fresh-linux-release-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/installers/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: linux-release-validation-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/ci-evidence/
+            dist/installers/PROVENANCE.json
+            dist/installers/SHA256SUMS
+            dist/qualification/QUALIFICATION.json
+          if-no-files-found: warn
+          retention-days: 30
+      # Publishing is a separate approval after model/hardware and installed UI
+      # qualification. This workflow produces inspectable artifacts only.
+
+  clean-install:
+    name: Clean installation (${{ matrix.backend }}, ${{ matrix.format }})
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ["off", vulkan]
+        format: [deb, rpm, portable]
+    defaults:
+      run:
+        shell: python3 scripts/ci_evidence.py --kind installed-smoke --script {0}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: fresh-linux-release-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zoc-candidates
+      - name: Verify candidate, install in a fresh runtime image and smoke-test offline
+        env:
+          ZOC_INSTALL_FORMAT: ${{ matrix.format }}
+          ZOC_INSTALL_BACKEND: ${{ matrix.backend }}
+        run: |
+          python3 scripts/clean_linux_install.py run --installers "$RUNNER_TEMP/zoc-candidates" \
+            --format "$ZOC_INSTALL_FORMAT" --backend "$ZOC_INSTALL_BACKEND" \
+            --output dist/ci-evidence/CLEAN-INSTALL.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: clean-linux-install-${{ matrix.backend }}-${{ matrix.format }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/ci-evidence/
+          if-no-files-found: error
+          retention-days: 30

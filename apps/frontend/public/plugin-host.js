@@ -119,10 +119,14 @@
     new Promise((resolve, reject) => {
       requestSeq += 1;
       const reqId = requestSeq;
-      const timer = hostSetTimeout(() => {
-        pending.delete(reqId);
-        reject(new Error(`Plugin API request timed out: ${api}.${method}`));
-      }, 30_000);
+      const timer = hostSetTimeout(
+        () => {
+          pending.delete(reqId);
+          post({ type: "api-cancel", reqId });
+          reject(new Error(`Plugin API request timed out: ${api}.${method}`));
+        },
+        api === "terminal" ? 30 * 60_000 : 30_000,
+      );
       pending.set(reqId, { resolve, reject, timer });
       try {
         hostPostMessage({
@@ -147,7 +151,15 @@
       getSelection: () => callHost("editor", "getSelection", []),
     }),
     terminal: Object.freeze({
-      run: (command) => callHost("terminal", "run", [command]),
+      run: (command) => {
+        if (typeof command === "string")
+          return Promise.reject(
+            new Error(
+              "terminal.run requires { command, args, cwd?, timeoutMs? }; shell strings are unsupported.",
+            ),
+          );
+        return callHost("terminal", "run", [command]);
+      },
     }),
     storage: Object.freeze({
       get: (key) => callHost("storage", "get", [key]),

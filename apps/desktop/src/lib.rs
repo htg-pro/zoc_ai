@@ -3,20 +3,29 @@
 //! patch application, workspace onboarding, telemetry), and forwards FS
 //! watcher + sidecar status events on `fs://changed` / `agent://status`.
 
+mod backend_lease;
+mod canonical_runtime_descriptor;
 mod checks;
+mod command_sandbox;
+mod engine_install;
+mod engine_registry;
 mod fs_commands;
+mod gguf;
 mod git;
 mod hardware_fit;
+mod language_servers;
 mod llama_server;
 mod model_catalog;
 mod net_guard;
 mod patch;
+mod preflight;
 mod provenance;
 mod runtime_bridge;
 mod search_commands;
 mod secrets;
 mod share;
 mod sidecar;
+mod task_command_limits;
 mod updater;
 mod workspace;
 mod worktree;
@@ -67,7 +76,7 @@ pub fn run() {
     // The loopback transport the Agent_Runtime reaches Desktop_Core through
     // (R6.1, R14.10): a separate OS process cannot invoke a Tauri command.
     let bridge: Arc<runtime_bridge::RuntimeBridge> =
-        Arc::new(runtime_bridge::RuntimeBridge::default());
+        Arc::new(runtime_bridge::RuntimeBridge::new(llama_server.clone()));
     // One checkpoint store for both callers (zoc-agent-chat-rebuild R10.5–R10.7): the
     // Agent_Runtime captures a checkpoint through the loopback bridge when it applies hunks, and
     // the renderer rolls one back through `workspace_rollback` from the receipt on the plan card.
@@ -85,7 +94,12 @@ pub fn run() {
     // pushes a workspace root via `set_workspace_root`.
     {
         let cfg = workspace::load_config();
-        workspace.set(cfg.workspace_root.as_ref().map(std::path::PathBuf::from));
+        // Validated rather than trusted (plan §5). This is the boot seed, so an invalid persisted root
+        // used to be installed before anything could refuse it — and every later confinement check is a
+        // prefix comparison against whatever landed here.
+        workspace.set(workspace::validated_config_root(
+            cfg.workspace_root.as_ref(),
+        ));
     }
 
     // NOTE: we deliberately do NOT register `tauri_plugin_log` here. Both it
@@ -97,10 +111,8 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_single_instance::init(|_app, _argv, _cwd| {}))
-        // §11.3: auto-update. The updater is inert until `plugins.updater.active`
-        // is true *and* a minisign `pubkey` is configured in tauri.conf.json, so
-        // registering it unconditionally is safe — `check()` simply reports that
-        // updates are unavailable, which the frontend treats as "up to date".
+        // The native updater commands enforce release qualification and signed
+        // provenance. The renderer has no direct updater plugin capability.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(supervisor.clone())
@@ -112,6 +124,7 @@ pub fn run() {
         .manage(guarded_updater)
         .manage(share.clone())
         .manage(vault.clone())
+        .manage(git::github::PullRequests::default())
         .manage(bridge.clone())
         .manage(checkpoints.clone())
         .manage(run_roots.clone())
@@ -120,6 +133,10 @@ pub fn run() {
         // same handle map — a second manager would leave cancels writing to a
         // flag nobody polls.
         .manage(Arc::new(model_catalog::DownloadManager::default()))
+        // Engine installs (Settings → Runtime). One slot rather than a map: only one engine can be
+        // selected, so a second concurrent install has nothing to be for — and the cancel command has
+        // to reach the same handle the streaming task polls.
+        .manage(Arc::new(engine_install::EngineInstaller::default()))
         .setup({
             let supervisor = supervisor.clone();
             let runtime_supervisor = runtime_supervisor.clone();
@@ -129,6 +146,19 @@ pub fn run() {
             let run_roots = run_roots.clone();
             move |app| {
                 let handle = app.handle().clone();
+                // Before anything is spawned: kill whatever a previous run left behind (P3 item 19).
+                // A `SIGKILL`'d app tells its children nothing, so they keep holding their loopback
+                // ports — and the next launch's runtime then waits at `starting` for a port that is
+                // taken. Identity-checked, so a recycled pid is dropped rather than signalled.
+                backend_lease::adopt_this_run();
+                // Preflight second, and logged rather than acted on (P3 item 18).
+                //
+                // It does not block the spawns below, deliberately: a machine with no engine still
+                // has a working editor, a source-control panel and a settings surface, and refusing
+                // to start the supervisors would turn one missing binary into an app that does
+                // nothing. What it buys is the *record* — when the runtime then sits at `starting`,
+                // the reason is the line above it in the log instead of a guess.
+                preflight::log_report(&preflight::preflight());
                 // Start the bridge before the runtime, so the first spawn already
                 // has a URL to be given.
                 runtime_bridge::start(
@@ -196,6 +226,9 @@ pub fn run() {
             fs_commands::fs_list_dir,
             fs_commands::fs_read_text,
             fs_commands::fs_write_text,
+            fs_commands::workspace_read_document,
+            fs_commands::workspace_save_document,
+            command_sandbox::execution_sandbox_status,
             fs_commands::fs_watch_start,
             fs_commands::fs_watch_stop,
             fs_commands::fs_stat,
@@ -207,28 +240,43 @@ pub fn run() {
             fs_commands::fs_duplicate,
             fs_commands::fs_reveal,
             search_commands::fs_search,
-            search_commands::fs_replace_preview,
-            search_commands::fs_replace_apply,
+            search_commands::fs_search_paths,
+            search_commands::workspace_replace_preview,
+            search_commands::workspace_replace_apply,
             git::git_status,
+            git::git_workspace_snapshot,
+            git::git_workspace_action,
+            git::github::github_pr_status,
+            git::github::github_pr_credential,
+            git::github::github_pr_preview,
+            git::github::github_pr_discard,
+            git::github::github_pr_publish,
+            worktree::review::worktree_review_preview,
+            worktree::review::worktree_review_apply,
             git::git_diff,
             git::git_stage,
             git::git_unstage,
             git::git_discard,
             git::git_commit,
-            git::git_checkpoint_commit,
             git::git_branches,
-            git::git_checkout,
-            git::git_create_branch,
             git::git_pull,
             git::git_push,
             git::git_log,
             git::git_conflicts,
             git::git_blame,
             checks::run_check,
+            language_servers::lsp_workspace_trust,
+            language_servers::lsp_open,
+            language_servers::lsp_read,
+            language_servers::lsp_write,
+            language_servers::lsp_close,
+            // Settings → Developer's inspector switch (tauri `devtools` feature).
+            checks::toggle_devtools,
+            checks::devtools_open,
             checks::run_task,
-            patch::apply_patch,
-            patch::apply_transaction,
             patch::workspace_rollback,
+            patch::workspace_checkpoints,
+            patch::workspace_checkpoint_preview,
             provenance::provenance_query,
             provenance::provenance_export,
             provenance::provenance_commit_trailer,
@@ -236,7 +284,9 @@ pub fn run() {
             net_guard::offline_set,
             net_guard::network_check,
             updater::updater_check,
+            updater::updater_status,
             updater::updater_install,
+            updater::updater_acknowledge_recovery,
             workspace::desktop_config_get,
             workspace::desktop_config_set,
             workspace::local_models_get,
@@ -251,9 +301,11 @@ pub fn run() {
             workspace::telemetry_stats,
             workspace::telemetry_drain,
             workspace::telemetry_clear,
+            workspace::agent_feedback_append,
             llama_server::llamacpp_load,
             llama_server::llamacpp_unload,
             llama_server::llamacpp_status,
+            llama_server::llamacpp_devices,
             share::share_session,
             share::share_session_stop,
             share::share_session_status,
@@ -265,6 +317,13 @@ pub fn run() {
             sidecar::agent_runtime_status,
             sidecar::runtime_restart,
             hardware_fit::local_model_hardware_fit,
+            hardware_fit::probe_hardware,
+            // Engine, loopback, data directory, disk and memory, before the shell claims ready
+            // (P3 item 18).
+            preflight::preflight,
+            // The header facts a placement decision needs — block count, and whether the model is
+            // Mixture-of-Experts and so has the `--cpu-moe` option a dense model does not.
+            gguf::gguf_metadata,
             // ── Model_Catalog (doc/requirements.md R1, R2) ──
             model_catalog::model_catalog_search,
             model_catalog::model_catalog_repo_files,
@@ -279,10 +338,15 @@ pub fn run() {
             model_catalog::model_catalog_delete_weights,
             // ── Model_Catalog registration (doc/requirements.md R4.3) ──
             model_catalog::model_catalog_context_length,
+            // ── Engine registry (Settings → Runtime §5.9) ──
+            engine_registry::engine_registry_list,
+            engine_install::engine_inventory,
+            engine_install::engine_install,
+            engine_install::engine_install_cancel,
+            engine_install::engine_select,
+            engine_install::engine_uninstall,
             // ── Per-Run worktree isolation (doc/ui-rebuild UR9) ──
             worktree::worktree_create,
-            worktree::worktree_diff,
-            worktree::worktree_merge,
             worktree::worktree_remove,
         ])
         .run(tauri::generate_context!())

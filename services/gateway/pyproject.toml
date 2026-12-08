@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zocai-gateway"
-version = "0.0.2"
+version = "0.0.3"
 description = "FastAPI streaming gateway sidecar for the Zoc AI Ecosystem (Layer 2)."
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -28,7 +28,7 @@ zocai-evolution = { workspace = true }
 
 [project.optional-dependencies]
 embeddings = [
-    "fastembed>=0.3",
+    "fastembed==0.8.0",
 ]
 dev = [
     "pytest>=8",

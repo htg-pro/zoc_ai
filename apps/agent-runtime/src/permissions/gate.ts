@@ -27,9 +27,13 @@
  * user turn across two Runs.
  */
 
+import { createHash } from "node:crypto";
 import type { Capability, ToolKind } from "@zoc-studio/shared-types";
 
 import { ErrorCode } from "../http/errors.ts";
+import { captureApprovalInput } from "./approval-input.ts";
+import { approvalPrompt } from "./approval-prompt.ts";
+import type { HookRunner } from "../hooks/runner.ts";
 import { capabilityOf, checkCapability, type CapabilityDecision } from "./capability-policy.ts";
 import { detectDestructiveIntent } from "./destructive-intent.ts";
 import {
@@ -46,7 +50,11 @@ export type PermissionMode = "ask" | "auto" | "deny";
 
 export type GrantScope = "call" | "run" | "workspace";
 
-export type ForcedReason = "out-of-plan-path" | "destructive";
+export type ForcedReason =
+  | "out-of-plan-path"
+  | "destructive"
+  | "main-workspace"
+  | "external-access";
 
 export type ApprovalReason = "mode-ask" | ForcedReason;
 
@@ -66,6 +74,7 @@ export interface ApprovalOutcome {
 
 /** What a narrowed approval accepted: hunks by id, and whole files that have no hunks to tick. */
 export interface ApprovalSelection {
+  readonly proposalId?: string;
   readonly hunkIds: readonly string[];
   /** Paths accepted at the file level — a hunkless rename, and nothing else today. */
   readonly acceptedFiles: readonly string[];
@@ -79,16 +88,19 @@ export interface GateWriter {
   toolRefusal(toolName: string, reason: string): void;
   /** A provider-defined tool omitted before dispatch, represented as a tool error. */
   providerToolRefusal?(toolName: string, reason: string): void;
-  /** An approval request the surface renders in the dock. */
+  /** Return a decision writer when this request is stored in the canonical transcript. */
   approvalRequest(request: {
     requestId: string;
+    proposalId?: string;
     toolName: string;
     kind: ToolKind;
+    /** Bounded display of this exact action; never a permission or grant key. */
+    prompt: string;
     reason: ApprovalReason;
     paths: readonly string[];
     offeredScopes: readonly GrantScope[];
     expiresAt: string;
-  }): void;
+  }): void | ((outcome: ApprovalOutcome) => void);
   approvalTimeout(toolName: string): void;
   /** `run-lifecycle{state:"awaiting-approval"}` for the plan gate (R32.8). */
   awaitingApproval(planId: string): void;
@@ -112,6 +124,35 @@ export interface ApprovalBroker {
 export interface GrantLedger {
   covers(request: ActionRequest): boolean;
   record(request: ActionRequest, scope: GrantScope): void;
+}
+
+// Only requests constructed by this gate acquire an identity. Display text,
+// policy names and model-supplied fields can never mint a reusable grant.
+const grantIdentities = new WeakMap<ActionRequest, string>();
+
+function bindGrantIdentity<A extends ActionRequest & { readonly paths: readonly string[] }>(
+  request: A,
+  input: {
+    readonly boundary: "tool-call" | "provider-registration";
+    readonly toolName: string;
+    readonly kind: ToolKind;
+    readonly workspaceRoot: string | null;
+    readonly canonical: string;
+    readonly approvalTarget?: string;
+  },
+): A {
+  const identity = JSON.stringify([
+    "approval-grant-v1",
+    input.boundary,
+    input.kind,
+    input.toolName,
+    input.workspaceRoot,
+    input.approvalTarget ?? null,
+    input.canonical,
+  ]);
+  grantIdentities.set(request, createHash("sha256").update(identity).digest("hex"));
+  Object.freeze(request.paths);
+  return Object.freeze(request);
 }
 
 export interface AuditLog {
@@ -140,6 +181,15 @@ export interface GateContext {
   readonly audit: AuditLog;
   /** Desktop_Core's effective policy at Run binding time. */
   readonly offline?: boolean;
+  /** Explicit user defaults, bound by composition rather than widened by auto/all. */
+  readonly requireMainWorkspaceApproval?: boolean;
+  readonly requireExternalApproval?: boolean;
+  /**
+   * This Run's configured hooks (P2 item 17). Absent means none — a Run with no hooks costs no
+   * extra await, and the gate is the only producer of `PreToolUse`/`PostToolUse` because it is the
+   * one point every tool call passes through.
+   */
+  readonly hooks?: HookRunner;
   /** Injected so the timeout is testable without waiting ten minutes. */
   readonly approvalTimeoutMs?: number;
   readonly now?: () => Date;
@@ -209,7 +259,9 @@ export function describeAction(
     destructive,
     readOnly: kind === "read" || kind === "search",
     network: kind === "network",
-    sandboxable: kind === "execute",
+    // The native runner confines cwd and process lifetime, not filesystem/network access.
+    // Only an execution adapter with enforced OS isolation may claim sandboxability.
+    sandboxable: false,
     paths,
   };
 }
@@ -256,8 +308,15 @@ function extractPaths(args: Record<string, unknown>): string[] {
 export function forcedApprovalReasonFor(
   request: ActionRequest & { paths: readonly string[] },
   kind: ToolKind,
-  ctx: Pick<GateContext, "planPaths">,
+  ctx: Pick<GateContext, "planPaths" | "requireMainWorkspaceApproval" | "requireExternalApproval">,
 ): ForcedReason | null {
+  if (ctx.requireMainWorkspaceApproval && (kind === "write" || kind === "execute"))
+    return "main-workspace";
+  if (
+    ctx.requireExternalApproval &&
+    (kind === "network" || kind === "mcp" || request.network === true)
+  )
+    return "external-access";
   if (kind === "write") {
     const outOfPlan = request.paths.some((path) => !ctx.planPaths.has(normalizePath(path)));
     // R11.5. An empty plan-path set means no plan was declared, so every write
@@ -289,10 +348,19 @@ export async function authorizeProviderExecutedTool(
   input: { readonly toolName: string; readonly kind: "network" },
 ): Promise<boolean> {
   const capability = capabilityOf(input.kind, { providerExecuted: true });
-  const request = {
-    ...describeAction(input.kind, input.toolName, {}),
-    readOnly: capability === "read",
-  };
+  const request = bindGrantIdentity(
+    {
+      ...describeAction(input.kind, input.toolName, {}),
+      readOnly: capability === "read",
+    },
+    {
+      boundary: "provider-registration",
+      toolName: input.toolName,
+      kind: input.kind,
+      workspaceRoot: ctx.workspaceRoot,
+      canonical: "{}",
+    },
+  );
   if (ctx.offline === true) {
     const reason = "Web search is unavailable while enforced offline mode is on.";
     (ctx.writer.providerToolRefusal ?? ctx.writer.toolRefusal)(input.toolName, reason);
@@ -315,7 +383,10 @@ export async function authorizeProviderExecutedTool(
     return false;
   }
 
-  if (ctx.permissionMode === "auto" || ctx.grants.covers(request)) {
+  if (
+    (ctx.permissionMode === "auto" && !ctx.requireExternalApproval) ||
+    ctx.grants.covers(request)
+  ) {
     ctx.audit.record(
       request,
       { effect: "allow", reason: "Provider web search is allowed." },
@@ -328,10 +399,17 @@ export async function authorizeProviderExecutedTool(
   const requestId = ctx.newRequestId?.() ?? `req_${ctx.runId}_web_search`;
   const offeredScopes = offeredScopesFor(input.kind);
   const expiresAt = new Date((ctx.now ?? (() => new Date()))().getTime() + timeoutMs).toISOString();
-  ctx.writer.approvalRequest({
+  const settleApproval = ctx.writer.approvalRequest({
     requestId,
     toolName: input.toolName,
     kind: input.kind,
+    prompt: approvalPrompt({
+      toolName: input.toolName,
+      kind: input.kind,
+      args: {},
+      request,
+      workspaceRoot: ctx.workspaceRoot,
+    }),
     reason: "mode-ask",
     paths: [],
     offeredScopes,
@@ -346,6 +424,7 @@ export async function authorizeProviderExecutedTool(
     offeredScopes,
     timeoutMs,
   });
+  if (typeof settleApproval === "function") settleApproval(outcome);
   if (outcome.decision === "timeout") {
     ctx.writer.approvalTimeout(input.toolName);
     ctx.audit.record(request, { effect: "deny", reason: "approval timed out" }, ctx.runId);
@@ -356,8 +435,9 @@ export async function authorizeProviderExecutedTool(
     return false;
   }
 
-  ctx.grants.record(request, "run");
-  ctx.audit.record(request, { effect: "allow", reason: "approved for this run" }, ctx.runId);
+  const scope = offeredScopes.includes(outcome.scope) ? outcome.scope : "call";
+  ctx.grants.record(request, scope);
+  ctx.audit.record(request, { effect: "allow", reason: `approved for this ${scope}` }, ctx.runId);
   return true;
 }
 
@@ -392,17 +472,51 @@ export function createGate(ctx: GateContext) {
        * nothing must not fall through to writing everything.
        */
       narrow?: (args: A, selection: ApprovalSelection) => A | null;
+      proposalIdentity?: (args: A) => string;
+      requireHumanApproval?: boolean;
+      approvalTarget?: (args: A) => string;
     },
   ): (args: A) => Promise<R> {
     return async function gatedExecute(argsIn: A): Promise<R> {
-      let args = argsIn;
+      let captured: ReturnType<typeof captureApprovalInput<A>>;
+      try {
+        captured = captureApprovalInput(argsIn);
+      } catch {
+        const message = "The tool input is not a complete JSON action and cannot be approved.";
+        ctx.writer.toolRefusal(toolName, message);
+        return refusal(toolName, "invalid_tool_input", message) as unknown as R;
+      }
+      let args = captured.args;
+      const workspaceRoot = ctx.workspaceRoot;
       // ── Gate 1: Capability_Policy (R11.11, R32.12) ────────────────────
       const capability = capabilityOf(kind, declared);
       // `mcp` is a transport kind, not an effect. A user-declared read-only MCP
       // tool must therefore reach Permission_Mode as read-only; otherwise `deny`
       // and `ask` would treat the declaration as execute even though the
       // Capability_Policy correctly narrowed it (R26.3/R26.5).
-      const request = { ...describeAction(kind, toolName, args), readOnly: capability === "read" };
+      const approvalTarget = declared?.approvalTarget?.(args);
+      const request = bindGrantIdentity(
+        {
+          ...describeAction(kind, toolName, args),
+          ...(approvalTarget === undefined
+            ? {}
+            : {
+                paths: [approvalTarget],
+                target: approvalTarget,
+                network: true,
+                host: new URL(approvalTarget).hostname,
+              }),
+          readOnly: capability === "read",
+        },
+        {
+          boundary: "tool-call",
+          kind,
+          toolName,
+          workspaceRoot,
+          canonical: captured.canonical,
+          approvalTarget,
+        },
+      );
       const verdict: CapabilityDecision = checkCapability(
         ctx.mode,
         ctx.planApproval.approved,
@@ -419,15 +533,25 @@ export function createGate(ctx: GateContext) {
       }
 
       // ── Gate 2: Permission_Mode, over what gate 1 permitted ───────────
-      const forced = forcedApprovalReasonFor(request, kind, ctx);
+      const forced =
+        declared?.requireHumanApproval === true
+          ? "external-access"
+          : forcedApprovalReasonFor(request, kind, ctx);
+      const protections = evaluatePermission(
+        { ...ctx.policy, runMode: "all" },
+        request,
+        workspaceRoot,
+      );
       const decision: Decision =
         ctx.permissionMode === "deny" && request.readOnly !== true
           ? { effect: "deny", reason: "Permission mode is set to deny." }
-          : forced !== null
-            ? { effect: "prompt", reason: forced }
-            : ctx.permissionMode === "auto"
-              ? { effect: "allow", reason: "Permission mode is set to auto." }
-              : evaluatePermission(ctx.policy, request, ctx.workspaceRoot);
+          : protections.effect !== "allow"
+            ? protections
+            : forced !== null
+              ? { effect: "prompt", reason: forced }
+              : ctx.permissionMode === "auto" && ctx.policy.runMode !== "sandboxed"
+                ? { effect: "allow", reason: "Permission mode is set to auto." }
+                : evaluatePermission(ctx.policy, request, workspaceRoot);
 
       if (decision.effect === "deny") {
         // R11.4: names the blocked tool and does not end the Run.
@@ -436,16 +560,32 @@ export function createGate(ctx: GateContext) {
         return refusal(toolName, "permission_denied", decision.reason) as unknown as R;
       }
 
-      if (decision.effect === "prompt" && !ctx.grants.covers(request)) {
+      if (
+        decision.effect === "prompt" &&
+        (declared?.requireHumanApproval === true ||
+          forced === "main-workspace" ||
+          declared?.proposalIdentity !== undefined ||
+          !ctx.grants.covers(request))
+      ) {
         const requestId = newRequestId();
         const expiresAt = new Date(now().getTime() + timeoutMs).toISOString();
         const reason: ApprovalReason = forced ?? "mode-ask";
-        const offeredScopes = offeredScopesFor(kind);
+        const offeredScopes =
+          declared?.requireHumanApproval === true ? (["call"] as const) : offeredScopesFor(kind);
 
-        ctx.writer.approvalRequest({
+        const settleApproval = ctx.writer.approvalRequest({
           requestId,
+          ...(declared?.proposalIdentity ? { proposalId: declared.proposalIdentity(args) } : {}),
           toolName,
           kind,
+          prompt: approvalPrompt({
+            toolName,
+            kind,
+            args,
+            request,
+            workspaceRoot,
+            ...(declared?.proposalIdentity ? { proposalId: declared.proposalIdentity(args) } : {}),
+          }),
           reason,
           paths: request.paths,
           offeredScopes,
@@ -461,6 +601,7 @@ export function createGate(ctx: GateContext) {
           offeredScopes,
           timeoutMs,
         });
+        if (typeof settleApproval === "function") settleApproval(outcome);
 
         if (outcome.decision === "timeout") {
           ctx.writer.approvalTimeout(toolName);
@@ -479,11 +620,17 @@ export function createGate(ctx: GateContext) {
             "You declined this action.",
           ) as unknown as R;
         }
-        // R11.7: record the grant at exactly the scope the user chose.
-        ctx.grants.record(request, outcome.scope);
-
-        // A narrowed approval applies to less than was asked for (UR2.5.8). Applied here, after the
-        // grant and before `execute`, so the write itself never sees the hunks the user untinked.
+        if (
+          declared?.proposalIdentity &&
+          outcome.selection?.proposalId !== declared.proposalIdentity(args)
+        ) {
+          const message = "Review and select the exact proposed changes before applying them.";
+          ctx.writer.toolRefusal(toolName, message);
+          ctx.audit.record(request, { effect: "deny", reason: message }, ctx.runId);
+          return refusal(toolName, "proposal_mismatch", message) as unknown as R;
+        }
+        // A narrowed approval applies to less than was asked for (UR2.5.8), and
+        // cannot grant the full original action to any later call.
         if (outcome.selection !== undefined && declared?.narrow !== undefined) {
           const narrowed = declared.narrow(args, outcome.selection);
           if (narrowed === null) {
@@ -493,11 +640,41 @@ export function createGate(ctx: GateContext) {
             ctx.audit.record(request, { effect: "deny", reason: message }, ctx.runId);
             return refusal(toolName, "empty_selection", message) as unknown as R;
           }
-          args = narrowed;
+          args = captureApprovalInput(narrowed).args;
         }
+        // R11.7: record only a complete approved action and an offered scope.
+        ctx.grants.record(
+          request,
+          declared?.requireHumanApproval === true ||
+            outcome.selection !== undefined ||
+            !offeredScopes.includes(outcome.scope)
+            ? "call"
+            : outcome.scope,
+        );
       }
 
       ctx.audit.record(request, decision, ctx.runId);
+
+      // ── Hooks, over what both gates permitted (P2 item 17) ────────────
+      //
+      // Last, on purpose. A `PreToolUse` hook runs arbitrary shell, so it must not fire for a call
+      // the policy was going to refuse anyway — and it must not fire before the user has approved
+      // the call it is inspecting. A hook's veto is therefore narrower than the gate's: it can only
+      // refuse what was already allowed.
+      if (ctx.hooks !== undefined) {
+        const outcome = await ctx.hooks.preToolUse(toolName);
+        if (outcome.blocked) {
+          const message = outcome.reason ?? "A PreToolUse hook blocked this call.";
+          ctx.writer.toolRefusal(toolName, message);
+          ctx.audit.record(request, { effect: "deny", reason: message }, ctx.runId);
+          return refusal(toolName, "hook_blocked", message) as unknown as R;
+        }
+        const result = await execute(args);
+        // After the result, and not in a `finally`: a call that threw did not complete, and a
+        // formatter told it did would run against a tree the tool never wrote.
+        await ctx.hooks.postToolUse(toolName);
+        return result;
+      }
       return execute(args);
     };
   };
@@ -516,16 +693,15 @@ export function createGrantLedger(): GrantLedger {
   const runGrants = new Set<string>();
   const workspaceGrants = new Set<string>();
 
-  const keyFor = (request: ActionRequest) => `${request.kind}:${request.name}`;
-
   return {
     covers(request) {
-      const key = keyFor(request);
-      return runGrants.has(key) || workspaceGrants.has(key);
+      const key = grantIdentities.get(request);
+      return key !== undefined && (runGrants.has(key) || workspaceGrants.has(key));
     },
     record(request, scope) {
       if (scope === "call") return;
-      const key = keyFor(request);
+      const key = grantIdentities.get(request);
+      if (key === undefined) return;
       if (scope === "run") runGrants.add(key);
       else workspaceGrants.add(key);
     },

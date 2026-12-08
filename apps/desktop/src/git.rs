@@ -19,10 +19,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::workspace::{ensure_within_workspace, WorkspaceState};
+pub(crate) mod github;
+mod workspace_ops;
+use workspace_ops::{GitConflictPreview, GitLocalBranch};
 
 /// Typed git failure (R14.2, R14.4). Serialized as a tagged object so the
 /// frontend can switch on `kind` and route `command-failed.output` to the Logs
@@ -61,6 +66,294 @@ pub struct GitStatus {
     pub conflicts: Vec<GitEntry>,
 }
 
+#[derive(Serialize, Debug)]
+pub struct GitWorkspaceSnapshot {
+    pub workspace_root: String,
+    pub status: GitStatus,
+    pub token: String,
+    pub supported_actions: Vec<String>,
+    pub branches: Vec<GitLocalBranch>,
+    pub operation: Option<String>,
+    pub conflict_files: Vec<GitConflictPreview>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct GitWorkspaceAction {
+    pub workspace_root: String,
+    pub expected_token: String,
+    pub operation: String,
+    pub paths: Vec<String>,
+    pub message: Option<String>,
+    pub branch: Option<String>,
+    pub resolution: Option<String>,
+    pub content: Option<String>,
+}
+
+static CHECKED_GIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn git_snapshot(root: &Path) -> Result<GitWorkspaceSnapshot, GitError> {
+    use std::io::Read;
+    let runner = SystemGitRunner;
+    ensure_repository(&runner, root)?;
+    let raw = runner.run(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
+    let mut status = parse_status(&raw);
+    status.is_repo = true;
+    let mut digest = Sha256::new();
+    digest.update(root.to_string_lossy().as_bytes());
+    digest.update(raw.as_bytes());
+    for args in [
+        &["diff", "--binary", "--no-ext-diff", "--no-textconv"][..],
+        &[
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+        ][..],
+    ] {
+        digest.update(runner.run(root, args)?.as_bytes());
+    }
+    let head = runner.run(root, &["rev-parse", "--verify", "HEAD"]);
+    match head {
+        Ok(value) => digest.update(value.as_bytes()),
+        Err(GitError::CommandFailed { .. }) => digest.update(b"unborn"),
+        Err(error) => return Err(error),
+    }
+    for entry in &status.untracked {
+        let path = crate::workspace::ensure_within_root(root, Path::new(&entry.path)).map_err(
+            |output| GitError::CommandFailed {
+                subcommand: "status".into(),
+                output,
+            },
+        )?;
+        let mut file = std::fs::File::open(path).map_err(|error| GitError::CommandFailed {
+            subcommand: "status".into(),
+            output: error.to_string(),
+        })?;
+        let mut chunk = [0u8; 65536];
+        loop {
+            let read = file
+                .read(&mut chunk)
+                .map_err(|error| GitError::CommandFailed {
+                    subcommand: "status".into(),
+                    output: error.to_string(),
+                })?;
+            if read == 0 {
+                break;
+            }
+            digest.update(&chunk[..read]);
+        }
+    }
+    let extras = workspace_ops::extras(root, &status)?;
+    digest.update(extras.identity.as_bytes());
+    let mut supported_actions = ["git.stage", "git.unstage", "git.discard", "git.commit"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if extras.operation.is_none() {
+        supported_actions.extend(["git.branch-create", "git.branch-switch"].map(str::to_string));
+    }
+    if !status.conflicts.is_empty() {
+        supported_actions.push("git.resolve".into());
+    }
+    if extras.operation.as_deref() == Some("merge") {
+        supported_actions.push("git.abort".into());
+    } else if extras.operation.is_some() {
+        supported_actions.retain(|action| action != "git.commit");
+    }
+    Ok(GitWorkspaceSnapshot {
+        workspace_root: root.to_string_lossy().into_owned(),
+        status,
+        token: format!("sha256:{:x}", digest.finalize()),
+        supported_actions,
+        branches: extras.branches,
+        operation: extras.operation,
+        conflict_files: extras.conflicts,
+    })
+}
+
+fn checked_git_root(workspace: &WorkspaceState, expected: &str) -> Result<PathBuf, GitError> {
+    let root = workspace.get().ok_or(GitError::NoWorkspace)?;
+    if std::fs::canonicalize(expected).map_err(|error| GitError::CommandFailed {
+        subcommand: "status".into(),
+        output: error.to_string(),
+    })? != root
+    {
+        return Err(GitError::CommandFailed {
+            subcommand: "status".into(),
+            output: "The workspace changed. Refresh Git before acting.".into(),
+        });
+    }
+    Ok(root)
+}
+
+#[tauri::command]
+pub fn git_workspace_snapshot(
+    workspace: tauri::State<'_, Arc<WorkspaceState>>,
+    workspace_root: String,
+) -> Result<GitWorkspaceSnapshot, GitError> {
+    let _lock = CHECKED_GIT_LOCK
+        .lock()
+        .map_err(|_| GitError::GitUnavailable {
+            detail: "Git action lock failed.".into(),
+        })?;
+    git_snapshot(&checked_git_root(&workspace, &workspace_root)?)
+}
+
+#[tauri::command]
+pub fn git_workspace_action(
+    workspace: tauri::State<'_, Arc<WorkspaceState>>,
+    checkpoints: tauri::State<'_, Arc<zoc_studio_hotpath::checkpoint::CheckpointStore>>,
+    args: GitWorkspaceAction,
+) -> Result<String, GitError> {
+    let _lock = CHECKED_GIT_LOCK
+        .lock()
+        .map_err(|_| GitError::GitUnavailable {
+            detail: "Git action lock failed.".into(),
+        })?;
+    checked_git_action(&workspace, &checkpoints, args)
+}
+
+fn checked_git_action(
+    workspace: &WorkspaceState,
+    checkpoints: &zoc_studio_hotpath::checkpoint::CheckpointStore,
+    args: GitWorkspaceAction,
+) -> Result<String, GitError> {
+    let root = checked_git_root(workspace, &args.workspace_root)?;
+    let root_guard = workspace.root.lock();
+    if root_guard.as_ref() != Some(&root) {
+        return Err(GitError::CommandFailed {
+            subcommand: "git".into(),
+            output: "The workspace changed before the Git action.".into(),
+        });
+    }
+    let _documents = crate::fs_commands::DOCUMENT_IO.lock();
+    let snapshot = git_snapshot(&root)?;
+    let invalid = |output: &str| GitError::CommandFailed {
+        subcommand: "workspace-git".into(),
+        output: output.into(),
+    };
+    if snapshot.token != args.expected_token {
+        return Err(invalid("Git changed after review. Refresh before acting."));
+    }
+    let runner = SystemGitRunner;
+    if ["branch-create", "branch-switch", "resolve", "abort"].contains(&args.operation.as_str()) {
+        return workspace_ops::act(&root, checkpoints, &snapshot, &args);
+    }
+    if args.operation == "commit" {
+        if snapshot.operation.is_some() && snapshot.operation.as_deref() != Some("merge") {
+            return Err(invalid(
+                "Complete this Git operation in your Git client before committing.",
+            ));
+        }
+        if !snapshot.status.conflicts.is_empty() {
+            return Err(invalid("Resolve Git conflicts before committing."));
+        }
+        if snapshot.status.staged.is_empty() && snapshot.operation.as_deref() != Some("merge") {
+            return Err(invalid("Stage files before committing."));
+        }
+        let message = args
+            .message
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| invalid("Enter a commit message."))?;
+        runner.run(&root, &["commit", "-m", message])?;
+        return runner
+            .run(&root, &["rev-parse", "HEAD"])
+            .map(|hash| format!("Committed {}.", hash.trim()));
+    }
+    if args.paths.is_empty() {
+        return Err(invalid("Select files before acting."));
+    }
+    let allowed: Vec<&GitEntry> = match args.operation.as_str() {
+        "stage" => snapshot
+            .status
+            .unstaged
+            .iter()
+            .chain(snapshot.status.untracked.iter())
+            .collect(),
+        "unstage" => snapshot.status.staged.iter().collect(),
+        "discard" => snapshot
+            .status
+            .unstaged
+            .iter()
+            .filter(|entry| entry.x == " ")
+            .collect(),
+        _ => return Err(invalid("Unsupported Git action.")),
+    };
+    if args
+        .paths
+        .iter()
+        .any(|path| !allowed.iter().any(|entry| &entry.path == path))
+    {
+        return Err(invalid(
+            "The selected files are unavailable for this action.",
+        ));
+    }
+    let paths: Vec<String> = args
+        .paths
+        .iter()
+        .map(|path| {
+            crate::workspace::ensure_within_root(&root, Path::new(path))
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|error| invalid(&error))
+        })
+        .collect::<Result<_, _>>()?;
+    let recovery = if args.operation == "discard" {
+        let changes: Vec<_> = args
+            .paths
+            .iter()
+            .map(|path| zoc_studio_hotpath::checkpoint::PlannedChange {
+                path: path.clone(),
+                action: "modify".into(),
+                source_path: None,
+            })
+            .collect();
+        Some(
+            checkpoints
+                .capture(&root, "user-git-discard", "Git discard", None, &changes)
+                .map_err(|error| invalid(&error.to_string()))?
+                .id,
+        )
+    } else {
+        None
+    };
+    let mut command = match args.operation.as_str() {
+        "stage" => vec!["add", "--"],
+        "unstage" => {
+            if runner
+                .run(&root, &["rev-parse", "--verify", "HEAD"])
+                .is_ok()
+            {
+                vec!["restore", "--staged", "--"]
+            } else {
+                vec!["rm", "--cached", "--"]
+            }
+        }
+        "discard" => vec!["restore", "--worktree", "--"],
+        _ => unreachable!(),
+    };
+    command.extend(paths.iter().map(String::as_str));
+    runner.run(&root, &command)?;
+    Ok(format!(
+        "{} completed for {} files.{}",
+        args.operation,
+        paths.len(),
+        recovery
+            .map(|id| format!(" Recovery checkpoint: {id}."))
+            .unwrap_or_default()
+    ))
+}
+
 #[derive(Serialize, Debug, Clone)]
 pub struct GitBranch {
     pub name: String,
@@ -96,32 +389,118 @@ pub(crate) trait GitRunner {
     /// failure. A non-zero exit is reported as [`GitError::CommandFailed`];
     /// the guard translates a failing `rev-parse` into `NotARepository`.
     fn run(&self, root: &Path, args: &[&str]) -> Result<String, GitError>;
+
+    fn add_worktree(
+        &self,
+        root: &Path,
+        branch: &str,
+        path: &str,
+        base: &str,
+    ) -> Result<(), GitError> {
+        self.run(root, &["worktree", "add", "-b", branch, path, base])
+            .map(|_| ())
+    }
 }
 
 /// The production runner: shells out to the user's own `git`.
 pub(crate) struct SystemGitRunner;
 
+pub(crate) const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl SystemGitRunner {
+    fn run_with_timeout(
+        &self,
+        root: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<String, GitError> {
+        self.run_bytes_with_timeout(
+            root,
+            args,
+            timeout,
+            zoc_studio_hotpath::process::OUTPUT_LIMIT_BYTES,
+        )
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub(crate) fn run_bytes(
+        &self,
+        root: &Path,
+        args: &[&str],
+        output_limit: usize,
+    ) -> Result<Vec<u8>, GitError> {
+        self.run_bytes_with_timeout(root, args, GIT_COMMAND_TIMEOUT, output_limit)
+    }
+
+    fn run_bytes_with_timeout(
+        &self,
+        root: &Path,
+        args: &[&str],
+        timeout: Duration,
+        output_limit: usize,
+    ) -> Result<Vec<u8>, GitError> {
+        let mut command = Command::new("git");
+        command.current_dir(root).args(args);
+        captured_git(
+            &mut command,
+            args.first().copied().unwrap_or(""),
+            timeout,
+            output_limit,
+            &[0],
+        )
+    }
+}
+
+pub(crate) fn captured_git(
+    command: &mut Command,
+    subcommand: &str,
+    timeout: Duration,
+    output_limit: usize,
+    accepted: &[i32],
+) -> Result<Vec<u8>, GitError> {
+    let out =
+        zoc_studio_hotpath::process::run_bytes(command, timeout, output_limit).map_err(|e| {
+            GitError::GitUnavailable {
+                detail: format!("git could not start or capture its output: {e}"),
+            }
+        })?;
+    let failure = if out.timed_out {
+        Some(format!(
+                "git {subcommand} exceeded its {} ms deadline; its process tree was stopped. Check repository hooks or retry the operation.",
+                timeout.as_millis(),
+            ))
+    } else if out.stdout_truncated || out.stderr_truncated {
+        Some(format!(
+                "git {subcommand} output exceeded the {} byte per-stream capture limit or could not be captured completely. No partial result was accepted.",
+                output_limit,
+            ))
+    } else if !out.status_code.is_some_and(|code| accepted.contains(&code)) {
+        Some(format!("git {subcommand} failed"))
+    } else {
+        None
+    };
+    if let Some(reason) = failure {
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        let stderr = stderr_text.trim();
+        let output = if stderr.is_empty() {
+            reason
+        } else if !out.timed_out && !out.stdout_truncated && !out.stderr_truncated {
+            stderr.to_owned()
+        } else {
+            format!("{reason}\n{stderr}")
+        };
+        Err(GitError::CommandFailed {
+            subcommand: subcommand.to_string(),
+            output,
+        })
+    } else {
+        Ok(out.stdout)
+    }
+}
+
 impl GitRunner for SystemGitRunner {
     fn run(&self, root: &Path, args: &[&str]) -> Result<String, GitError> {
-        let out = Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .map_err(|e| GitError::GitUnavailable {
-                detail: format!("git is not available on PATH: {e}"),
-            })?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let subcommand = args.first().copied().unwrap_or("").to_string();
-            let output = if stderr.is_empty() {
-                format!("git {subcommand} failed")
-            } else {
-                stderr
-            };
-            Err(GitError::CommandFailed { subcommand, output })
-        }
+        self.run_with_timeout(root, args, GIT_COMMAND_TIMEOUT)
     }
 }
 
@@ -365,24 +744,6 @@ pub fn git_commit(
 }
 
 #[tauri::command]
-pub fn git_checkpoint_commit(
-    workspace: tauri::State<'_, Arc<WorkspaceState>>,
-    message: String,
-) -> Result<String, GitError> {
-    if message.trim().is_empty() {
-        return Err(GitError::CommandFailed {
-            subcommand: "commit".to_string(),
-            output: "commit message is required".to_string(),
-        });
-    }
-    git_guarded(&workspace, &["add", "-A"])?;
-    git_guarded(&workspace, &["commit", "--allow-empty", "-m", &message])?;
-    Ok(git_guarded(&workspace, &["rev-parse", "HEAD"])?
-        .trim()
-        .to_string())
-}
-
-#[tauri::command]
 pub fn git_branches(
     workspace: tauri::State<'_, Arc<WorkspaceState>>,
 ) -> Result<Vec<GitBranch>, GitError> {
@@ -404,28 +765,6 @@ pub fn git_branches(
         });
     }
     Ok(out)
-}
-
-#[tauri::command]
-pub fn git_checkout(
-    workspace: tauri::State<'_, Arc<WorkspaceState>>,
-    branch: String,
-) -> Result<(), GitError> {
-    git_guarded(&workspace, &["checkout", &branch]).map(|_| ())
-}
-
-#[tauri::command]
-pub fn git_create_branch(
-    workspace: tauri::State<'_, Arc<WorkspaceState>>,
-    name: String,
-) -> Result<(), GitError> {
-    if name.trim().is_empty() {
-        return Err(GitError::CommandFailed {
-            subcommand: "checkout".to_string(),
-            output: "branch name is required".to_string(),
-        });
-    }
-    git_guarded(&workspace, &["checkout", "-b", name.trim()]).map(|_| ())
 }
 
 #[tauri::command]
@@ -542,6 +881,132 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checked_git_selects_files_rejects_stale_content_and_preserves_discard_recovery() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let runner = SystemGitRunner;
+        runner.run(&root, &["init"]).unwrap();
+        runner
+            .run(&root, &["config", "user.email", "test@example.com"])
+            .unwrap();
+        runner.run(&root, &["config", "user.name", "Test"]).unwrap();
+        runner
+            .run(&root, &["config", "commit.gpgsign", "false"])
+            .unwrap();
+        std::fs::write(root.join("a.txt"), "original a").unwrap();
+        std::fs::write(root.join("b.txt"), "original b").unwrap();
+        runner.run(&root, &["add", "a.txt", "b.txt"]).unwrap();
+        runner.run(&root, &["commit", "-m", "base"]).unwrap();
+        std::fs::write(root.join("a.txt"), "modified a").unwrap();
+        std::fs::write(root.join("b.txt"), "modified b").unwrap();
+        let workspace = WorkspaceState::default();
+        workspace.set(Some(root.clone()));
+        let checkpoints =
+            zoc_studio_hotpath::checkpoint::CheckpointStore::new(guard.path().join("checkpoints"));
+        let action = |operation: &str, paths: Vec<String>, snapshot: &GitWorkspaceSnapshot| {
+            GitWorkspaceAction {
+                workspace_root: root.to_string_lossy().into_owned(),
+                expected_token: snapshot.token.clone(),
+                operation: operation.into(),
+                paths,
+                message: Some("selected commit".into()),
+                branch: None,
+                resolution: None,
+                content: None,
+            }
+        };
+        let first = git_snapshot(&root).unwrap();
+        checked_git_action(
+            &workspace,
+            &checkpoints,
+            action("stage", vec!["a.txt".into()], &first),
+        )
+        .unwrap();
+        let staged = git_snapshot(&root).unwrap();
+        assert_eq!(staged.status.staged.len(), 1);
+        assert_eq!(staged.status.staged[0].path, "a.txt");
+        std::fs::write(root.join("b.txt"), "a newer edit with the same Git status").unwrap();
+        assert!(checked_git_action(
+            &workspace,
+            &checkpoints,
+            action("stage", vec!["b.txt".into()], &staged)
+        )
+        .is_err());
+        let fresh = git_snapshot(&root).unwrap();
+        checked_git_action(&workspace, &checkpoints, action("commit", vec![], &fresh)).unwrap();
+        assert_eq!(
+            runner.run(&root, &["show", "HEAD:a.txt"]).unwrap(),
+            "modified a"
+        );
+        assert_eq!(
+            runner.run(&root, &["show", "HEAD:b.txt"]).unwrap(),
+            "original b"
+        );
+        let fresh = git_snapshot(&root).unwrap();
+        checked_git_action(
+            &workspace,
+            &checkpoints,
+            action("discard", vec!["b.txt".into()], &fresh),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "original b"
+        );
+        let recovery = checkpoints.list(&root).unwrap().remove(0);
+        let preview = checkpoints.preview(&recovery.id, &root).unwrap();
+        checkpoints
+            .rollback_checked(&recovery.id, &root, &preview.token)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "a newer edit with the same Git status"
+        );
+        workspace.set(Some(guard.path().to_path_buf()));
+        assert!(checked_git_action(
+            &workspace,
+            &checkpoints,
+            action("stage", vec!["b.txt".into()], &fresh)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn checked_git_can_unstage_before_the_first_commit() {
+        let guard = tempfile::tempdir().unwrap();
+        let runner = SystemGitRunner;
+        runner.run(guard.path(), &["init"]).unwrap();
+        std::fs::write(guard.path().join("new.txt"), "new file").unwrap();
+        runner.run(guard.path(), &["add", "new.txt"]).unwrap();
+        let workspace = WorkspaceState::default();
+        workspace.set(Some(guard.path().to_path_buf()));
+        let snapshot = git_snapshot(guard.path()).unwrap();
+        let checkpoints =
+            zoc_studio_hotpath::checkpoint::CheckpointStore::new(guard.path().join("store"));
+        checked_git_action(
+            &workspace,
+            &checkpoints,
+            GitWorkspaceAction {
+                workspace_root: guard.path().to_string_lossy().into_owned(),
+                expected_token: snapshot.token,
+                operation: "unstage".into(),
+                paths: vec!["new.txt".into()],
+                message: None,
+                branch: None,
+                resolution: None,
+                content: None,
+            },
+        )
+        .unwrap();
+        assert!(git_snapshot(guard.path()).unwrap().status.staged.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(guard.path().join("new.txt")).unwrap(),
+            "new file"
+        );
+    }
+
+    #[test]
     fn parses_branch_with_upstream_and_tracking() {
         let mut s = GitStatus::default();
         parse_branch_header("## main...origin/main [ahead 2, behind 1]", &mut s);
@@ -607,6 +1072,154 @@ mod tests {
         // The original-path record must not be mis-parsed as its own entry.
         assert_eq!(s.unstaged.len(), 1);
         assert_eq!(s.unstaged[0].path, "other.ts");
+    }
+}
+
+// Feature: zoc-agent-chat-rebuild — real Git fixtures, without a runtime socket or external repo.
+#[cfg(all(test, unix))]
+mod bounded_runner_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    fn repository() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let runner = SystemGitRunner;
+        for args in [
+            &["init"][..],
+            &["config", "user.name", "Test"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            runner.run(root.path(), args).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn bounded_git_keeps_stdout_and_nonzero_stderr_diagnostics() {
+        let root = repository();
+        let runner = SystemGitRunner;
+        assert_eq!(
+            runner
+                .run(
+                    root.path(),
+                    &[
+                        "-c",
+                        "alias.receipt=!printf stdout; printf warning >&2",
+                        "receipt"
+                    ],
+                )
+                .unwrap(),
+            "stdout",
+        );
+        assert_eq!(
+            runner.run(
+                root.path(),
+                &[
+                    "-c",
+                    "alias.receipt=!printf diagnostic >&2; exit 7",
+                    "receipt"
+                ],
+            ),
+            Err(GitError::CommandFailed {
+                subcommand: "-c".into(),
+                output: "diagnostic".into(),
+            }),
+        );
+    }
+
+    #[test]
+    fn bounded_git_rejects_partial_success_and_caps_failure_diagnostics() {
+        let root = repository();
+        let runner = SystemGitRunner;
+        for script in [
+            "alias.noisy=!head -c 2097152 /dev/zero",
+            "alias.noisy=!head -c 2097152 /dev/zero >&2; exit 7",
+        ] {
+            let error = runner
+                .run(root.path(), &["-c", script, "noisy"])
+                .unwrap_err();
+            let GitError::CommandFailed { output, .. } = error else {
+                panic!("expected a typed capture-limit failure")
+            };
+            assert!(output.contains("capture limit"));
+            assert!(output.len() <= zoc_studio_hotpath::process::OUTPUT_LIMIT_BYTES + 512);
+        }
+    }
+
+    #[test]
+    fn bounded_git_refuses_a_snapshot_token_from_an_oversized_diff() {
+        let root = repository();
+        std::fs::write(root.path().join("tracked.txt"), "original\n").unwrap();
+        SystemGitRunner
+            .run(root.path(), &["add", "tracked.txt"])
+            .unwrap();
+        SystemGitRunner
+            .run(root.path(), &["commit", "-m", "base"])
+            .unwrap();
+        std::fs::write(
+            root.path().join("tracked.txt"),
+            vec![b'a'; zoc_studio_hotpath::process::OUTPUT_LIMIT_BYTES + 128],
+        )
+        .unwrap();
+        assert!(matches!(
+            git_snapshot(root.path()),
+            Err(GitError::CommandFailed { subcommand, output })
+                if subcommand == "diff" && output.contains("capture limit"),
+        ));
+    }
+
+    #[test]
+    fn bounded_git_deadline_stops_a_hanging_commit_hook_and_its_descendants() {
+        let root = repository();
+        let hook = root.path().join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nprintf 'hook is waiting' >&2\n(sleep 1; printf escaped > late-marker) &\nwait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(root.path().join("tracked.txt"), "original\n").unwrap();
+        SystemGitRunner
+            .run(root.path(), &["add", "tracked.txt"])
+            .unwrap();
+        let started = Instant::now();
+        let error = SystemGitRunner
+            .run_with_timeout(
+                root.path(),
+                &["commit", "-m", "blocked"],
+                Duration::from_millis(100),
+            )
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(
+            error,
+            GitError::CommandFailed { subcommand, output }
+                if subcommand == "commit" && output.contains("deadline") && output.contains("hook is waiting"),
+        ));
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!root.path().join("late-marker").exists());
+    }
+
+    #[test]
+    fn bounded_git_preserves_binary_blobs_and_the_existing_large_text_review_limit() {
+        let root = repository();
+        let bytes = [vec![b'a'; 1_500_000], vec![0, 255, 254]].concat();
+        std::fs::write(root.path().join("blob.bin"), &bytes).unwrap();
+        let oid = SystemGitRunner
+            .run(root.path(), &["hash-object", "-w", "blob.bin"])
+            .unwrap();
+        assert_eq!(
+            SystemGitRunner
+                .run_bytes(root.path(), &["cat-file", "blob", oid.trim()], 2_000_000)
+                .unwrap(),
+            bytes,
+        );
+        assert!(matches!(
+            SystemGitRunner.run_bytes(root.path(), &["cat-file", "blob", oid.trim()], 100),
+            Err(GitError::CommandFailed { output, .. }) if output.contains("capture limit"),
+        ));
     }
 }
 

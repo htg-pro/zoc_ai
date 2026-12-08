@@ -17,4 +17,4 @@ serde_json = { workspace = true }
 # Pinned to an exact version for deterministic, reproducible hardware probing.
 # Only the `system` feature is enabled (memory introspection); disk/network/
 # component/process probing is excluded to keep the probe fast and focused.
-sysinfo = { version = "=0.33.1", default-features = false, features = ["system"] }
+sysinfo = { version = "=0.33.1", default-features = false, features = ["system", "disk"] }

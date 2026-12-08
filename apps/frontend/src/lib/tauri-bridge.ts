@@ -47,8 +47,25 @@ export interface LlamaCppStatus {
   host: string | null;
   port: number | null;
   base_url: string | null;
+  inference_verified?: boolean;
   loaded_model_id: string | null;
+  /** Trusted per-model readiness; a secondary resident must use its own endpoint. */
+  resident_models?: Array<{
+    model_id: string;
+    base_url: string | null;
+    state: "stopped" | "starting" | "ready" | "error";
+    running: boolean;
+    inference_verified?: boolean;
+  }>;
   loaded_model_path: string | null;
+  /**
+   * The offload the engine performed — not the count that was requested.
+   *
+   * A `llama-server` built without a GPU backend accepts `-ngl`, warns once, and
+   * keeps every layer in system memory; the supervisor reports `0` for that load
+   * and sets `gpu_offload_unsupported`. Reading this as "what was asked for" is
+   * what let the picker mark a model resident in VRAM while it was in RAM.
+   */
   n_gpu_layers: number | null;
   n_ctx: number | null;
   n_threads: number | null;
@@ -59,6 +76,22 @@ export interface LlamaCppStatus {
   repeat_penalty: number | null;
   max_tokens: number | null;
   flash_attn: boolean | null;
+  /**
+   * This `llama-server` build cannot offload to a GPU at all — it said so on
+   * stderr. Optional for the same reason as `state`: an older shell does not
+   * send it, and `undefined` there means "unknown", not "GPU works".
+   */
+  gpu_offload_unsupported?: boolean;
+  /**
+   * Which binary the last load resolved to, and where it is (R11.3).
+   *
+   * `installed` means the engine the user downloaded through Settings → Runtime; `bundled` is the
+   * `externalBin` shipped with the app; `path` is a dev build's `llama-server`. Optional because a
+   * shell that predates the engine registry does not send it — and because nothing has been resolved
+   * before the first load.
+   */
+  binary_source?: "installed" | "bundled" | "path";
+  binary_path?: string | null;
   /** R3.4 — trailing captured process output, populated on the error state. */
   log_tail?: string[];
   last_error: string | null;
@@ -174,6 +207,7 @@ export interface OfflineStatus {
 
 /** Metadata returned by Desktop_Core's guarded updater check. */
 export interface DesktopUpdate {
+  checkId: string;
   version: string;
   currentVersion: string;
   notes: string | null;
@@ -212,6 +246,8 @@ async function bindings(): Promise<TauriBindings | null> {
 export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in (window as object);
 }
+
+export const FIXED_BROWSER_WORKSPACE = "The browser uses the workspace selected when its gateway starts.";
 
 export async function minimizeWindow(): Promise<void> {
   if (!isTauri()) return;
@@ -376,6 +412,92 @@ export async function localModelHardwareFit(
   });
 }
 
+/** Mirrors Rust `hardware_probe::HardwareProfile` (03-onboarding.md §3.2). */
+export interface HardwareProfile {
+  gpu_memory_gb: number | null;
+  system_memory_gb: number | null;
+  available_memory_gb: number | null;
+  /* Added to `crates/hardware-probe` because onboarding §3.2 promises "ZOC picked a runtime that matches
+   * your GPU" and the probe could not answer which GPU: it returned a VRAM byte count and nothing else, so
+   * the step recommended CUDA on every machine including an AMD one. All three GPU fields describe the same
+   * DRM card the VRAM figure came from. */
+  /** `"nvidia"`, `"amd"`, `"intel"`, or the raw PCI vendor id when unrecognised. */
+  gpu_vendor: string | null;
+  /** The bound kernel driver — `amdgpu`, `nvidia`, `i915`. Stronger than the vendor: `nouveau` is not CUDA. */
+  gpu_driver: string | null;
+  gpu_count: number | null;
+  /**
+   * Every DRM card the probe read, in `card0..cardN` order — the same order llama.cpp enumerates
+   * devices in.
+   *
+   * The three scalar fields above describe *one* card, the largest. This is the list they were
+   * collapsed from, and it exists because the collapse hides the card that breaks loads: a machine
+   * with a 512 MB integrated GPU beside a 12 GB discrete one reports 12 GB and says nothing about the
+   * small one, while `llama-server` enumerates both and offloads to both unless told otherwise.
+   *
+   * Empty outside Linux and on a machine with no readable DRM card, which is the same thing
+   * `gpu_count: null` says — a `[]` here is not "no GPU", it is "nothing was read".
+   */
+  gpus: GpuCard[];
+  cpu_model: string | null;
+  cpu_threads: number | null;
+  cpu_cores: number | null;
+}
+
+/** One DRM card, mirroring `hardware-probe`'s `GpuCard`. */
+export interface GpuCard {
+  /** The `N` in `cardN`, which is also the PCI order llama.cpp enumerates devices in. */
+  index: number;
+  vendor: string | null;
+  driver: string | null;
+  /**
+   * `null` when the driver publishes no `mem_info_vram_total` node — normal for `i915`/`xe` and the
+   * proprietary NVIDIA driver, so it means "not readable", never "no memory".
+   */
+  memory_gb: number | null;
+}
+
+/**
+ * The machine's own figures, with no model in hand (§3.2's `probe_hardware`).
+ *
+ * `null` outside the desktop shell, and every field independently nullable inside
+ * it, for the reason `localModelHardwareFit` gives: the probe's own convention is
+ * that a missing reading is `None`, never `0.0`, so "no GPU" and "an undetectable
+ * GPU" stay distinguishable all the way to the tile that renders `—`.
+ */
+export async function probeHardware(): Promise<HardwareProfile | null> {
+  return callOrNull<HardwareProfile>("probe_hardware");
+}
+
+/** One preflight row (P3 item 18's `Check`). */
+export interface PreflightCheck {
+  id: string;
+  name: string;
+  outcome: "pass" | "warn" | "fail";
+  /** What was found, in one sentence. */
+  detail: string;
+  /** What to do about it, when there is something. */
+  remedy: string | null;
+}
+
+/** What Desktop_Core checked before the app claimed to be ready. */
+export interface PreflightReport {
+  /** False while any check failed. The shell states this rather than deciding it. */
+  ready: boolean;
+  checks: PreflightCheck[];
+  at: string;
+}
+
+/**
+ * Re-run the startup preflight: engine, loopback, data directory, disk, memory (P3 item 18).
+ *
+ * `null` outside the desktop shell, like every other probe here — a browser preview has no engine to
+ * resolve and no home directory to write, so an invented report would be worse than none.
+ */
+export async function preflight(): Promise<PreflightReport | null> {
+  return callOrNull<PreflightReport>("preflight");
+}
+
 // ── Web (non-Tauri) HTTP helpers ──────────────────────────────────────────
 // These are used when running in a plain browser (Replit preview) instead of
 // the Tauri desktop shell.  All paths passed from the store are the absolute
@@ -391,7 +513,7 @@ async function webFsGet<T>(
     const url = `${endpoint}${qs ? "?" + qs : ""}`;
     const res = await fetch(url);
     if (!res.ok) return null;
-    return res.json() as Promise<T>;
+    return (await res.json()) as T;
   } catch {
     return null;
   }
@@ -416,11 +538,13 @@ export async function fsListDir(root: string, depth?: number): Promise<FileNode[
   if (!isTauri()) {
     const tree = await webFsGet<FileNode[]>("/api/fs/list", {
       path: root,
-      depth: String(depth ?? 4),
+      // The local browser gateway bounds recursive listings to six levels.
+      depth: String(Math.min(depth ?? 4, 6)),
     });
-    return tree ?? [];
+    if (!Array.isArray(tree)) throw new Error("The browser gateway could not list this folder.");
+    return tree;
   }
-  return (await callOrNull<FileNode[]>("fs_list_dir", { root, depth })) ?? [];
+  return callOrThrow<FileNode[]>("fs_list_dir", { root, depth });
 }
 
 export async function fsReadText(path: string): Promise<string | null> {
@@ -429,6 +553,61 @@ export async function fsReadText(path: string): Promise<string | null> {
     return data?.content ?? null;
   }
   return callOrNull<string>("fs_read_text", { path });
+}
+
+/** A native, content-addressed UTF-8 document snapshot for the human editor. */
+export interface WorkspaceDocument {
+  path: string;
+  content: string;
+  hash: string;
+}
+
+export type WorkspaceDocumentSaveResult =
+  | { status: "saved"; document: WorkspaceDocument }
+  | { status: "conflict"; document: WorkspaceDocument | null };
+
+export interface ExecutionSandboxStatus {
+  supported: boolean;
+  backend: "bubblewrap" | null;
+  reason: string | null;
+  filesystem_isolated: boolean;
+  network_isolated: boolean;
+}
+
+export async function executionSandboxStatus(refresh = false): Promise<ExecutionSandboxStatus> {
+  return callOrThrow<ExecutionSandboxStatus>("execution_sandbox_status", { refresh });
+}
+
+export async function workspaceReadDocument(
+  path: string,
+  expectedWorkspaceRoot: string,
+): Promise<WorkspaceDocument> {
+  if (!isTauri()) {
+    const workspace = await webFsGet<{ root: string }>("/api/workspace");
+    if (workspace?.root !== expectedWorkspaceRoot) throw new Error(FIXED_BROWSER_WORKSPACE);
+    const content = await fsReadText(path);
+    if (content === null) throw new Error("The browser gateway could not read this file.");
+    const bytes = new TextEncoder().encode(content);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return { path, content, hash };
+  }
+  return callOrThrow<WorkspaceDocument>("workspace_read_document", { path, expectedWorkspaceRoot });
+}
+
+export async function workspaceSaveDocument(
+  path: string,
+  content: string,
+  expectedHash: string,
+  expectedWorkspaceRoot: string,
+): Promise<WorkspaceDocumentSaveResult> {
+  if (!isTauri()) throw new Error("Open Zoc Studio on desktop to edit and save this file.");
+  return callOrThrow<WorkspaceDocumentSaveResult>("workspace_save_document", {
+    path,
+    content,
+    expectedHash,
+    expectedWorkspaceRoot,
+  });
 }
 
 export async function fsWriteText(path: string, content: string): Promise<boolean> {
@@ -502,7 +681,10 @@ export async function fsMove(from: string, to: string): Promise<string> {
 
 export async function fsDelete(path: string): Promise<void> {
   if (!isTauri()) {
-    await fetch(`/api/fs/delete?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+    const response = await fetch(`/api/fs/delete?path=${encodeURIComponent(path)}`, {
+      method: "DELETE",
+    });
+    if (!response.ok) throw new Error(`Failed to delete: ${path}`);
     return;
   }
   await callOrThrow<void>("fs_delete", { path });
@@ -541,6 +723,7 @@ export interface SearchOptions {
 export interface SearchLineMatch {
   line: number;
   column: number;
+  end_column?: number;
   start: number;
   end: number;
   text: string;
@@ -585,16 +768,40 @@ export interface ReplaceSummary {
   total_replacements: number;
 }
 
-export async function fsSearch(options: SearchOptions): Promise<SearchResults | null> {
-  return callOrNull<SearchResults>("fs_search", { options });
+export async function fsSearch(
+  options: SearchOptions,
+  workspaceRoot?: string,
+): Promise<SearchResults | null> {
+  return callOrNull<SearchResults>("fs_search", { options, workspaceRoot });
+}
+export async function fsSearchPaths(
+  options: SearchOptions,
+  workspaceRoot: string,
+): Promise<{ workspace_root: string; files: string[]; truncated: boolean }> {
+  return callOrThrow("fs_search_paths", { options, workspaceRoot });
+}
+export type { WorkspaceReplacePreview, WorkspaceReplaceReceipt } from "@zoc-studio/shared-types";
+export async function workspaceReplacePreview(
+  options: ReplaceOptions,
+  workspaceRoot: string,
+): Promise<import("@zoc-studio/shared-types").WorkspaceReplacePreview> {
+  return callOrThrow("workspace_replace_preview", { options, workspaceRoot });
+}
+export async function workspaceReplaceApply(args: {
+  workspace_root: string;
+  proposal_id: string;
+  options: ReplaceOptions;
+  match_ids: string[];
+}): Promise<import("@zoc-studio/shared-types").WorkspaceReplaceReceipt> {
+  return callOrThrow("workspace_replace_apply", { args });
 }
 
-export async function fsReplacePreview(options: ReplaceOptions): Promise<FileReplace[] | null> {
-  return callOrNull<FileReplace[]>("fs_replace_preview", { options });
+export async function fsReplacePreview(_options: ReplaceOptions): Promise<FileReplace[] | null> {
+  throw new Error("Use workspace Search to preview exact replacements before applying.");
 }
 
-export async function fsReplaceApply(options: ReplaceOptions): Promise<ReplaceSummary> {
-  return callOrThrow<ReplaceSummary>("fs_replace_apply", { options });
+export async function fsReplaceApply(_options: ReplaceOptions): Promise<ReplaceSummary> {
+  throw new Error("Use workspace Search to apply selected matches from a verified preview.");
 }
 
 // ── Source control (Phase 4) ──────────────────────────────────────────────
@@ -643,6 +850,177 @@ export async function gitStatus(): Promise<GitStatus | null> {
   return callOrNull<GitStatus>("git_status", {});
 }
 
+export interface GitWorkspaceSnapshot {
+  workspace_root: string;
+  status: GitStatus;
+  token: string;
+  supported_actions: string[];
+  branches: { name: string; current: boolean; head: string; checked_out: boolean }[];
+  operation: string | null;
+  conflict_files: GitConflictPreview[];
+}
+export interface GitConflictSide {
+  present: boolean;
+  digest: string;
+  text: string | null;
+  mode: string | null;
+  unavailable_reason: string | null;
+}
+export interface GitConflictPreview {
+  path: string;
+  base: GitConflictSide;
+  ours: GitConflictSide;
+  theirs: GitConflictSide;
+  working: GitConflictSide;
+  unavailable_reason: string | null;
+}
+export type GitWorkspaceOperation =
+  | "stage"
+  | "unstage"
+  | "discard"
+  | "commit"
+  | "branch-create"
+  | "branch-switch"
+  | "resolve"
+  | "abort";
+async function gitWorkspaceCommand<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  try {
+    return await callOrThrow<T>(command, args);
+  } catch (cause) {
+    if (
+      typeof cause === "object" &&
+      cause !== null &&
+      "kind" in cause &&
+      cause.kind === "command-failed" &&
+      "subcommand" in cause &&
+      cause.subcommand === "workspace-git" &&
+      "output" in cause &&
+      typeof cause.output === "string"
+    )
+      throw new Error(cause.output);
+    throw cause;
+  }
+}
+export async function gitWorkspaceSnapshot(workspaceRoot: string): Promise<GitWorkspaceSnapshot> {
+  return gitWorkspaceCommand<GitWorkspaceSnapshot>("git_workspace_snapshot", { workspaceRoot });
+}
+export async function gitWorkspaceAction(args: {
+  workspace_root: string;
+  expected_token: string;
+  operation: GitWorkspaceOperation;
+  paths: string[];
+  message?: string;
+  branch?: string;
+  resolution?: "ours" | "theirs" | "manual";
+  content?: string;
+}): Promise<string> {
+  return gitWorkspaceCommand<string>("git_workspace_action", { args });
+}
+
+export interface NativeCheckpoint {
+  id: string;
+  run_id: string;
+  plan_id: string;
+  created_at_ms: number;
+  root: string;
+  changes: { path: string; action: string; source_path?: string | null }[];
+}
+export interface NativeCheckpointPreview {
+  checkpoint: NativeCheckpoint;
+  token: string;
+  paths: {
+    path: string;
+    current_digest: string;
+    restored_digest: string;
+    current_text?: string | null;
+    restored_text?: string | null;
+  }[];
+}
+export async function workspaceCheckpoints(workspaceRoot: string): Promise<NativeCheckpoint[]> {
+  return callOrThrow<NativeCheckpoint[]>("workspace_checkpoints", { workspaceRoot });
+}
+export async function workspaceCheckpointPreview(
+  workspaceRoot: string,
+  checkpointId: string,
+): Promise<NativeCheckpointPreview> {
+  return callOrThrow<NativeCheckpointPreview>("workspace_checkpoint_preview", {
+    workspaceRoot,
+    checkpointId,
+  });
+}
+export async function workspaceRollback(
+  workspaceRoot: string,
+  preview: NativeCheckpointPreview,
+): Promise<{ checkpoint_id: string; restored_files: number; restored_paths: number }> {
+  return callOrThrow("workspace_rollback", {
+    args: {
+      checkpoint_id: preview.checkpoint.id,
+      workspace_root: workspaceRoot,
+      preview_token: preview.token,
+    },
+  });
+}
+
+export interface WorktreeReviewPreview {
+  workspace_root: string;
+  run_id: string;
+  proposal_id: string;
+  files: {
+    path: string;
+    action: "create" | "modify" | "delete";
+    base_digest: string;
+    main_digest: string;
+    worktree_digest: string;
+    unavailable_reason: string | null;
+    hunks: { id: string; patch: string }[];
+  }[];
+}
+export interface WorktreeReviewReceipt {
+  proposal_id: string;
+  checkpoint_id: string;
+  applied_paths: string[];
+}
+async function worktreeReviewCommand<T>(
+  command: string,
+  args: Record<string, unknown>,
+): Promise<T> {
+  try {
+    return await callOrThrow<T>(command, args);
+  } catch (cause) {
+    if (
+      typeof cause === "object" &&
+      cause !== null &&
+      "kind" in cause &&
+      cause.kind === "command-failed" &&
+      "subcommand" in cause &&
+      cause.subcommand === "worktree-review" &&
+      "output" in cause &&
+      typeof cause.output === "string"
+    )
+      throw new Error(cause.output);
+    throw cause;
+  }
+}
+export async function worktreeReviewPreview(
+  workspaceRoot: string,
+  runId: string,
+): Promise<WorktreeReviewPreview> {
+  return worktreeReviewCommand("worktree_review_preview", { workspaceRoot, runId });
+}
+export async function worktreeReviewApply(
+  preview: WorktreeReviewPreview,
+  hunkIds: string[],
+): Promise<WorktreeReviewReceipt> {
+  return worktreeReviewCommand("worktree_review_apply", {
+    args: {
+      workspace_root: preview.workspace_root,
+      run_id: preview.run_id,
+      proposal_id: preview.proposal_id,
+      hunk_ids: hunkIds,
+    },
+  });
+}
+
 export async function gitDiff(path: string, staged: boolean): Promise<string> {
   return (await callOrNull<string>("git_diff", { path, staged })) ?? "";
 }
@@ -663,20 +1041,24 @@ export async function gitCommit(message: string): Promise<string> {
   return callOrThrow<string>("git_commit", { message });
 }
 
-export async function gitCheckpointCommit(message: string): Promise<string> {
-  return callOrThrow<string>("git_checkpoint_commit", { message });
+export async function gitCheckpointCommit(_message: string): Promise<string> {
+  throw new Error(
+    "Use filesystem checkpoints for recovery and the Git panel for reviewed commits.",
+  );
 }
 
 export async function gitBranches(): Promise<GitBranchInfo[]> {
   return (await callOrNull<GitBranchInfo[]>("git_branches", {})) ?? [];
 }
 
-export async function gitCheckout(branch: string): Promise<void> {
-  await callOrThrow<void>("git_checkout", { branch });
+export async function gitCheckout(_branch: string): Promise<void> {
+  throw new Error("Refresh the Git panel and confirm a local branch switch.");
 }
 
-export async function gitCreateBranch(name: string): Promise<void> {
-  await callOrThrow<void>("git_create_branch", { name });
+export async function gitCreateBranch(_name: string): Promise<void> {
+  throw new Error(
+    "Refresh the Git panel and create a local branch from the reviewed current commit.",
+  );
 }
 
 export async function gitPull(): Promise<string> {
@@ -723,18 +1105,18 @@ export type MergeOutcome =
   | { outcome: "staged"; paths: string[] }
   | { outcome: "conflicts"; paths: string[] };
 
-/**
- * `callOrThrow`, because "" is a *legitimate* answer here — an isolated Run that changed nothing —
- * and swallowing the failure would render a failed read as that, in front of a Merge back control
- * (UR9.3). The review names the rejection instead and still offers keep and abandon.
- */
-export async function worktreeDiff(runId: string): Promise<string> {
-  return callOrThrow<string>("worktree_diff", { runId });
+/** Retained compatibility error: previews must remain read-only and include reviewed hashes. */
+export async function worktreeDiff(_runId: string): Promise<string> {
+  throw new Error(
+    "Use Review isolated edits for main workspace to inspect immutable selected hunks.",
+  );
 }
 
-/** `callOrThrow`, because a merge that silently did nothing is the worst answer here. */
-export async function worktreeMerge(runId: string): Promise<MergeOutcome> {
-  return callOrThrow<MergeOutcome>("worktree_merge", { runId });
+/** Retained compatibility error: broad merge is unavailable at the native boundary. */
+export async function worktreeMerge(_runId: string): Promise<MergeOutcome> {
+  throw new Error(
+    "Review isolated edits, select hunks, and confirm main application before applying.",
+  );
 }
 
 export async function worktreeRemove(runId: string): Promise<void> {
@@ -750,8 +1132,20 @@ export interface CheckResult {
   code: number;
 }
 
-export async function runCheck(kind: string, cwd?: string): Promise<CheckResult | null> {
-  return callOrNull<CheckResult>("run_check", { kind, cwd });
+export async function runCheck(
+  kind: string,
+  cwd?: string,
+  expectedWorkspaceRoot: string | null = cwd ?? null,
+): Promise<CheckResult | null> {
+  if (!isTauri()) return null;
+  const desktop = await bindings();
+  if (!desktop) return null;
+  if (!expectedWorkspaceRoot) throw new Error("Open a workspace before running checks.");
+  const { getTrustConfig } = await import("./trust");
+  if (getTrustConfig(expectedWorkspaceRoot).trust !== "trusted") {
+    throw new Error("Trust this workspace in Settings → Permissions to run its project checkers.");
+  }
+  return desktop.invoke<CheckResult>("run_check", { kind, cwd, expectedWorkspaceRoot });
 }
 
 export interface TaskRunResult {
@@ -835,9 +1229,39 @@ export async function pickGgufFile(defaultPath?: string | null): Promise<string 
   }
 }
 
+/**
+ * Open the native OS file picker for composer attachments, defaulted to the
+ * workspace folder. Returns absolute paths, or `[]` if the user cancelled / the
+ * dialog plugin is unavailable (browser preview).
+ *
+ * Multi-select, because §2.2's composer draws a row of attachment chips and the
+ * Gateway's `context_files` is a list. Unfiltered: the agent reads source,
+ * config, logs and notes alike, and an extension allowlist here would just be a
+ * second, staler copy of what `_safe_file_path` already decides on the server.
+ */
+export async function pickWorkspaceFiles(defaultPath?: string | null): Promise<string[]> {
+  try {
+    const dialog = await import("@tauri-apps/plugin-dialog");
+    const selected = await dialog.open({
+      directory: false,
+      multiple: true,
+      title: "Attach files to this session",
+      ...(defaultPath ? { defaultPath } : {}),
+    });
+    if (Array.isArray(selected)) return selected;
+    return typeof selected === "string" ? [selected] : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Push the active workspace root into the Rust supervisor so FS / patch
  *  commands have an authoritative scope to validate against. */
 export async function setWorkspaceRoot(root: string | null): Promise<boolean> {
+  if (!isTauri()) {
+    const workspace = await webFsGet<{ root: string }>("/api/workspace");
+    return workspace != null && root === workspace.root;
+  }
   const b = await bindings();
   if (!b) return false;
   try {
@@ -852,31 +1276,23 @@ export async function setWorkspaceRoot(root: string | null): Promise<boolean> {
  *  rejection (mismatch, outside workspace) so the caller can surface the
  *  error to the user instead of silently swallowing a failed accept. */
 export async function applyPatch(
-  workspaceRoot: string,
-  filePath: string,
-  unifiedDiff: string,
+  _workspaceRoot: string,
+  _filePath: string,
+  _unifiedDiff: string,
 ): Promise<ApplyPatchResult | null> {
-  const b = await bindings();
-  if (!b) return null;
-  return b.invoke<ApplyPatchResult>("apply_patch", {
-    args: {
-      workspace_root: workspaceRoot,
-      file_path: filePath,
-      unified_diff: unifiedDiff,
-    },
-  });
+  throw new Error(
+    "Review the current proposal and apply its selected hunks from the Review panel.",
+  );
 }
 
 /** Stage and commit a set of workspace operations atomically in Rust. */
 export async function applyTransaction(
-  workspaceRoot: string,
-  ops: TransactionOperation[],
+  _workspaceRoot: string,
+  _ops: TransactionOperation[],
 ): Promise<ApplyTransactionResult | null> {
-  const b = await bindings();
-  if (!b) return null;
-  return b.invoke<ApplyTransactionResult>("apply_transaction", {
-    args: { workspace_root: workspaceRoot, ops },
-  });
+  throw new Error(
+    "Review the current proposal and apply its selected hunks from the Review panel.",
+  );
 }
 
 /**
@@ -928,28 +1344,67 @@ export async function offlineSet(enabled: boolean): Promise<OfflineStatus> {
 }
 
 /** Ask Desktop_Core's central gate whether this exact destination is currently allowed. */
-export async function networkCheck(url: string): Promise<boolean> {
+export async function networkCheck(url: string, cloudInference = false): Promise<boolean> {
   const b = await bindings();
-  if (!b) return true;
+  if (!b) return !cloudInference;
   try {
-    await b.invoke<void>("network_check", { url });
+    await b.invoke<void>("network_check", { url, ...(cloudInference ? { cloudInference } : {}) });
     return true;
   } catch {
     return false;
   }
 }
 
+export type DesktopUpdateRecovery =
+  | { kind: "busy" }
+  | { kind: "downloadInterrupted"; version: string }
+  | { kind: "reviewRequired"; id: string; version: string }
+  | { kind: "restartRequired"; version: string }
+  | { kind: "installed"; version: string };
+
+export interface DesktopUpdaterStatus {
+  available: boolean;
+  reason: string | null;
+  recovery: DesktopUpdateRecovery | null;
+  qualification?: boolean;
+}
+
+/** Inspect release qualification before offering an update check or install. */
+export async function updaterStatus(): Promise<DesktopUpdaterStatus> {
+  return (
+    (await callOrNull<DesktopUpdaterStatus>("updater_status")) ?? {
+      available: false,
+      reason: "Application updates are unavailable in this environment.",
+      recovery: null,
+    }
+  );
+}
+
 /** Check for an update through the Rust-owned, NetGuard-protected updater. */
 export async function updaterCheck(): Promise<DesktopUpdate | null> {
-  return callOrNull<DesktopUpdate>("updater_check");
+  return callOrThrow<DesktopUpdate | null>("updater_check");
 }
 
 /** Download and install the pending update through the same Rust boundary. */
-export async function updaterInstall(): Promise<void> {
-  return callOrThrow<void>("updater_install");
+export async function updaterInstall(checkId: string): Promise<void> {
+  return callOrThrow<void>("updater_install", { checkId });
+}
+
+/** Record that the user checked the uncertain outcome in their package manager. */
+export async function updaterAcknowledgeRecovery(id: string): Promise<void> {
+  return callOrThrow<void>("updater_acknowledge_recovery", { id });
 }
 
 export async function desktopConfigGet(): Promise<DesktopConfig> {
+  if (!isTauri()) {
+    const workspace = await webFsGet<{ root: string }>("/api/workspace");
+    return {
+      workspace_root: workspace?.root ?? null,
+      first_run_done: workspace != null,
+      telemetry_opt_in: false,
+      legacy_imported: false,
+    };
+  }
   return (
     (await callOrNull<DesktopConfig>("desktop_config_get")) ?? {
       workspace_root: null,
@@ -1074,6 +1529,35 @@ export async function telemetryClear(): Promise<void> {
   await callOrNull<void>("telemetry_clear");
 }
 
+// ── Response feedback (02-main-screens.md §2.6) ────────────────────────────
+// Not telemetry, and deliberately not next to it: a rating is something the user
+// wrote about their own run, so it is never uploaded and never gated on
+// `telemetry_opt_in`. Rust owns the path (`~/.zoc-studio/feedback.jsonl`) and
+// serializes the line, which is what makes "nothing leaves this machine" and
+// "one record per rating" properties of the command rather than of the caller.
+
+/** Mirrors Rust `workspace::FeedbackEntry`. `sessionId` is absent — nothing produces one. */
+export interface FeedbackEntry {
+  runId: string;
+  /** The run's model, when it recorded one. */
+  model?: string | null;
+  verdict: "up" | "down";
+  reasons: readonly string[];
+  note?: string | null;
+}
+
+/**
+ * Append one rating and return the file it landed in, or `null` if the write was refused.
+ *
+ * `callOrThrow` rather than `callOrNull`, then caught by the caller: a rating that silently
+ * vanished would still show the user "Thanks — saved", which is the one outcome §2.6's
+ * confirmation line must not be able to lie about. The message comes back from Rust's own
+ * validation, so a refusal says which cap it hit.
+ */
+export async function agentFeedbackAppend(entry: FeedbackEntry): Promise<string> {
+  return callOrThrow<string>("agent_feedback_append", { entry });
+}
+
 // ── Read-only LAN session sharing (§10.1) ─────────────────────────────────
 
 /** Mirrors Rust `share::ShareInfo`. */
@@ -1136,9 +1620,10 @@ export async function onAgentStatus(cb: (ev: AgentStatus) => void): Promise<() =
 }
 
 /**
- * Ask the desktop shell to spawn `llama-server` with the given `.gguf` weights
- * loaded into VRAM. Resolves when `/health` returns 200, rejects on validation
- * or startup failure. Any previously-running `llama-server` is killed first.
+ * Ask the desktop shell to spawn `llama-server` with the given `.gguf` weights.
+ * `nGpuLayers` controls CPU-only (`0`), hybrid (`1..98`), or GPU-first (`99`)
+ * placement. Resolves when `/health` returns 200, rejects on validation or
+ * startup failure. Any previously-running `llama-server` is killed first.
  *
  * Browser preview (no Tauri runtime) returns a synthetic offline status so
  * the picker can fall back to a "desktop only" message instead of throwing.
@@ -1159,6 +1644,19 @@ export async function llamacppLoad(
   host?: string,
   port?: number,
   readinessDeadlineSecs?: number,
+  /** Comma-separated `--list-devices` names to offload to; absent = every device llama.cpp finds. */
+  devices?: string,
+  /** Keep the KV cache in VRAM. Absent = llama.cpp's default of `true`; `false` sends `--no-kv-offload`. */
+  kvOffload?: boolean,
+  /**
+   * Keep the Mixture-of-Experts weights of the first N layers in system RAM (`--n-cpu-moe N`).
+   * Absent or `0` = every expert on the accelerator, which is llama.cpp's default.
+   */
+  nCpuMoe?: number,
+  /** KV cache element type for both halves. Absent = llama.cpp's `f16`. Allowlisted in Rust. */
+  kvCacheType?: string,
+  /** Render the chat template with jinja. Absent = `true`, against llama.cpp's own default. */
+  jinja?: boolean,
 ): Promise<LlamaCppStatus> {
   const b = await bindings();
   if (!b) {
@@ -1230,11 +1728,105 @@ export async function llamacppLoad(
     // R3.10 — the per-model Readiness_Deadline override; the Desktop_Shell
     // falls back to DEFAULT_READINESS_DEADLINE when this is undefined (R3.11).
     readinessDeadlineSecs,
+    devices,
+    kvOffload,
+    nCpuMoe,
+    kvCacheType,
+    jinja,
   });
 }
 
-export async function llamacppUnload(): Promise<LlamaCppStatus | null> {
-  return callOrNull<LlamaCppStatus>("llamacpp_unload");
+/**
+ * What a `.gguf`'s header says about the model — mirrors Rust `gguf::GgufMetadata`.
+ *
+ * Every field is nullable because a GGUF is only required to carry `general.architecture`; a
+ * converter that omitted a count leaves the reading absent rather than having the reader invent one.
+ */
+export interface GgufMetadata {
+  /** `qwen35`, `mellum`, `gemma4` — `general.architecture`. */
+  architecture: string | null;
+  /** Transformer blocks. The honest denominator for a partial-offload fraction. */
+  block_count: number | null;
+  /** Experts per MoE layer. `> 1` is what makes a model MoE; a dense model omits it or carries 0. */
+  expert_count: number | null;
+  /** Experts routed per token — `8` of `64` on Mellum2-12B-A2.5B. */
+  expert_used_count: number | null;
+}
+
+/**
+ * Open or close the webview inspector, returning the state the window was left in.
+ *
+ * Real in a shipped build, not only under `cargo tauri dev`: `open_devtools` is gated on
+ * `debug_assertions` or tauri's `devtools` feature, and the feature is now on. Settings → Developer
+ * drew this switch disabled for a release with a tooltip naming a capability that does not exist.
+ */
+export async function toggleDevtools(open: boolean): Promise<boolean | null> {
+  return callOrNull<boolean>("toggle_devtools", { open });
+}
+
+/** Is the inspector open? Read on mount so the switch starts in the right position. */
+export async function devtoolsOpen(): Promise<boolean | null> {
+  return callOrNull<boolean>("devtools_open");
+}
+
+/** Is this a Mixture-of-Experts model, and so eligible for `--n-cpu-moe`? Mirrors `GgufMetadata::is_moe`. */
+export function isMoeModel(meta: GgufMetadata | null): boolean {
+  return meta !== null && meta.expert_count !== null && meta.expert_count > 1;
+}
+
+/**
+ * Read one model's GGUF header. Local file read, no network.
+ *
+ * `null` outside the desktop shell. Its own command rather than a field on the fit probe: the answer
+ * is a property of the file, asked once per model, not once per layer-count change.
+ */
+export async function ggufMetadata(path: string): Promise<GgufMetadata | null> {
+  return callOrNull<GgufMetadata>("gguf_metadata", { path });
+}
+
+/**
+ * One accelerator the engine that would load next can offload to.
+ *
+ * Mirrors `llama_server.rs`'s `EngineDevice`. Distinct from `HardwareProfile`'s GPU fields, which read
+ * DRM sysfs: those describe the machine, these describe what *this* llama-server build can reach. A
+ * CPU-only build on a two-card machine returns `[]`, which is the answer that says "install a Vulkan
+ * or ROCm build" rather than "you have no GPU".
+ */
+export interface EngineDevice {
+  /** The token `--device` takes — `Vulkan0`, `ROCm1`, `CUDA0`. */
+  name: string;
+  description: string;
+  total_mib: number | null;
+  free_mib: number | null;
+}
+
+/**
+ * Ask the resolved engine what it can offload to.
+ *
+ * Throws rather than returning `null` on failure, and that is deliberate: this shells out to
+ * `llama-server --list-devices`, which can fail for reasons a user must read — a selected build whose
+ * directory was deleted, a Vulkan loader that is not installed, a driver that hangs the probe. Folding
+ * those into "no devices" is the same silence that made a failing load look like a missing feature.
+ * Outside the desktop shell there is nothing to ask, so that case is `null`.
+ */
+export async function llamacppDevices(): Promise<EngineDevice[] | null> {
+  const b = await bindings();
+  if (!b) return null;
+  return b.invoke<EngineDevice[]>("llamacpp_devices");
+}
+
+/**
+ * Stop every resident `llama-server` and give its RAM and VRAM back.
+ *
+ * `callOrThrow`, not `callOrNull`, and that difference is a bug fix. `callOrNull` swallows the rejection
+ * and answers `null`, which every caller here reads as "not in the desktop shell" and answers by drawing
+ * a *stopped* status it invented. So a failed unload reported success while `llama-server` stayed alive
+ * holding 10+ GB of VRAM — the user pressed the button, the UI agreed, and nothing was freed. Freeing
+ * memory is the one operation whose failure must be impossible to miss, so it rejects and the callers
+ * show the reason.
+ */
+export async function llamacppUnload(): Promise<LlamaCppStatus> {
+  return callOrThrow<LlamaCppStatus>("llamacpp_unload");
 }
 
 export async function llamacppStatus(): Promise<LlamaCppStatus | null> {
@@ -1246,6 +1838,153 @@ export async function onLlamaCppStatus(cb: (ev: LlamaCppStatus) => void): Promis
   if (!b) return () => undefined;
   try {
     return await b.listen<LlamaCppStatus>("llamacpp://status", (e) => cb(e.payload));
+  } catch {
+    return () => undefined;
+  }
+}
+
+// ── Engine registry (Settings → Runtime §5.9) ─────────────────────────────
+
+/** Mirrors Rust `engine_registry::EngineBackend`. */
+export type EngineBackend = "cpu" | "vulkan" | "cuda" | "rocm" | "sycl" | "openvino" | "opencl";
+
+/** Mirrors Rust `engine_registry::EngineBuild` — one downloadable llama.cpp release asset. */
+export interface EngineBuild {
+  /** `b10566-vulkan-x64`, derived in Rust from the asset name and safe as a directory component. */
+  id: string;
+  build: string;
+  asset: string;
+  backend: EngineBackend;
+  backend_variant: string | null;
+  os: string;
+  arch: string;
+  size_bytes: number;
+  /**
+   * GitHub's own SHA-256 for the asset, or `null` for one uploaded before it computed them.
+   *
+   * `null` is not a warning to click past: `engine_install` refuses the build, because downloading a
+   * binary over the network and then not checking it is the one thing this feature must not do.
+   */
+  sha256: string | null;
+  url: string;
+  archive: "tar-gz" | "zip";
+}
+
+/** Mirrors Rust `engine_registry::EngineCatalog`. */
+export interface EngineCatalog {
+  build: string;
+  recommended: EngineBackend;
+  /**
+   * Is the recommended backend actually published for this platform? Upstream currently disables the
+   * Ubuntu ROCm build, so an AMD Linux machine's answer is `false` and the page says so rather than
+   * promoting Vulkan to "recommended".
+   */
+  recommended_available: boolean;
+  os: string;
+  arch: string;
+  builds: EngineBuild[];
+}
+
+/** Mirrors Rust `engine_install::InstalledEngine`. */
+export interface InstalledEngine {
+  id: string;
+  build: string;
+  asset: string;
+  backend: EngineBackend;
+  backend_variant: string | null;
+  dir: string;
+  server_path: string;
+  sha256: string;
+  size_bytes: number;
+  installed_at: string;
+}
+
+export type EngineInstallState =
+  | "queued"
+  | "downloading"
+  | "verifying"
+  | "unpacking"
+  | "complete"
+  | "cancelled"
+  | "error";
+
+/** Mirrors Rust `engine_install::InstallProgress`, pushed on `engine://install-progress`. */
+export interface EngineInstallProgress {
+  id: string;
+  build: string;
+  asset: string;
+  state: EngineInstallState;
+  bytes_downloaded: number;
+  bytes_total: number;
+  bytes_per_sec: number;
+  eta_seconds: number | null;
+  error: string | null;
+  server_path: string | null;
+}
+
+/** Mirrors Rust `engine_install::EngineInventory` — the local half, which needs no network. */
+export interface EngineInventory {
+  root: string;
+  installed: InstalledEngine[];
+  selected: string | null;
+  active: EngineInstallProgress | null;
+}
+
+/**
+ * The installed engines and the current selection. Local only — no request.
+ *
+ * `null` outside the desktop shell, which is the honest answer: a browser preview has no engine
+ * directory, and an empty inventory would claim it looked and found nothing installed.
+ */
+export async function engineInventory(): Promise<EngineInventory | null> {
+  return callOrNull<EngineInventory>("engine_inventory");
+}
+
+/**
+ * Ask the llama.cpp releases API what this machine could install. **Makes one outbound request**, so
+ * it is called from a button and never on mount — design §11's local-first rule, the same one that
+ * keeps the model catalog behind a toggle.
+ *
+ * Throws rather than returning `null`: a refusal here has a reason the user needs to read (offline
+ * mode, a rate limit, no build published for this platform), and swallowing it would draw an empty
+ * list as though upstream shipped nothing.
+ */
+export async function engineRegistryList(): Promise<EngineCatalog> {
+  return callOrThrow<EngineCatalog>("engine_registry_list");
+}
+
+/**
+ * Download, verify and unpack one build. Resolves when the install is complete; progress arrives on
+ * {@link onEngineInstallProgress} meanwhile.
+ *
+ * Only the tag and the asset name cross the boundary. Desktop_Core re-resolves the URL, the size and
+ * the digest from the release API, so this call cannot aim the download anywhere.
+ */
+export async function engineInstall(build: string, asset: string): Promise<InstalledEngine> {
+  return callOrThrow<InstalledEngine>("engine_install", { build, asset });
+}
+
+/** Stop the running install. `false` when there was nothing to stop. */
+export async function engineInstallCancel(): Promise<boolean> {
+  return (await callOrNull<boolean>("engine_install_cancel")) ?? false;
+}
+
+/** Choose the engine the next model load spawns; `null` returns to the bundled build. */
+export async function engineSelect(id: string | null): Promise<string | null> {
+  return callOrThrow<string | null>("engine_select", { id });
+}
+
+export async function engineUninstall(id: string): Promise<void> {
+  await callOrThrow<void>("engine_uninstall", { id });
+}
+
+export async function onEngineInstallProgress(
+  cb: (ev: EngineInstallProgress) => void,
+): Promise<() => void> {
+  const b = await bindings();
+  if (!b) return () => undefined;
+  try {
+    return await b.listen<EngineInstallProgress>("engine://install-progress", (e) => cb(e.payload));
   } catch {
     return () => undefined;
   }

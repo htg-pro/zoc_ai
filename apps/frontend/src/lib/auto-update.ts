@@ -16,7 +16,13 @@
  * checks both the metadata endpoint and announced artifact URL through NetGuard.
  */
 
-import { networkCheck, updaterCheck, updaterInstall } from "./tauri-bridge";
+import {
+  networkCheck,
+  updaterCheck,
+  updaterInstall,
+  updaterStatus,
+  type DesktopUpdate,
+} from "./tauri-bridge";
 
 /** How long a dismissal suppresses the update bar. */
 export const DISMISS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -31,15 +37,6 @@ export function releaseNotesApiUrl(version: string): string {
   const tag = version.startsWith("v") ? version : `v${version}`;
   return `https://api.github.com/repos/zoc-studio/zoc-studio/releases/tags/${tag}`;
 }
-
-export interface AvailableUpdate {
-  version: string;
-  currentVersion: string;
-  notes: string | null;
-  date: string | null;
-}
-
-let pending: AvailableUpdate | null = null;
 
 interface DismissRecord {
   version: string;
@@ -95,18 +92,37 @@ export function dismissUpdate(
  * or when the endpoint is unreachable. All three are the same to the caller by
  * design: an update check must never surface an error to the user.
  */
-export async function checkForUpdate(): Promise<AvailableUpdate | null> {
+export async function checkForUpdate(): Promise<DesktopUpdate | null> {
   try {
-    const update = await updaterCheck();
-    if (!update) {
-      pending = null;
-      return null;
-    }
-    pending = update;
-    return update;
+    return await updaterCheck();
   } catch {
-    pending = null;
     return null;
+  }
+}
+
+/**
+ * The same check, with the three outcomes a settings row has to tell apart —
+ * 05-settings-pages.md §5.1: "shows an inline add/warn/del result line under the row".
+ *
+ * The native qualification check explains disabled builds, and only a successful
+ * updater feed response can report that the installed version is current.
+ */
+export type UpdateCheck =
+  | { kind: "available"; update: DesktopUpdate }
+  | { kind: "current" }
+  | { kind: "unavailable"; reason: string }
+  | { kind: "unreachable"; reason: string };
+
+export async function checkForUpdateDetailed(): Promise<UpdateCheck> {
+  try {
+    const status = await updaterStatus();
+    if (!status.available) {
+      return { kind: "unavailable", reason: status.reason ?? "Updates are unavailable in this build." };
+    }
+    const update = await updaterCheck();
+    return update === null ? { kind: "current" } : { kind: "available", update };
+  } catch (error) {
+    return { kind: "unreachable", reason: updateError(error, "Could not check the signed release feed.") };
   }
 }
 
@@ -116,11 +132,20 @@ export async function checkForUpdate(): Promise<AvailableUpdate | null> {
  * Throws on failure so the caller can surface it: unlike the check, an update
  * the user explicitly asked for must report when it did not work.
  */
-export async function installUpdate(): Promise<void> {
-  if (!pending) throw new Error("No update is pending");
-  await updaterInstall();
-  const process = await import("@tauri-apps/plugin-process").catch(() => null);
-  if (process) await process.relaunch();
+export async function installUpdate(checkId: string): Promise<void> {
+  await updaterInstall(checkId);
+  await relaunchUpdate();
+}
+
+export async function relaunchUpdate(): Promise<void> {
+  const process = await import("@tauri-apps/plugin-process");
+  await process.relaunch();
+}
+
+export function updateError(error: unknown, fallback: string): string {
+  if (typeof error === "string" && error) return error;
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
 }
 
 /** Open the releases page in the system browser. */
@@ -153,9 +178,4 @@ export async function fetchReleaseNotes(version: string): Promise<string | null>
   } catch {
     return null;
   }
-}
-
-/** Test seam: clear the cached pending update. */
-export function __resetUpdateStateForTests(): void {
-  pending = null;
 }

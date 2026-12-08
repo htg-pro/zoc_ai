@@ -28,7 +28,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from zocai_gateway.context.project_instructions import read_project_instructions
 from zocai_gateway.context.rag_matcher import NullRagMatcher, RagFragment, RagMatcher
@@ -117,6 +117,19 @@ class RequestContext(BaseModel):
     language: str | None = None
 
 
+HISTORY_MAX_TURNS = 80
+HISTORY_MAX_CHARACTERS = 64_000
+
+
+class ConversationTurn(BaseModel):
+    """Prior conversational text; clients cannot supply system/tool instructions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=10_000)
+
+
 class AgentRunRequest(BaseModel):
     """An incoming agent run request.
 
@@ -130,6 +143,10 @@ class AgentRunRequest(BaseModel):
 
     prompt: str
     mode: Mode
+    session_id: str | None = Field(
+        default=None, alias="sessionId", min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$"
+    )
+    history: list[ConversationTurn] = Field(default_factory=list, max_length=HISTORY_MAX_TURNS)
     run_id: str | None = Field(
         default=None,
         alias="runId",
@@ -162,6 +179,12 @@ class AgentRunRequest(BaseModel):
     )
     #: Frontend PermissionConfig (camelCase) used to gate agent tools (Part 7.1).
     permission: dict[str, object] | None = None
+
+    @model_validator(mode="after")
+    def bound_history(self) -> AgentRunRequest:
+        if sum(len(turn.content) for turn in self.history) > HISTORY_MAX_CHARACTERS:
+            raise ValueError(f"history exceeds {HISTORY_MAX_CHARACTERS} characters")
+        return self
 
 
 # ── Ask-path execution (R2.3–R2.6) ──────────────────────────────────────────

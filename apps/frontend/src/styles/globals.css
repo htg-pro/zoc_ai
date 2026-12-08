@@ -1,4 +1,9 @@
 @import "@xterm/xterm/css/xterm.css";
+/* The rebuild's token layer. Owns the palette, type scale, chrome geometry and
+ * motion durations; everything below this line is the legacy system and is
+ * deleted once the last legacy screen is gone (see 00-foundation.md). */
+@import "./theme.css";
+@import "./theme-light.css";
 
 @tailwind base;
 @tailwind components;
@@ -351,7 +356,11 @@
   }
 
   body {
-    @apply bg-background text-foreground;
+    /* Was `@apply bg-background text-foreground`. The shadcn colour keys were
+     * removed from tailwind.config.ts when theme.css became the token source, so
+     * those utilities no longer exist. Points at the new tokens directly. */
+    background: var(--color-bg-0);
+    color: var(--color-text-1);
     font-feature-settings:
       "rlig" 1,
       "calt" 1,
@@ -784,4 +793,36 @@
   .agent-panel-model-picker button {
     max-width: 124px;
   }
+}
+
+/* ── Density — 05-settings-pages.md §5.2 ────────────────────────────────────
+ *
+ * `lib/appearance.ts` writes `data-density` on <html>; these rules are what it means. Row padding
+ * only: compact is meant to fit more rows in the 774px settings body and the sidebar's session list,
+ * not to shrink type, and every font size in this design is a measured value from the export.
+ *
+ * Attribute selectors rather than a Tailwind variant so a surface written later is covered without
+ * remembering to opt in — which is the same argument `applyAppearance` makes for using CSS at all. */
+:root[data-density="compact"] [data-density-row],
+:root[data-density="compact"] .zoc-row {
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+
+/* ── Reduced motion — 06-polish.md §6.4, wired by `lib/appearance.ts` ────────
+ *
+ * `data-reduce-motion` is resolved from `ui.reduceMotion` and the OS query together, so "never
+ * reduce" wins over a system preference and "always reduce" wins over its absence — which is the
+ * whole reason that setting has three values instead of being a boolean.
+ *
+ * Near-zero rather than `none`: a 0.01ms transition still fires `transitionend`, so a surface that
+ * waits for one does not hang. `motionClass` (lib/reduced-motion.ts) stays the mechanism for
+ * *replacing* an animation with a static state; this is the blanket that covers everything else. */
+:root[data-reduce-motion="true"] *,
+:root[data-reduce-motion="true"] *::before,
+:root[data-reduce-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }

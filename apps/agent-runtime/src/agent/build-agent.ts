@@ -76,27 +76,35 @@ import {
   type LanguageModel,
   type LanguageModelUsage,
   type ModelMessage,
+  type PrepareStepFunction,
+  type StepResult,
   type Tool,
   type ToolCallOptions,
   type ToolSet,
   type UIMessage,
 } from "ai";
 import type {
+  RuntimeContextManifest,
+  KnowledgeCitation,
   CompactionPart,
   ConversationMode,
   DiffPart,
   ErrorPart,
   PermissionRequestPart,
   PlanPart,
+  RunActivityPart,
   RunLifecyclePart,
   SourcePart,
+  SteeringPart,
+  RuntimeBudgets,
   UsagePart,
+  InferenceReceipt,
 } from "@zoc-studio/shared-types";
 
 import { COMPLETION_TOOL, toToolMap, type ToolDescriptor } from "../tools/registry.ts";
 import { isFallbackFailureCode } from "../providers/registry.ts";
 import { ErrorCode, boundDetails } from "../http/errors.ts";
-import { classifyRunError, isAbortFailure } from "./error-taxonomy.ts";
+import { assertProviderCompletion, classifyRunError, isAbortFailure } from "./error-taxonomy.ts";
 import {
   createNullTokenRateMeter,
   createTokenRateMeter,
@@ -112,8 +120,16 @@ import {
 import type { PermissionMode } from "../permissions/gate.ts";
 import type { AssembledInstructions } from "./system-instructions.ts";
 import { createRunWriter, type RunWriter } from "./writer.ts";
+import type { RunSteering } from "./steering.ts";
+import {
+  limitModelOutput,
+  RuntimeBudgetExceeded,
+  type RunProviderOptions,
+} from "./runtime-controls.ts";
 import { SourceAccumulator } from "./source-adapters.ts";
 import { webSearchToolFor, withoutWebSearch } from "../tools/web-search.ts";
+import { observeInference } from "./inference-receipts.ts";
+import type { InferenceTokenMeter } from "./task-inference-budget.ts";
 
 /** R8.2's step ceiling. A Run that has not finished in forty steps is looping. */
 export const MAX_STEPS = 40;
@@ -157,6 +173,8 @@ type ZocDataParts = {
   "zoc-error": ErrorPart;
   "zoc-source": SourcePart;
   "zoc-compaction": CompactionPart;
+  "zoc-steering": SteeringPart;
+  "zoc-activity": RunActivityPart;
 };
 
 /**
@@ -168,6 +186,9 @@ type ZocDataParts = {
  */
 export interface RunMessageMetadata {
   runId: string;
+  userMessageId?: string;
+  parentRunId?: string;
+  lastSeq?: number;
   provider: string;
   model: string;
   conversationMode: ConversationMode;
@@ -177,11 +198,14 @@ export interface RunMessageMetadata {
   outputTokens: number;
   estimatedCostCents: number | null;
   tokensPerSecond: number | null;
+  inferenceReceipts?: InferenceReceipt[];
   messagesInContext: number;
   sessionMessageCount: number;
   messagesOutOfWindow: number;
   summaryActive: boolean;
   rulesSources: string[];
+  contextManifest?: RuntimeContextManifest;
+  knowledgeCitations?: KnowledgeCitation[];
 }
 
 export type ZocUIMessage = UIMessage<RunMessageMetadata, ZocDataParts>;
@@ -207,6 +231,7 @@ export interface RunPersistence {
 
 /** The Run's tools and gate, bound to the writer the stream just created. */
 export interface RunBinding {
+  readonly drainSubagentUsage?: () => { inputTokens: number; outputTokens: number; steps: number };
   /**
    * From `buildToolDescriptors` (7.4), with `tools/plan.ts`'s plan tool supplied
    * and every effectful `execute` already wrapped by the gate (8.3).
@@ -227,7 +252,7 @@ export interface RunBinding {
   };
 }
 
-export type BindRun = (writer: RunWriter) => RunBinding;
+export type BindRun = (writer: RunWriter, signal?: AbortSignal) => RunBinding;
 
 /** Classify a provider or tool-loop failure. The taxonomy is `error-taxonomy.ts`. */
 export type ClassifyRunError = (error: unknown) => {
@@ -246,10 +271,21 @@ export interface BuildAgentInput {
   readonly descriptors: readonly ToolDescriptor[];
   /** Whatever the Run bound, passed through untouched to every `execute`. */
   readonly experimentalContext: unknown;
-  readonly onStepFinish?: (event: { readonly usage: LanguageModelUsage }) => void;
+  readonly onStepFinish?: (event: {
+    readonly usage: LanguageModelUsage;
+    readonly toolNames: readonly string[];
+    readonly finishReason: string;
+    /** Completed SDK content, used by non-streaming children to commit step receipts. */
+    readonly content: StepResult<ToolSet>["content"];
+  }) => void | Promise<void>;
+  /** SDK notification callbacks swallow throws; the run owner observes failures explicitly. */
+  readonly onStepFailure?: (error: unknown) => void;
   readonly maxSteps?: number;
   readonly temperature?: number;
   readonly maxOutputTokens?: number;
+  readonly topP?: number;
+  readonly providerOptions?: RunProviderOptions;
+  readonly prepareStep?: PrepareStepFunction<ToolSet>;
   /**
    * Filled with the `toolCallId` of every call whose input the declared schema rejected,
    * so the stream boundary can code the resulting tool error precisely.
@@ -279,6 +315,10 @@ export interface BuildAgentInput {
  */
 export function buildAgent(input: BuildAgentInput): ToolLoopAgent<never, ToolSet, never> {
   const tools = tolerantTools(toToolMap(input.descriptors), input.rejectedInputs);
+  let stepFailure: { error: unknown } | null = null;
+  const assertStepActive = () => {
+    if (stepFailure !== null) throw stepFailure.error;
+  };
   if (tools[COMPLETION_TOOL] === undefined) {
     // The registry guard catches this at construction; repeated here because a
     // missing terminal tool degrades silently into "every Run runs forty steps".
@@ -297,9 +337,31 @@ export function buildAgent(input: BuildAgentInput): ToolLoopAgent<never, ToolSet
     experimental_context: input.experimentalContext,
     ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
     ...(input.maxOutputTokens === undefined ? {} : { maxOutputTokens: input.maxOutputTokens }),
-    ...(input.onStepFinish === undefined
-      ? {}
-      : { onStepFinish: (event) => input.onStepFinish?.({ usage: event.usage }) }),
+    ...(input.topP === undefined ? {} : { topP: input.topP }),
+    ...(input.providerOptions === undefined ? {} : { providerOptions: input.providerOptions }),
+    prepareStep: async (event) => {
+      assertStepActive();
+      const prepared = await input.prepareStep?.(event);
+      assertStepActive();
+      return prepared ?? {};
+    },
+    onStepFinish: async (event) => {
+      try {
+        await input.onStepFinish?.({
+          usage: event.usage,
+          toolNames: event.toolCalls.map((call) => call.toolName),
+          finishReason: event.finishReason,
+          content: event.content,
+        });
+        // Keep actual completed receipts before rejecting an incomplete finish.
+        assertProviderCompletion(event.finishReason);
+      } catch (error) {
+        // SDK notification callbacks swallow exceptions. Retain this failure
+        // for prepareStep so another dispatch cannot bypass it.
+        stepFailure ??= { error };
+        input.onStepFailure?.(error);
+      }
+    },
   });
 }
 
@@ -484,11 +546,15 @@ function addUsage(totals: UsageTotals, usage: LanguageModelUsage): void {
 export interface RunContext {
   readonly runId: string;
   readonly sessionId: string;
+  readonly contextManifest?: RuntimeContextManifest;
+  readonly knowledgeCitations?: KnowledgeCitation[];
+  readonly userMessageId?: string;
   /** The assistant message these parts belong to. Also the UI message's id. */
   readonly messageId: string;
   readonly provider: string;
   readonly model: string;
   readonly languageModel: LanguageModel;
+  readonly providerSearch?: boolean;
   /** Later candidates in the configured routing chain (R27.5/R27.6). */
   readonly fallbackModels?: readonly RunModelCandidate[];
   readonly conversationMode: ConversationMode;
@@ -510,6 +576,8 @@ export interface RunContext {
   readonly compaction?: Omit<CompactionContext, "writer">;
   readonly rate?: TokenRateMeter;
   readonly persistence?: RunPersistence;
+  /** Persist the framed partial and tool receipts before continuing the model loop. */
+  readonly checkpoint?: () => Promise<void>;
   readonly classifyError?: ClassifyRunError;
   readonly toModelMessages?: (request: AssembledRequest) => ModelMessage[];
   readonly estimateCostCents?: (totals: {
@@ -519,18 +587,27 @@ export interface RunContext {
   }) => number | null;
   readonly signal?: AbortSignal;
   readonly now?: () => Date;
+  /** Process-monotonic provider timing seam for deterministic stream tests. */
+  readonly inferenceNowNs?: () => bigint;
   readonly maxSteps?: number;
   readonly temperature?: number;
   readonly maxOutputTokens?: number;
+  readonly topP?: number;
+  readonly providerOptions?: RunProviderOptions;
+  readonly budgets?: RuntimeBudgets;
+  readonly tokenMeter?: InferenceTokenMeter;
+  readonly steering?: RunSteering;
 }
 
 export interface RunModelCandidate {
   readonly provider: string;
   readonly model: string;
   readonly languageModel: LanguageModel;
+  readonly providerSearch?: boolean;
   readonly contextLimit: number;
   readonly classifyError?: ClassifyRunError;
   readonly estimateCostCents?: RunContext["estimateCostCents"];
+  readonly providerOptions?: RunProviderOptions;
 }
 
 /**
@@ -577,6 +654,18 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
     reasoningTokens: 0,
     cachedInputTokens: 0,
   };
+  let childOutputTokens = 0;
+  const deadline = new AbortController();
+  const signal =
+    ctx.signal === undefined ? deadline.signal : AbortSignal.any([ctx.signal, deadline.signal]);
+  const durationTimer =
+    ctx.budgets?.maxDurationMs == null
+      ? null
+      : setTimeout(
+          () => deadline.abort(new RuntimeBudgetExceeded("duration")),
+          ctx.budgets.maxDurationMs,
+        );
+  durationTimer?.unref?.();
 
   const assembled = createUIMessageStream<ZocUIMessage>({
     // The response message id and the `messageId` on every data part are the same
@@ -584,6 +673,7 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
     generateId: () => ctx.messageId,
     onError: (error) => classify(error).message,
     onFinish: async ({ messages, isAborted }) => {
+      if (durationTimer !== null) clearTimeout(durationTimer);
       // R15.6. Aborted Runs are persisted too, flagged — the user saw the partial
       // answer, so a history that omits it is a history that lost a turn.
       await ctx.persistence?.persist({
@@ -600,7 +690,12 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
         writer,
         now,
       });
+      const detachSteering = ctx.steering?.attach((entry) => runWriter.steering(entry));
+      const steeringMessages: { offset: number; message: ModelMessage }[] = [];
+      let stepsUsed = 0;
+      let exhausted: RuntimeBudgetExceeded | null = null;
       const sourceAccumulator = new SourceAccumulator();
+      const inferenceReceipts = new Map<string, InferenceReceipt>();
 
       const emitSources = (toolName: string | null): void => {
         const snapshot = sourceAccumulator.snapshot();
@@ -614,13 +709,16 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
         provider: ctx.provider,
         model: ctx.model,
         languageModel: ctx.languageModel,
+        providerSearch: ctx.providerSearch,
         contextLimit: request.contextLimit,
         classifyError: ctx.classifyError,
         estimateCostCents: ctx.estimateCostCents,
+        providerOptions: ctx.providerOptions,
       };
 
       const metadata = (finishedAt: string | null): RunMessageMetadata => ({
         runId: ctx.runId,
+        ...(ctx.userMessageId === undefined ? {} : { userMessageId: ctx.userMessageId }),
         provider: active.provider,
         model: active.model,
         conversationMode: ctx.conversationMode,
@@ -630,15 +728,21 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
         outputTokens: totals.outputTokens,
         estimatedCostCents: active.estimateCostCents?.(totals) ?? null,
         tokensPerSecond: rate.current(),
+        inferenceReceipts: [...inferenceReceipts.values()],
         messagesInContext: census.messagesInContext,
         sessionMessageCount: census.sessionMessageCount,
         messagesOutOfWindow: census.messagesOutOfWindow,
         summaryActive: census.summaryActive,
         rulesSources: [...ctx.instructions.appliedSources],
+        ...(ctx.contextManifest === undefined ? {} : { contextManifest: ctx.contextManifest }),
+        ...(ctx.knowledgeCitations === undefined
+          ? {}
+          : { knowledgeCitations: ctx.knowledgeCitations }),
       });
 
       const emitUsage = (): void => {
         runWriter.usage({
+          stepsUsed,
           inputTokens: totals.inputTokens,
           outputTokens: totals.outputTokens,
           reasoningTokens: totals.reasoningTokens,
@@ -646,6 +750,7 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
           contextLimit: request.contextLimit,
           estimatedCostCents: active.estimateCostCents?.(totals) ?? null,
           tokensPerSecond: rate.current(),
+          inferenceReceipts: [...inferenceReceipts.values()],
           messagesInContext: census.messagesInContext,
           sessionMessageCount: census.sessionMessageCount,
           messagesOutOfWindow: census.messagesOutOfWindow,
@@ -656,9 +761,10 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
       writer.write({ type: "start", messageId: ctx.messageId, messageMetadata: metadata(null) });
       runWriter.lifecycle({ state: "running", provider: active.provider, model: active.model });
 
-      if (ctx.compaction !== undefined) {
+      // Task attempts cannot spend their saved budget on the unmetered summary path.
+      if (ctx.compaction !== undefined && ctx.tokenMeter === undefined) {
         const outcome = await compactIfNeeded(
-          { ...ctx.compaction, writer: runWriter },
+          { ...ctx.compaction, writer: runWriter, signal },
           ctx.sessionId,
           request,
         );
@@ -687,60 +793,141 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
         }
       }
 
-      const binding = ctx.bind(runWriter);
+      const binding = ctx.bind(runWriter, signal);
 
       const runAttempt = async (
         candidate: RunModelCandidate,
       ): Promise<{
         terminal: RunLifecyclePart["state"];
         failure: ReturnType<ClassifyRunError> | null;
+        fallbackAllowed: boolean;
       }> => {
         const classifyAttempt = candidate.classifyError ?? classifyRunError;
-        const nativeSearch = webSearchToolFor(candidate.provider);
-        let descriptors = binding.descriptors;
-        let dispatchInstructions = instructionsFor(ctx.instructions, request);
-        if (binding.providerTools !== undefined) {
-          const searchEnabled =
-            nativeSearch !== null && (await binding.providerTools.authorizeWebSearch());
-          descriptors = binding.providerTools.descriptorsFor(searchEnabled ? [nativeSearch] : []);
-          if (!searchEnabled) dispatchInstructions = withoutWebSearch(dispatchInstructions);
-        }
-        const agent = buildAgent({
-          rejectedInputs,
-          model: candidate.languageModel,
-          instructions: dispatchInstructions,
-          descriptors,
-          experimentalContext: {
-            runId: ctx.runId,
-            sessionId: ctx.sessionId,
-            mode: ctx.conversationMode,
-            permissionMode: ctx.permissionMode,
-            writer: runWriter,
-            rate,
-            census,
-            ...(binding.context ?? {}),
-          },
-          onStepFinish: ({ usage }) => {
-            addUsage(totals, usage);
-            rate.reconcile(totals.outputTokens);
-            emitUsage();
-          },
-          ...(ctx.maxSteps === undefined ? {} : { maxSteps: ctx.maxSteps }),
-          ...(ctx.temperature === undefined ? {} : { temperature: ctx.temperature }),
-          ...(ctx.maxOutputTokens === undefined ? {} : { maxOutputTokens: ctx.maxOutputTokens }),
-        });
-
+        const nativeSearch =
+          candidate.providerSearch === false ? null : webSearchToolFor(candidate.provider);
         let terminal: RunLifecyclePart["state"] = "completed";
         let failure: ReturnType<ClassifyRunError> | null = null;
+        let fallbackAllowed = true;
         const caught: { error: unknown } = { error: null };
         let streamFailed = false;
         let streamError: unknown = null;
+        let abortEmitted = false;
         const searchToolCalls = new Set<string>();
 
         try {
+          signal.throwIfAborted();
+          let descriptors = binding.descriptors;
+          let dispatchInstructions = instructionsFor(ctx.instructions, request);
+          if (binding.providerTools !== undefined) {
+            const searchEnabled =
+              nativeSearch !== null && (await binding.providerTools.authorizeWebSearch());
+            descriptors = binding.providerTools.descriptorsFor(searchEnabled ? [nativeSearch] : []);
+            if (!searchEnabled) dispatchInstructions = withoutWebSearch(dispatchInstructions);
+          }
+          const measuredModel = observeInference(candidate.languageModel, {
+            providerId: candidate.provider,
+            modelId: candidate.model,
+            tokenMeter: ctx.tokenMeter,
+            ...(ctx.inferenceNowNs === undefined ? {} : { nowNs: ctx.inferenceNowNs }),
+            onReceipt: (receipt) => {
+              inferenceReceipts.set(receipt.requestId, receipt);
+              emitUsage();
+            },
+          });
+          const agent = buildAgent({
+            rejectedInputs,
+            model:
+              ctx.budgets?.maxOutputTokens == null && ctx.budgets?.maxContextTokens == null
+                ? measuredModel
+                : limitModelOutput(
+                    measuredModel,
+                    () =>
+                      ctx.budgets?.maxOutputTokens == null
+                        ? Number.POSITIVE_INFINITY
+                        : ctx.budgets.maxOutputTokens - totals.outputTokens,
+                    ctx.tokenMeter === undefined ? ctx.budgets?.maxContextTokens : undefined,
+                  ),
+            instructions: dispatchInstructions,
+            descriptors,
+            experimentalContext: {
+              runId: ctx.runId,
+              sessionId: ctx.sessionId,
+              mode: ctx.conversationMode,
+              permissionMode: ctx.permissionMode,
+              writer: runWriter,
+              rate,
+              census,
+              ...(binding.context ?? {}),
+            },
+            onStepFinish: async ({ usage, toolNames, finishReason }) => {
+              addUsage(totals, usage);
+              const children = binding.drainSubagentUsage?.();
+              if (children !== undefined) {
+                totals.inputTokens += children.inputTokens;
+                totals.outputTokens += children.outputTokens;
+                childOutputTokens += children.outputTokens;
+                stepsUsed += children.steps;
+              }
+              stepsUsed += 1;
+              if (!toolNames.includes(COMPLETION_TOOL)) {
+                if (
+                  ctx.budgets?.maxSteps != null &&
+                  stepsUsed >= ctx.budgets.maxSteps &&
+                  toolNames.length > 0
+                )
+                  exhausted = new RuntimeBudgetExceeded("steps");
+                if (
+                  ctx.budgets?.maxOutputTokens != null &&
+                  totals.outputTokens >= ctx.budgets.maxOutputTokens &&
+                  (toolNames.length > 0 || finishReason === "length")
+                )
+                  exhausted = new RuntimeBudgetExceeded("output");
+              }
+              rate.reconcile(totals.outputTokens - childOutputTokens);
+              emitUsage();
+              await ctx.checkpoint?.();
+              signal.throwIfAborted();
+            },
+            onStepFailure: (error) => {
+              if (!streamFailed) {
+                streamFailed = true;
+                streamError = error;
+              }
+            },
+            prepareStep: async ({ messages }) => {
+              signal.throwIfAborted();
+              if (exhausted !== null) throw exhausted;
+              await ctx.checkpoint?.();
+              signal.throwIfAborted();
+              for (const entry of ctx.steering?.takePending() ?? []) {
+                steeringMessages.push({
+                  offset: messages.length,
+                  message: { role: "user", content: entry.text },
+                });
+              }
+              const augmented: ModelMessage[] = [];
+              for (let index = 0; index <= messages.length; index += 1) {
+                for (const addition of steeringMessages)
+                  if (addition.offset === index) augmented.push(addition.message);
+                const original = messages[index];
+                if (original !== undefined) augmented.push(original);
+              }
+              return { messages: augmented };
+            },
+            ...(ctx.budgets?.maxSteps == null && ctx.maxSteps === undefined
+              ? {}
+              : { maxSteps: ctx.budgets?.maxSteps ?? ctx.maxSteps }),
+            ...(ctx.temperature === undefined ? {} : { temperature: ctx.temperature }),
+            ...(ctx.maxOutputTokens === undefined ? {} : { maxOutputTokens: ctx.maxOutputTokens }),
+            ...(ctx.topP === undefined ? {} : { topP: ctx.topP }),
+            ...(candidate.providerOptions === undefined
+              ? {}
+              : { providerOptions: candidate.providerOptions }),
+          });
+
           const result = await agent.stream({
             messages: convert(request),
-            ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
+            abortSignal: signal,
           });
 
           const stream = result.toUIMessageStream<ZocUIMessage>({
@@ -758,6 +945,16 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
+            // Each attempt starts from the original conversation. After output
+            // or a tool call, restarting on another model could repeat a write
+            // or command and splice two different answers into one message.
+            if (
+              value.type === "text-start" ||
+              value.type === "reasoning-start" ||
+              value.type === "tool-input-start" ||
+              value.type === "tool-input-available"
+            )
+              fallbackAllowed = false;
             const enriched = annotateSearchChunk(
               value,
               nativeSearch?.name ?? null,
@@ -785,7 +982,10 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
             ) {
               rate.resume();
             }
-            if (enriched.type === "abort") terminal = "cancelled";
+            if (enriched.type === "abort") {
+              terminal = "cancelled";
+              abortEmitted = true;
+            }
             if (enriched.type === "error") {
               streamFailed = true;
               streamError = caught.error;
@@ -826,6 +1026,10 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
             }
           }
 
+          // The SDK can end its UI stream while a step callback or provider
+          // finish promise has failed. Consume the terminal result explicitly.
+          assertProviderCompletion(await result.finishReason);
+
           try {
             const [sources, providerMetadata] = await Promise.all([
               result.sources,
@@ -838,7 +1042,8 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
             // The stream failure path below already owns provider promise failures.
           }
         } catch (error) {
-          if (isAbort(error) || ctx.signal?.aborted === true) terminal = "cancelled";
+          if (error instanceof RuntimeBudgetExceeded) exhausted = error;
+          if (isAbort(error) || signal.aborted) terminal = "cancelled";
           else {
             terminal = "failed";
             failure = classifyAttempt(error);
@@ -846,13 +1051,32 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
         }
 
         if (streamFailed && terminal !== "cancelled") {
-          if (isAbort(streamError) || ctx.signal?.aborted === true) terminal = "cancelled";
+          if (isAbort(streamError) || signal.aborted) terminal = "cancelled";
           else {
             terminal = "failed";
             failure = classifyAttempt(streamError);
           }
         }
-        return { terminal, failure };
+        const budgetError =
+          signal.reason instanceof RuntimeBudgetExceeded
+            ? signal.reason
+            : streamError instanceof RuntimeBudgetExceeded
+              ? streamError
+              : (ctx.tokenMeter?.violation ?? exhausted);
+        if (budgetError !== null) {
+          terminal = "failed";
+          failure = {
+            code: ErrorCode.BUDGET_EXCEEDED,
+            message: budgetError.message,
+            retryable: false,
+          };
+          fallbackAllowed = false;
+        }
+        // An abort before agent.stream() opens has no native abort chunk. The
+        // assembler needs that marker to persist the partial message as aborted.
+        if ((terminal === "cancelled" || signal.aborted) && !abortEmitted)
+          writer.write({ type: "abort" });
+        return { terminal, failure, fallbackAllowed };
       };
 
       const candidates: RunModelCandidate[] = [active, ...(ctx.fallbackModels ?? [])];
@@ -871,6 +1095,7 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
         terminal = outcome.terminal;
         failure = outcome.failure;
         if (terminal === "cancelled" || failure === null) break;
+        if (!outcome.fallbackAllowed) break;
 
         const fallback = candidates[index + 1];
         if (!isFallbackFailureCode(failure.code) || fallback === undefined) {
@@ -927,6 +1152,8 @@ export function streamRun(ctx: RunContext): ReadableStream<ZocUIChunk> {
         provider: active.provider,
         model: active.model,
       });
+      detachSteering?.();
+      if (durationTimer !== null) clearTimeout(durationTimer);
     },
   });
 

@@ -140,14 +140,14 @@ def test_normalize_server_validity() -> None:
 
 def test_default_config_shape() -> None:
     by_id = {d.id: d for d in DEFAULT_CONFIG}
-    assert set(by_id) == {"web-search", "docs", "git-history"}
+    assert set(by_id) == {"web-search", "docs", "git-history", "browser-research"}
     assert "filesystem" not in by_id  # R17.8: no filesystem MCP server
     for definition in DEFAULT_CONFIG:
         assert definition.transport == "stdio"
         assert definition.disabled is False
         assert definition.command == sys.executable
-        assert definition.args[0] == "-m"
-        assert definition.args[1].startswith("mcp_servers.")
+        assert definition.args[:2] == ("-P", "-m")
+        assert definition.args[2].startswith("mcp_servers.")
     assert by_id["web-search"].auto_approve == ("web_search",)
     assert by_id["docs"].auto_approve == ("fetch_docs", "search_npm", "search_pypi")
     assert by_id["git-history"].auto_approve == ("git_log", "git_blame", "git_show")

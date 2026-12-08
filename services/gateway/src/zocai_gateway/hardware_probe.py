@@ -263,6 +263,7 @@ class HardwareSnapshot:
     ram_total_gb: float | None = None
     gpu_vram_used_mb: int | None = None
     gpu_vram_total_mb: int | None = None
+    gpu_temp_c: float | None = None
     llm_tokens_per_second: float | None = None
     llm_inference_active: bool = False
 
@@ -274,6 +275,7 @@ class HardwareSnapshot:
             "ram_total_gb": self.ram_total_gb,
             "gpu_vram_used_mb": self.gpu_vram_used_mb,
             "gpu_vram_total_mb": self.gpu_vram_total_mb,
+            "gpu_temp_c": self.gpu_temp_c,
             "llm_tokens_per_second": self.llm_tokens_per_second,
             "llm_inference_active": self.llm_inference_active,
         }
@@ -304,6 +306,7 @@ def snapshot(
         ram_total_gb=ram_total,
         gpu_vram_used_mb=vram_used,
         gpu_vram_total_mb=vram_total,
+        gpu_temp_c=_drm_gpu_temp_c(),
         llm_tokens_per_second=tokens_per_second,
         llm_inference_active=inference_active,
     )
@@ -438,6 +441,51 @@ def _drm_vram_used_mb() -> int | None:
         except (OSError, ValueError):
             continue
     return None
+
+
+def _drm_gpu_temp_c() -> float | None:
+    """Read GPU die temperature from DRM sysfs, or ``None``.
+
+    The reading lives one level below the VRAM nodes this module already walks:
+    ``/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input``, in **millidegrees**
+    Celsius. amdgpu, nouveau and i915 all publish it through hwmon.
+
+    Added because the consumers were already built and starved. `shell/runtime.ts`
+    exports `useGpuTemp`, `ResourcePanel` draws a "GPU temp" row, the status bar
+    formats `"…% · …°C"`, and Settings → Hardware has a "Pause inference above
+    85 °C" switch — all four disabled or dashed on the claim that no producer
+    exists. It did not; it was one file read away. Verified on the machine this
+    was written on: card1 reports ``45000`` → 45.0 °C.
+
+    The **hottest** card is reported when there are several, which is the number a
+    thermal warning is about — an average would hide the card that is throttling.
+    """
+    drm_root = "/sys/class/drm"
+    try:
+        entries = os.listdir(drm_root)
+    except OSError:
+        return None
+    hottest: float | None = None
+    for name in entries:
+        if not name.startswith("card") or "-" in name:
+            continue
+        hwmon_root = os.path.join(drm_root, name, "device", "hwmon")
+        try:
+            monitors = os.listdir(hwmon_root)
+        except OSError:
+            continue
+        for monitor in monitors:
+            path = os.path.join(hwmon_root, monitor, "temp1_input")
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    celsius = int(handle.read().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            # A sensor reporting 0 is a sensor that is not reporting; `None` is how
+            # "no reading" is spelled everywhere else in this module.
+            if celsius > 0 and (hottest is None or celsius > hottest):
+                hottest = celsius
+    return hottest
 
 
 # ── Model recommendation for onboarding (§13.1) ──────────────────────────────

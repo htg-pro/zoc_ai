@@ -1,11 +1,12 @@
 {
   "name": "zoc-studio",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
-  "description": "Zoc AI — Zencoder/Codex-style local agentic coding desktop app.",
+  "description": "Zoc AI \u2014 Zencoder/Codex-style local agentic coding desktop app.",
   "scripts": {
     "dev": "python3 scripts/stage_dev_binaries.py && pnpm --filter @zoc-studio/desktop dev",
     "dev:frontend": "pnpm --filter @zoc-studio/frontend dev",
+    "dev:web": "bash scripts/setup-frontend-dev.sh",
     "dev:agent": "uv run --package zocai-gateway python -m zocai_gateway.scripts.launch",
     "build": "pnpm -r build",
     "lint": "pnpm -r lint",

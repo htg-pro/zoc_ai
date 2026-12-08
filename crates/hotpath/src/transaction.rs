@@ -1,12 +1,12 @@
-//! Atomic multi-file transaction primitive (Part 7.2).
+//! Staged multi-file transactions for reviewed edits and checkpoints (Part 7.2).
 //!
-//! Stage writes/deletes, then [`Transaction::commit`] applies them
-//! all-or-nothing: each write goes to a temp file in the same directory and is
-//! renamed into place; if any step fails, every already-applied change is
-//! rolled back from an in-memory backup so the workspace is left exactly as it
-//! was. Pure `std::fs` (no Tauri), so it is unit-tested here in the hot-path
-//! crate and reused by the desktop `apply_patch` command.
+//! Linux operations use pinned directory descriptors, bounded regular-file preimages,
+//! exclusive staging and final identity checks. Failure restores only applied entries;
+//! rollback conflicts are reported instead of overwriting concurrent external edits.
+//! Durable checkpoints remain necessary for process-crash recovery: several renames
+//! cannot constitute one kernel-atomic multi-file operation.
 
+#[cfg(any(not(target_os = "linux"), test))]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::open_for_snapshot;
 
 #[derive(Debug, Clone)]
 enum FileOp {
@@ -40,7 +46,7 @@ impl FileOp {
 }
 
 /// The error returned when a transaction cannot be committed. `path` names the
-/// operation that failed; the workspace has been rolled back to its prior state.
+/// operation that failed. The source also reports any rollback conflict or failure.
 #[derive(Debug)]
 pub struct TransactionError {
     pub path: PathBuf,
@@ -68,13 +74,14 @@ pub struct CommitResult {
 }
 
 /// A path's prior state: `Some(bytes)` if it existed, `None` if it did not.
+#[cfg(not(target_os = "linux"))]
 struct Backup {
     path: PathBuf,
     original: Option<Vec<u8>>,
     permissions: Option<fs::Permissions>,
 }
 
-/// A staged, all-or-nothing set of filesystem operations.
+/// A staged set of filesystem operations with guarded application and rollback.
 #[derive(Default)]
 pub struct Transaction {
     ops: Vec<FileOp>,
@@ -127,10 +134,34 @@ impl Transaction {
         self.ops.is_empty()
     }
 
-    /// Apply every staged op atomically. On any failure, roll back all applied
-    /// changes from the in-memory backup and return the failing path; the
-    /// workspace is left exactly as it was before the commit.
+    /// Apply staged operations using atomic individual file replacements. On failure,
+    /// attempt rollback of applied entries and report any recovery conflict. This is
+    /// not a process-crash-atomic multi-file operation; callers retain a durable checkpoint.
     pub fn commit(&self) -> Result<CommitResult, TransactionError> {
+        self.commit_checked(|| Ok(()))
+    }
+
+    /// Revalidate approved source identity after staging and immediately before any target changes.
+    /// A failed guard cleans staged files and new directories without rolling back external edits.
+    pub fn commit_checked(
+        &self,
+        validate: impl FnOnce() -> Result<(), TransactionError>,
+    ) -> Result<CommitResult, TransactionError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::commit(&self.ops, validate)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.commit_portable(validate)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn commit_portable(
+        &self,
+        validate: impl FnOnce() -> Result<(), TransactionError>,
+    ) -> Result<CommitResult, TransactionError> {
         // Phase 0 — snapshot the prior state of every touched path. A read error
         // that is not "not found" aborts before any change (so an unreadable
         // file is never mistaken for absent and deleted on rollback).
@@ -209,6 +240,12 @@ impl Transaction {
             }
         }
 
+        if let Err(error) = validate() {
+            cleanup_temps(&temps);
+            cleanup_created_dirs(&created_dirs);
+            return Err(error);
+        }
+
         // Phase 2 — rename temps into place, then apply deletes. Any failure
         // restores the full backup set (undoing renames + deletes) and removes
         // leftover temps.
@@ -252,7 +289,7 @@ impl Transaction {
 /// An explicit `mode` is used when the caller has one — a rollback restoring a deleted file knows the
 /// bits and has no target to read them from. Otherwise the existing target's permissions are inherited,
 /// so an ordinary overwrite does not silently reset a file's mode.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn apply_mode(temp: &Path, target: &Path, mode: Option<u32>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -274,6 +311,7 @@ fn apply_mode(temp: &Path, target: &Path, _mode: Option<u32>) -> io::Result<()> 
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn replace_temp(temp: &Path, target: &Path) -> io::Result<()> {
     match fs::rename(temp, target) {
         Ok(()) => Ok(()),
@@ -293,6 +331,7 @@ fn replace_temp(temp: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn create_parent_dirs(parent: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Result<()> {
     let mut cursor = parent;
     let mut missing = Vec::new();
@@ -307,6 +346,7 @@ fn create_parent_dirs(parent: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Res
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn cleanup_created_dirs(created_dirs: &[PathBuf]) {
     let mut deepest_first = created_dirs.to_vec();
     deepest_first.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
@@ -318,6 +358,7 @@ fn cleanup_created_dirs(created_dirs: &[PathBuf]) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn cleanup_temps(temps: &[(PathBuf, PathBuf)]) {
     for (temp, _) in temps {
         let _ = fs::remove_file(temp);
@@ -325,6 +366,7 @@ fn cleanup_temps(temps: &[(PathBuf, PathBuf)]) {
 }
 
 /// Restore every backed-up path to its prior state (content, or absence).
+#[cfg(not(target_os = "linux"))]
 fn restore(backups: &[Backup]) {
     for backup in backups {
         match &backup.original {
@@ -485,5 +527,36 @@ mod tests {
                 deleted: 0
             }
         );
+    }
+
+    #[test]
+    fn final_guard_refusal_preserves_external_edits_and_cleans_staging() {
+        let dir = tmpdir();
+        let target = dir.join("keep.txt");
+        let deleted = dir.join("delete.txt");
+        fs::write(&target, b"approved bytes").unwrap();
+        fs::write(&deleted, b"keep until approval holds").unwrap();
+        let mut tx = Transaction::new();
+        tx.add_write(&target, b"restored bytes".to_vec());
+        tx.add_write(dir.join("new/deep/file.txt"), b"new".to_vec());
+        tx.add_delete(&deleted);
+        let error = tx
+            .commit_checked(|| {
+                // Simulate an external editor during the expensive staging interval. The guard must
+                // run after temporary files exist, and refusing must never restore the older backup.
+                assert!(dir.join("new/deep").is_dir());
+                fs::write(&target, b"external edit").unwrap();
+                Err(TransactionError {
+                    path: target.clone(),
+                    source: io::Error::other("approval is stale"),
+                })
+            })
+            .unwrap_err();
+        assert_eq!(error.path, target);
+        assert_eq!(fs::read(&target).unwrap(), b"external edit");
+        assert_eq!(fs::read(&deleted).unwrap(), b"keep until approval holds");
+        assert!(!dir.join("new").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

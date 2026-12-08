@@ -76,6 +76,7 @@ describe("ui-rebuild UR7/UR8 Desktop_Core bridge contracts", () => {
   it("routes updater and renderer URLs through Desktop_Core instead of the updater plugin", async () => {
     const bridge = await import("../tauri-bridge");
     const update = {
+      checkId: "selected-check",
       version: "1.2.3",
       currentVersion: "1.2.2",
       notes: "Fixed things",
@@ -85,12 +86,14 @@ describe("ui-rebuild UR7/UR8 Desktop_Core bridge contracts", () => {
       .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValueOnce(update)
+      .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(undefined);
 
     await expect(bridge.networkCheck("https://example.com/a")).resolves.toBe(true);
     await expect(bridge.networkCheck("https://example.com/b")).resolves.toBe(false);
     await expect(bridge.updaterCheck()).resolves.toEqual(update);
-    await expect(bridge.updaterInstall()).resolves.toBeUndefined();
+    await expect(bridge.updaterInstall("selected-check")).resolves.toBeUndefined();
+    await expect(bridge.updaterAcknowledgeRecovery("interrupted-attempt")).resolves.toBeUndefined();
 
     expect(tauri.invoke).toHaveBeenNthCalledWith(1, "network_check", {
       url: "https://example.com/a",
@@ -99,6 +102,7 @@ describe("ui-rebuild UR7/UR8 Desktop_Core bridge contracts", () => {
       url: "https://example.com/b",
     });
     expect(tauri.invoke).toHaveBeenNthCalledWith(3, "updater_check", undefined);
-    expect(tauri.invoke).toHaveBeenNthCalledWith(4, "updater_install", undefined);
+    expect(tauri.invoke).toHaveBeenNthCalledWith(4, "updater_install", { checkId: "selected-check" });
+    expect(tauri.invoke).toHaveBeenNthCalledWith(5, "updater_acknowledge_recovery", { id: "interrupted-attempt" });
   });
 });

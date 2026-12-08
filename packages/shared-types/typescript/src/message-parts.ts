@@ -43,7 +43,9 @@ export type PartType =
   | "usage"
   | "error"
   | "source"
-  | "compaction";
+  | "compaction"
+  | "steering"
+  | "run-activity";
 
 export type PermissionDecision =
   | "approve"
@@ -101,6 +103,7 @@ export interface CompactionPart extends PartBase {
 export interface DiffPart extends PartBase {
   type: "diff";
   planId: string;
+  proposalId?: string | null;
   path: string;
   action: "create" | "modify" | "delete" | "rename";
   sourcePath?: string | null;
@@ -118,6 +121,16 @@ export interface ErrorPart extends PartBase {
   retryable: boolean;
 }
 
+export interface HookProgress {
+  kind: "hook";
+  event: "PreToolUse" | "PostToolUse";
+  toolName: string;
+  command: string;
+  state: "running" | "completed" | "failed" | "blocked" | "cancelled";
+  exitCode?: number | null;
+  timedOut: boolean;
+}
+
 export interface Hunk {
   hunkId: string;
   oldStart: number;
@@ -125,6 +138,41 @@ export interface Hunk {
   newStart: number;
   newLines: number;
   patch: string;
+}
+
+export interface InferenceError {
+  code: string;
+  message: string;
+}
+
+export interface InferenceReceipt {
+  requestId: string;
+  providerId: string;
+  modelId: string;
+  runtimePid: number;
+  clock: "linux-clock-monotonic-ns" | "process-monotonic-ns";
+  clockId: string;
+  requestStartedNs: string;
+  firstOutputNs?: string | null;
+  completedNs: string;
+  firstOutputKind?: "text" | "reasoning" | "tool-input" | "tool-call" | "file" | null;
+  outputTokens?: number | null;
+  source: "runtime-provider-usage";
+  status: "completed" | "failed" | "cancelled";
+  usageComplete: boolean;
+  providerResponseId?: string | null;
+  finishReason?: string | null;
+  error?: InferenceError | null;
+  nativeTimings?: NativeInferenceTimings | null;
+  nativeTimingsUnavailableReason?: string | null;
+}
+
+export interface NativeInferenceTimings {
+  source: "llama-server-timings";
+  promptTokens: number;
+  promptMs: number;
+  predictedTokens: number;
+  predictedMs: number;
 }
 
 export interface PartBase {
@@ -138,12 +186,13 @@ export interface PartBase {
 export interface PermissionRequestPart extends PartBase {
   type: "permission-request";
   requestId: string;
+  proposalId?: string | null;
   toolCallId: string;
   toolName: string;
   kind: "read" | "write" | "execute" | "search" | "network" | "mcp";
   prompt: string;
   paths: string[];
-  reason: "mode-ask" | "out-of-plan-path" | "destructive";
+  reason: "mode-ask" | "out-of-plan-path" | "destructive" | "main-workspace" | "external-access";
   offeredScopes: ("call" | "run" | "workspace")[];
   expiresAt: string;
   decision?: "approve" | "reject" | "timeout" | null;
@@ -177,6 +226,12 @@ export interface ReasoningPart extends PartBase {
   redacted: boolean;
 }
 
+export interface RunActivityPart extends PartBase {
+  type: "run-activity";
+  activityId: string;
+  progress: HookProgress | SubagentProgress;
+}
+
 export interface RunLifecyclePart extends PartBase {
   type: "run-lifecycle";
   state: "queued" | "running" | "awaiting-approval" | "completed" | "cancelled" | "failed" | "interrupted";
@@ -192,6 +247,20 @@ export interface SourcePart extends PartBase {
   sources: VisitedSource[];
   citations: Citation[];
   toolName?: string | null;
+}
+
+export interface SteeringPart extends PartBase {
+  type: "steering";
+  steeringId: string;
+  status: "queued" | "applied";
+  text: string;
+}
+
+export interface SubagentProgress {
+  kind: "subagent";
+  childRunId: string;
+  label: string;
+  state: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 }
 
 export interface TextPart extends PartBase {
@@ -236,11 +305,13 @@ export interface UsagePart extends PartBase {
   type: "usage";
   inputTokens: number;
   outputTokens: number;
+  stepsUsed?: number | null;
   reasoningTokens: number;
   cachedInputTokens: number;
   contextLimit: number;
   estimatedCostCents?: number | null;
   tokensPerSecond?: number | null;
+  inferenceReceipts?: InferenceReceipt[] | null;
   messagesInContext: number;
   sessionMessageCount: number;
   messagesOutOfWindow: number;
@@ -270,4 +341,6 @@ export type MessagePart =
   | UsagePart
   | ErrorPart
   | SourcePart
-  | CompactionPart;
+  | CompactionPart
+  | SteeringPart
+  | RunActivityPart;
