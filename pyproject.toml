@@ -57,4 +57,4 @@ testpaths = [
 ]
 addopts = "-q"
 pythonpath = ["python/zocai_migration/src"]
-markers = ["integration: real-toolchain migration checks"]
+markers = ["integration: checks requiring real toolchains or staged release binaries"]

@@ -496,8 +496,11 @@ export interface ModelFallbackNotice {
 
 export class ModelRoutingExhaustedError extends Error {
   readonly code = ErrorCode.MODEL_UNAVAILABLE;
-  constructor(readonly causeFailure: unknown) {
+  readonly causeFailure: unknown;
+
+  constructor(causeFailure: unknown) {
     super("No model in the configured routing chain is available.");
+    this.causeFailure = causeFailure;
     this.name = "ModelRoutingExhaustedError";
   }
 }

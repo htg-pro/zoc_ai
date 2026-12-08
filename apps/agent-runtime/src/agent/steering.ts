@@ -11,8 +11,11 @@ export interface SteeringEntry extends RuntimeSteeringResponse {
 export class RunSteering {
   private readonly entries = new Map<string, SteeringEntry>();
   private emit: ((entry: SteeringEntry) => void) | null = null;
+  private readonly emitBeforeStream: (entry: SteeringEntry) => void;
 
-  constructor(private readonly emitBeforeStream: (entry: SteeringEntry) => void) {}
+  constructor(emitBeforeStream: (entry: SteeringEntry) => void) {
+    this.emitBeforeStream = emitBeforeStream;
+  }
 
   existing(request: RuntimeSteeringRequest): SteeringEntry | null {
     const prior = this.entries.get(request.steeringId);

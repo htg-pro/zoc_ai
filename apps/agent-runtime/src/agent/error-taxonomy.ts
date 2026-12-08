@@ -45,8 +45,11 @@ import { RuntimeBudgetExceeded } from "./runtime-controls.ts";
 
 /** A closed transport is insufficient evidence that the provider completed its answer. */
 export class ProviderResponseIncomplete extends Error {
-  constructor(readonly finishReason: string) {
+  readonly finishReason: string;
+
+  constructor(finishReason: string) {
     super("The provider response did not complete.");
+    this.finishReason = finishReason;
     this.name = "ProviderResponseIncomplete";
   }
 }

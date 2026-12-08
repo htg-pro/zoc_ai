@@ -30,12 +30,15 @@ export class TaskTokenMeter implements InferenceTokenMeter {
   private incomplete = false;
   private closed = false;
   violation: RuntimeBudgetExceeded | null = null;
+  private readonly limit: number;
+  private readonly maxSteps: number;
+  private readonly maxContextTokens: number;
 
-  constructor(
-    private readonly limit: number,
-    private readonly maxSteps: number,
-    private readonly maxContextTokens: number,
-  ) {}
+  constructor(limit: number, maxSteps: number, maxContextTokens: number) {
+    this.limit = limit;
+    this.maxSteps = maxSteps;
+    this.maxContextTokens = maxContextTokens;
+  }
 
   private checkBudget(): void {
     if (this.violation !== null) throw this.violation;

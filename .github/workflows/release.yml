@@ -106,6 +106,8 @@ jobs:
           pnpm --filter @zoc-studio/frontend test
           pnpm --filter @zoc-studio/agent-runtime test
       - name: Test Python and Rust from the exact selected tag
+        env:
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
         run: |
           uv run --no-sync ruff check .
           uv run --no-sync mypy services/gateway/src packages/shared-types/python python/zocai_evolution/src python/zocai_migration/src
@@ -114,15 +116,21 @@ jobs:
           cargo test --workspace --locked
       - name: Check signed-feed interoperability with disposable keys
         if: matrix.backend == 'off'
+        env:
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
         run: |
           for tool in dpkg-deb rpm rpmbuild rpm2cpio; do
             command -v "$tool"
           done
           uv run --no-sync pytest scripts/tests/test_build_update_feed.py -m integration
       - name: Test native namespace enforcement on unrestricted Linux
+        env:
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
         run: cargo test -p zoc-studio-desktop --lib integration_linux_bubblewrap_enforces_required_isolation -- --ignored --nocapture
       - name: Build all Linux installers and required sidecars from this checkout
         run: bash scripts/release.sh
+      - name: Check the sidecars staged by this release build
+        run: uv run --no-sync pytest scripts/tests/test_build_llamacpp.py scripts/tests/test_bundle_sidecar.py -m integration
       - name: Verify fresh package bytes, dependency lock evidence, and provenance
         run: python3 scripts/verify_linux_packages.py
       - name: Retain the verified manifest for the installed qualification preflight

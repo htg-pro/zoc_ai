@@ -73,6 +73,8 @@ def test_linux_release_builds_engine_and_all_sidecars_from_tested_tag() -> None:
     body = " ".join(str(step.get("run", "")) for step in linux["steps"])
     assert "scripts/release.sh" in body
     assert body.index("--check-source") < body.index("scripts/release.sh")
+    for artifact_tests in ("test_build_llamacpp.py", "test_bundle_sidecar.py"):
+        assert body.index("scripts/release.sh") < body.index(artifact_tests)
     assert "scripts/verify_linux_packages.py" in body
     clean = doc["jobs"]["clean-install"]
     assert clean["needs"] == "linux"
@@ -95,11 +97,14 @@ def test_linux_release_builds_engine_and_all_sidecars_from_tested_tag() -> None:
             assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), uses
 
 
+@pytest.mark.integration
 def test_output_stamped_with_the_pinned_commit() -> None:
-    # 10.4: a clean checkout + `make dev` must yield a working engine. A binary
-    # whose stamp is missing or stale is treated as absent, so this also guards
-    # the rebuild-on-bump path from shipping a stale build.
+    # Verify the staged engine and its backend after the release build.
     triple = build_llamacpp._detect_triple()
-    stamp = build_llamacpp.BIN_OUT / f"llama-server-{triple}.commit"
-    assert stamp.is_file(), f"{stamp} is missing; run make dev"
-    assert stamp.read_text().strip() == build_llamacpp._pinned_commit()
+    engine = build_llamacpp.BIN_OUT / f"llama-server-{triple}{build_llamacpp._exe_suffix()}"
+    key = build_llamacpp._staleness_key(
+        build_llamacpp._pinned_commit(),
+        build_llamacpp._gpu_flavour(),
+        build_llamacpp._gpu_targets(),
+    )
+    assert not build_llamacpp._is_stale(engine, key), f"{engine} is missing or has a stale stamp"

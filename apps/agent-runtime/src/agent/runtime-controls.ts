@@ -6,8 +6,11 @@ import { HttpError } from "../http/errors.ts";
 import { estimateTokens } from "./compaction.ts";
 
 export class RuntimeBudgetExceeded extends Error {
-  constructor(readonly budget: "output" | "steps" | "duration" | "context" | "tokens") {
+  readonly budget: "output" | "steps" | "duration" | "context" | "tokens";
+
+  constructor(budget: RuntimeBudgetExceeded["budget"]) {
     super(`The run reached its ${budget} budget.`);
+    this.budget = budget;
     this.name = "RuntimeBudgetExceeded";
   }
 }

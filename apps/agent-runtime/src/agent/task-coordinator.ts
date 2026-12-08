@@ -345,8 +345,10 @@ export class TaskCoordinator {
   private disposed = false;
   private ticking = false;
   private readonly timer: ReturnType<typeof setInterval> | null;
+  private readonly options: TaskCoordinatorOptions;
 
-  constructor(private readonly options: TaskCoordinatorOptions) {
+  constructor(options: TaskCoordinatorOptions) {
+    this.options = options;
     this.now = options.now ?? Date.now;
     this.boot = this.now();
     this.timer = options.scheduleTimer === false ? null : setInterval(() => void this.tick(), 1000);

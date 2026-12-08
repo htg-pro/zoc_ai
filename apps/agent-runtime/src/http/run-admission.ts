@@ -43,8 +43,11 @@ export class RunAdmissionRegistry {
   private readonly aliases = new Map<string, Entry>();
   private readonly revoked = new Map<string, string>();
   private readonly entries = new Set<Entry>();
+  private readonly capacity: number;
 
-  constructor(private readonly capacity = 4096) {}
+  constructor(capacity = 4096) {
+    this.capacity = capacity;
+  }
 
   admit(
     request: RuntimeRunOptions & Record<string, unknown>,
