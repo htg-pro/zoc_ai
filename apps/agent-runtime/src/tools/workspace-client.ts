@@ -23,6 +23,17 @@
 
 import { ErrorCode } from "../http/errors.ts";
 import { PathMutex } from "../agent/run-store.ts";
+import type {
+  TranscriptOperationsRequest,
+  TranscriptSnapshot,
+  TaskBoard,
+  TaskRecord,
+  TaskCreateRequest,
+  TaskWorkspaceRef,
+  KnowledgeCitation,
+  KnowledgeQueryRequest,
+  KnowledgeSnapshot,
+} from "@zoc-studio/shared-types";
 
 /** The `base_digest` sentinel for a file that did not exist (R10.15). */
 export const ABSENT_DIGEST = "absent:0";
@@ -42,6 +53,7 @@ const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([408, 425, 429, 502, 503
 interface BridgeErrorBody {
   code?: string;
   message?: string;
+  detail?: { code?: string; message?: string };
 }
 
 export interface WorkspaceClientOptions {
@@ -66,6 +78,11 @@ export interface NetworkCheck {
   readonly allowed: true;
 }
 
+export interface DueTaskSessions {
+  readonly sessions: readonly string[];
+  readonly next: string | null;
+}
+
 // ── Result shapes ─────────────────────────────────────────────────────────
 
 export interface ReadResult {
@@ -73,6 +90,43 @@ export interface ReadResult {
   readonly content: string;
   readonly truncated: boolean;
   readonly digest: string;
+}
+
+/** One entry from a directory listing, with a **workspace-relative** path (P2 item 14). */
+export interface ListEntry {
+  readonly path: string;
+  readonly kind: "file" | "dir";
+}
+
+/**
+ * What a directory listing produced.
+ *
+ * `truncated` is carried rather than dropped: an agent that believes a cut listing is complete will
+ * delete or overlook what it never saw, so the cap has to be visible in the tool result.
+ */
+export interface ListResult {
+  readonly entries: readonly ListEntry[];
+  readonly truncated: boolean;
+}
+
+/** One matching line, as `zoc_studio_hotpath::search` reports it. */
+export interface GrepMatch {
+  readonly line: number;
+  readonly column?: number;
+  readonly text: string;
+}
+
+/** One file's matches. */
+export interface GrepFile {
+  readonly path: string;
+  readonly matches: readonly GrepMatch[];
+}
+
+/** What a literal content search produced — the shape the hot-path engine already returns. */
+export interface GrepResult {
+  readonly files: readonly GrepFile[];
+  readonly total: number;
+  readonly truncated: boolean;
 }
 
 /**
@@ -180,6 +234,51 @@ export interface RunCommandResult {
   readonly timedOut: boolean;
 }
 
+export interface TaskCommandBudget {
+  readonly taskId: string;
+  readonly limits: import("@zoc-studio/shared-types").TaskCommandResources;
+}
+
+export interface TaskCommandResourceStatus {
+  readonly supported: boolean;
+  readonly reason: string | null;
+}
+
+export const isTaskCommandBudgetError = (code: string) =>
+  code === "task_command_resource_limit" || code === "task_command_limits_unavailable";
+
+/** Only one command tree at a time can spend a task's kernel allocation. */
+export function taskCommandRunner(
+  workspace: Pick<WorkspaceClient, "runCommand">,
+  budget: TaskCommandBudget,
+  root: string,
+  signal?: AbortSignal,
+): WorkspaceClient["runCommand"] {
+  let tail = Promise.resolve();
+  let stopped: WorkspaceOutcome<RunCommandResult> | null = null;
+  return (request) => {
+    const command = tail.then(async () => {
+      const cancel = signal ?? request.signal;
+      cancel?.throwIfAborted();
+      if (stopped !== null) return stopped;
+      const result = await workspace.runCommand({
+        ...request,
+        taskResources: budget,
+        requireIsolation: true,
+        expectedWorkspaceRoot: root,
+        ...(cancel === undefined ? {} : { signal: cancel }),
+      });
+      if (!result.ok && isTaskCommandBudgetError(result.code)) stopped = result;
+      return result;
+    });
+    tail = command.then(
+      () => undefined,
+      () => undefined,
+    );
+    return command;
+  };
+}
+
 export interface ContextSearchHit {
   readonly path: string;
   readonly startLine: number;
@@ -238,6 +337,8 @@ export interface McpServerRuntime {
 }
 
 export interface McpDiscoveredTool {
+  /** Set by the admitted host for application-owned definitions, never by an MCP server. */
+  readonly applicationOwned?: boolean;
   readonly serverId: string;
   readonly bareName: string;
   /** Workspace_Services' transport name, used only for the proxied call. */
@@ -306,7 +407,15 @@ export class WorkspaceClient {
     what: string,
     authenticate: boolean,
     method?: "GET" | "POST" | "PUT",
+    signal?: AbortSignal,
   ): Promise<WorkspaceOutcome<T>> {
+    const cancelled = (): WorkspaceOutcome<T> => ({
+      ok: false,
+      code: "run_cancelled",
+      message: `${what} was cancelled.`,
+      retryable: false,
+    });
+    if (signal?.aborted) return cancelled();
     if (base === null || base.length === 0) {
       return {
         ok: false,
@@ -327,8 +436,10 @@ export class WorkspaceClient {
           ...(authenticate ? { authorization: `Bearer ${this.options.token}` } : {}),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(signal === undefined ? {} : { signal }),
       });
     } catch (cause) {
+      if (signal?.aborted) return cancelled();
       // Connection refused, reset, DNS — the service is not answering.
       return {
         ok: false,
@@ -340,12 +451,23 @@ export class WorkspaceClient {
     }
 
     if (response.ok) {
-      return { ok: true, value: (await response.json()) as T };
+      try {
+        return { ok: true, value: (await response.json()) as T };
+      } catch {
+        if (signal?.aborted) return cancelled();
+        return {
+          ok: false,
+          code: ErrorCode.WORKSPACE_UNAVAILABLE,
+          message: `${what} returned an incomplete response.`,
+          retryable: true,
+        };
+      }
     }
 
     let envelope: BridgeErrorBody = {};
     try {
-      envelope = (await response.json()) as BridgeErrorBody;
+      const error = (await response.json()) as BridgeErrorBody | null;
+      envelope = error?.detail && typeof error.detail === "object" ? error.detail : (error ?? {});
     } catch {
       /* a non-JSON error body is still an error, just an unlabelled one */
     }
@@ -385,6 +507,66 @@ export class WorkspaceClient {
   }
 
   /**
+   * List one workspace directory — P2 item 14.
+   *
+   * The tool the agent had no substitute for: before this it could read a file whose path it already
+   * knew and search an *index* semantically, but it could not ask what files there are. A model asked
+   * to refactor across files was guessing paths, and a stale or absent index made the semantic search
+   * silently useless rather than loudly so.
+   *
+   * `path` is workspace-relative and `""` means the root. Confined by Desktop_Core's `confine_for_run`,
+   * not by this caller — the same jail `read` and `applyHunks` go through.
+   */
+  list(request: {
+    path?: string;
+    depth?: number;
+    runId?: string;
+  }): Promise<WorkspaceOutcome<ListResult>> {
+    return this.call(
+      this.options.bridgeUrl,
+      "/workspace/list",
+      {
+        path: request.path ?? "",
+        ...(request.depth === undefined ? {} : { depth: request.depth }),
+        run_id: request.runId ?? "",
+      },
+      "Listing a workspace directory",
+      true,
+    );
+  }
+
+  /**
+   * Literal content search across the workspace — P2 item 14.
+   *
+   * "Find every call site of `foo`" is grep, not embeddings, and it is the operation a multi-file
+   * refactor is built on. Deliberately **literal**: Desktop_Core leaves `is_regex` false, so a model
+   * cannot hand this a catastrophically-backtracking pattern and stall the user's own machine.
+   */
+  grep(request: {
+    query: string;
+    includes?: readonly string[];
+    excludes?: readonly string[];
+    caseSensitive?: boolean;
+    maxResults?: number;
+    runId?: string;
+  }): Promise<WorkspaceOutcome<GrepResult>> {
+    return this.call(
+      this.options.bridgeUrl,
+      "/workspace/grep",
+      {
+        query: request.query,
+        includes: request.includes ?? [],
+        excludes: request.excludes ?? [],
+        case_sensitive: request.caseSensitive ?? false,
+        ...(request.maxResults === undefined ? {} : { max_results: request.maxResults }),
+        run_id: request.runId ?? "",
+      },
+      "Searching the workspace",
+      true,
+    );
+  }
+
+  /**
    * Give this Run its own git worktree — ui-rebuild UR9.1, UR9.5, UR9.6.
    *
    * Called once, from the point the Run is granted a Slot, and the position is the
@@ -396,12 +578,59 @@ export class WorkspaceClient {
    * repository, or a host with no `git`, answers with the sentence UR9.6 requires and
    * the Run proceeds against the one checkout.
    */
-  isolateRun(runId: string): Promise<WorkspaceOutcome<IsolationResult>> {
+  isolateRun(
+    runId: string,
+    expectedWorkspaceRoot?: string,
+  ): Promise<WorkspaceOutcome<IsolationResult>> {
     return this.call(
       this.options.bridgeUrl,
       "/workspace/isolate",
-      { run_id: runId },
+      { run_id: runId, expected_workspace_root: expectedWorkspaceRoot },
       "Isolating this run",
+      true,
+    );
+  }
+
+  async captureIsolation(
+    runId: string,
+    expectedWorkspaceRoot: string,
+    expectedWorkspace?: TaskWorkspaceRef | null,
+  ): Promise<WorkspaceOutcome<TaskWorkspaceRef>> {
+    return this.call(
+      this.options.bridgeUrl,
+      "/workspace/capture-isolation",
+      {
+        run_id: runId,
+        expected_workspace_root: expectedWorkspaceRoot,
+        expected_workspace: expectedWorkspace ?? null,
+      },
+      "Capturing the task worktree",
+      true,
+    );
+  }
+
+  async restoreIsolation(input: {
+    runId: string;
+    ownerRunId: string;
+    previousRunId: string;
+    checkpointRunId: string;
+    readOnly: boolean;
+    expectedWorkspaceRoot: string;
+    expectedWorkspace: TaskWorkspaceRef | null;
+  }): Promise<WorkspaceOutcome<IsolationResult & { workspace: TaskWorkspaceRef }>> {
+    return this.call(
+      this.options.bridgeUrl,
+      "/workspace/restore-isolation",
+      {
+        run_id: input.runId,
+        owner_run_id: input.ownerRunId,
+        previous_run_id: input.previousRunId,
+        checkpoint_run_id: input.checkpointRunId,
+        read_only: input.readOnly,
+        expected_workspace_root: input.expectedWorkspaceRoot,
+        expected_workspace: input.expectedWorkspace,
+      },
+      "Restoring the task worktree",
       true,
     );
   }
@@ -516,15 +745,63 @@ export class WorkspaceClient {
     };
   }
 
-  runCommand(request: {
+  /**
+   * The user's own skills, from `~/.zoc-studio/skills` (P4 item 22).
+   *
+   * A separate endpoint rather than a `read` with a different path, because that directory is outside
+   * every workspace jail and `confine_for_run` refuses it — correctly. The request carries **no path**,
+   * so there is nothing here a model can influence: the fixed endpoint is what makes reading outside the
+   * jail safe rather than a widening of it.
+   */
+  userSkills(): Promise<
+    WorkspaceOutcome<{
+      readonly root: string;
+      readonly skills: readonly { readonly dir: string; readonly content: string }[];
+    }>
+  > {
+    return this.call(this.options.bridgeUrl, "/user/skills", {}, "Reading your skills", true);
+  }
+
+  commandStatus(
+    expectedWorkspaceRoot: string,
+  ): Promise<WorkspaceOutcome<{ supported: boolean; reason: string | null }>> {
+    return this.call(
+      this.options.bridgeUrl,
+      "/workspace/command-status",
+      { expected_workspace_root: expectedWorkspaceRoot },
+      "Checking command isolation",
+      true,
+    );
+  }
+
+  taskCommandResourceStatus(): Promise<WorkspaceOutcome<TaskCommandResourceStatus>> {
+    return this.call(
+      this.options.bridgeUrl,
+      "/workspace/task-command-resources",
+      {},
+      "Checking task command resource limits",
+      true,
+    );
+  }
+
+  async runCommand(request: {
     command: string;
     args?: readonly string[];
     cwd?: string | null;
     timeoutMs?: number;
     /** The Run, so an isolated one runs in its own worktree (UR9.1). */
     runId?: string;
+    requireIsolation?: boolean;
+    expectedWorkspaceRoot?: string;
+    taskResources?: TaskCommandBudget;
+    signal?: AbortSignal;
   }): Promise<WorkspaceOutcome<RunCommandResult>> {
-    return this.call(
+    const outcome = await this.call<{
+      exit_code: number | null;
+      stdout: string;
+      stderr: string;
+      timed_out: boolean;
+    }>(
       this.options.bridgeUrl,
       "/workspace/run-command",
       {
@@ -533,10 +810,38 @@ export class WorkspaceClient {
         cwd: request.cwd ?? null,
         timeout_ms: request.timeoutMs ?? null,
         run_id: request.runId ?? "",
+        require_isolation: request.requireIsolation ?? false,
+        expected_workspace_root: request.expectedWorkspaceRoot ?? null,
+        ...(request.taskResources === undefined ? {} : { task_resources: request.taskResources }),
       },
       "Running a command",
       true,
+      undefined,
+      request.signal,
     );
+    if (!outcome.ok) return outcome;
+    const value = outcome.value;
+    if (
+      (value.exit_code !== null && !Number.isInteger(value.exit_code)) ||
+      typeof value.stdout !== "string" ||
+      typeof value.stderr !== "string" ||
+      typeof value.timed_out !== "boolean"
+    )
+      return {
+        ok: false,
+        code: "workspace_failed",
+        message: "The command receipt is incomplete.",
+        retryable: false,
+      };
+    return {
+      ok: true,
+      value: {
+        exitCode: value.exit_code,
+        stdout: value.stdout,
+        stderr: value.stderr,
+        timedOut: value.timed_out,
+      },
+    };
   }
 
   /**
@@ -618,12 +923,26 @@ export class WorkspaceClient {
     );
   }
 
+  /** Read the live supervisor, independently of the compatibility status file. */
+  async readyLocalModels(signal?: AbortSignal): Promise<WorkspaceOutcome<unknown>> {
+    const timeout = AbortSignal.timeout(2000);
+    return this.call<unknown>(
+      this.options.bridgeUrl,
+      "/models/ready",
+      {},
+      "Checking local model readiness",
+      true,
+      undefined,
+      signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+    );
+  }
+
   /** Ask Desktop_Core's central gate about the exact destination before provider fetch dispatch. */
-  async checkNetwork(url: string): Promise<WorkspaceOutcome<NetworkCheck>> {
+  async checkNetwork(url: string, cloudInference = false): Promise<WorkspaceOutcome<NetworkCheck>> {
     return this.call<NetworkCheck>(
       this.options.bridgeUrl,
       "/network/check",
-      { url },
+      { url, ...(cloudInference ? { cloud_inference: true } : {}) },
       "Checking the outbound network policy",
       true,
     );
@@ -781,6 +1100,154 @@ export class WorkspaceClient {
     );
     if (!outcome.ok) return outcome;
     return { ok: true, value: outcome.value.messages ?? [] };
+  }
+
+  async transcriptSnapshot(sessionId: string): Promise<WorkspaceOutcome<TranscriptSnapshot>> {
+    const outcome = await this.call<TranscriptSnapshot>(
+      this.options.servicesUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/transcript`,
+      undefined,
+      "Reading the durable session transcript",
+      false,
+    );
+    if (!outcome.ok) return outcome;
+    const value = outcome.value;
+    if (
+      value?.schemaVersion !== 1 ||
+      !Number.isInteger(value.revision) ||
+      value.revision < 0 ||
+      !Array.isArray(value.messages) ||
+      !Array.isArray(value.runJournal) ||
+      !Array.isArray(value.checkpoints)
+    ) {
+      return {
+        ok: false,
+        code: ErrorCode.WORKSPACE_FAILED,
+        message: "The session transcript has an unsupported or invalid format.",
+        retryable: false,
+      };
+    }
+    return outcome;
+  }
+
+  transcriptOperations(
+    sessionId: string,
+    request: TranscriptOperationsRequest,
+  ): Promise<WorkspaceOutcome<TranscriptSnapshot>> {
+    return this.call(
+      this.options.servicesUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/transcript/operations`,
+      request,
+      "Saving the durable session transcript",
+      false,
+    );
+  }
+
+  taskBoard(sessionId: string, workspaceRoot: string): Promise<WorkspaceOutcome<TaskBoard>> {
+    return this.call(
+      this.options.servicesUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/tasks?expectedWorkspaceRoot=${encodeURIComponent(workspaceRoot)}`,
+      undefined,
+      "Reading durable tasks",
+      false,
+    );
+  }
+
+  async dueTaskSessions(
+    workspaceRoot: string,
+    after: string | null,
+    signal: AbortSignal,
+  ): Promise<WorkspaceOutcome<DueTaskSessions>> {
+    const params = new URLSearchParams({ expectedWorkspaceRoot: workspaceRoot });
+    if (after !== null) params.set("after", after);
+    const outcome = await this.call<DueTaskSessions>(
+      this.options.servicesUrl,
+      `/v1/tasks/due-sessions?${params}`,
+      undefined,
+      "Discovering due task schedules",
+      false,
+      undefined,
+      signal,
+    );
+    if (!outcome.ok) return outcome;
+    const id = (value: unknown): value is string =>
+      typeof value === "string" &&
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value) &&
+      (after === null || value > after);
+    const due = outcome.value;
+    if (
+      !Array.isArray(due?.sessions) ||
+      due.sessions.length > 32 ||
+      !due.sessions.every(id) ||
+      new Set(due.sessions).size !== due.sessions.length ||
+      (due.next !== null && (!id(due.next) || due.sessions.some((session) => session > due.next!)))
+    )
+      return {
+        ok: false,
+        code: ErrorCode.WORKSPACE_FAILED,
+        message: "Workspace Services returned an invalid task schedule page.",
+        retryable: false,
+      };
+    return outcome;
+  }
+
+  createTask(
+    sessionId: string,
+    workspaceRoot: string,
+    request: TaskCreateRequest,
+  ): Promise<WorkspaceOutcome<TaskBoard>> {
+    return this.call(
+      this.options.servicesUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/tasks?expectedWorkspaceRoot=${encodeURIComponent(workspaceRoot)}`,
+      request,
+      "Saving a durable task",
+      false,
+    );
+  }
+
+  taskCheckpoint(
+    sessionId: string,
+    workspaceRoot: string,
+    task: TaskRecord,
+  ): Promise<WorkspaceOutcome<TaskBoard>> {
+    return this.call(
+      this.options.servicesUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/tasks/checkpoints?expectedWorkspaceRoot=${encodeURIComponent(workspaceRoot)}`,
+      { expectedRevision: task.revision, task },
+      "Saving a task checkpoint",
+      false,
+    );
+  }
+
+  knowledgeSources(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceOutcome<KnowledgeSnapshot>> {
+    return this.call(
+      this.options.servicesUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/knowledge/sources`,
+      undefined,
+      "Reading workspace knowledge sources",
+      false,
+      undefined,
+      signal,
+    );
+  }
+
+  knowledgeQuery(
+    sessionId: string,
+    request: KnowledgeQueryRequest,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceOutcome<KnowledgeCitation[]>> {
+    return this.call(
+      this.options.servicesUrl,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/knowledge/query`,
+      request,
+      "Retrieving cited workspace knowledge",
+      false,
+      undefined,
+      signal,
+    );
   }
 
   /**

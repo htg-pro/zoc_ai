@@ -17,15 +17,17 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RunLifecyclePart } from "@zoc-studio/shared-types";
 
-import type { ZocUIChunk } from "../build-agent.ts";
+import type { ZocUIChunk, ZocUIMessage } from "../build-agent.ts";
 import { CANCEL_GRACE_MS, RunDriver, RunManager } from "../run-driver.ts";
 import { RunRecord, RunStore, SlotManager } from "../run-store.ts";
+import { isZocDataChunk } from "../writer.ts";
 
 /** A chunk stream under the test's control: `push`, `close`, and nothing else. */
 function controllable(): {
   stream: ReadableStream<ZocUIChunk>;
   push: (chunk: ZocUIChunk) => void;
   close: () => void;
+  fail: (error: unknown) => void;
 } {
   let controller: ReadableStreamDefaultController<ZocUIChunk>;
   const stream = new ReadableStream<ZocUIChunk>({
@@ -37,6 +39,7 @@ function controllable(): {
     stream,
     push: (chunk) => controller.enqueue(chunk),
     close: () => controller.close(),
+    fail: (error) => controller.error(error),
   };
 }
 
@@ -102,6 +105,405 @@ function lifecycleParts(driver: RunDriver): RunLifecyclePart[] {
 /** Yield to the microtask queue so the driver's read loop can advance. */
 const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
+describe("RunDriver: structured recovery checkpoints", () => {
+  it("keeps earlier replay payloads immutable while the SDK reconciles lifecycle parts", async () => {
+    const source = controllable();
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      open: (binding) => {
+        binding.persistOnSettled?.(async () => {});
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.push(lifecycle("running"));
+    await vi.waitFor(() => expect(driver.snapshot()).not.toBeNull());
+    source.push(lifecycle("completed"));
+    source.close();
+    await running;
+    expect(lifecycleParts(driver).map((part) => part.state)).toEqual(["running", "completed"]);
+    for (const entry of driver.record.ring.snapshot())
+      if (isZocDataChunk(entry.chunk)) expect(entry.chunk.data.seq).toBe(entry.seq);
+  });
+
+  it("publishes successful completion only after the final transcript commit", async () => {
+    const source = controllable();
+    let commit!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      commit = resolve;
+    });
+    const finish = vi.fn(async (_messages: readonly ZocUIMessage[]) => pending);
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      open: (binding) => {
+        binding.persistOnSettled?.(finish);
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.push(toolInput("call_1"));
+    source.push(toolOutput("call_1"));
+    source.push(lifecycle("completed"));
+    source.close();
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+    expect(lifecycleParts(driver).some((part) => part.state === "completed")).toBe(false);
+    expect(driver.record.phase).toBe("running");
+    expect(driver.isSettled).toBe(false);
+    // The private final candidate cannot advertise a cursor newer than the public replay ring.
+    expect(driver.snapshot()).toBeNull();
+    expect(driver.cancel()).toBe(false);
+    expect(() => driver.steer({ steeringId: "too-late", text: "change the result" })).toThrow(
+      "stopped accepting",
+    );
+    commit();
+    await running;
+    expect(await driver.settled).toBe("completed");
+    await expect(driver.persistenceSettled()).resolves.toBeUndefined();
+    const saved = finish.mock.calls[0]![0];
+    expect(saved[0]?.metadata?.lastSeq).toBe(driver.record.lastSeq);
+    expect(lifecycleParts(driver).at(-1)?.state).toBe("completed");
+  });
+
+  it.each([false, true])(
+    "keeps an accepted cancellation terminal while its final save is pending (failure=%s)",
+    async (failSave) => {
+      const source = controllable();
+      let releaseSave!: () => void;
+      let rejectSave!: (error: Error) => void;
+      const pending = new Promise<void>((resolve, reject) => {
+        releaseSave = resolve;
+        rejectSave = reject;
+      });
+      const error = new Error("cancelled transcript save failed");
+      const finish = vi.fn(async () => pending);
+      const driver = new RunDriver({
+        record: record(),
+        messageId: "msg_1",
+        graceMs: 5,
+        open: (binding) => {
+          binding.persistOnSettled?.(finish);
+          return source.stream;
+        },
+      });
+      const running = driver.start();
+      await settle();
+      source.push({ type: "start", messageId: "msg_1" });
+      source.push(toolInput("call_1"));
+      source.push(toolOutput("call_1"));
+      expect(driver.cancel()).toBe(true);
+      // An uncooperative provider can still produce success after accepting abort.
+      source.push(lifecycle("completed"));
+      source.close();
+      try {
+        await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+        await expect(driver.settled).resolves.toBe("cancelled");
+        expect(driver.record.phase).toBe("cancelled");
+        expect(lifecycleParts(driver).some((part) => part.state === "completed")).toBe(false);
+      } finally {
+        if (failSave) rejectSave(error);
+        else releaseSave();
+        await running;
+      }
+      if (failSave) await expect(driver.persistenceSettled()).rejects.toBe(error);
+      else await expect(driver.persistenceSettled()).resolves.toBeUndefined();
+      expect(await driver.settled).toBe("cancelled");
+      expect(lifecycleParts(driver).at(-1)?.state).toBe("cancelled");
+    },
+  );
+
+  it("reports a failed final commit without publishing successful completion", async () => {
+    const source = controllable();
+    const error = new Error("final transcript storage unavailable");
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      open: (binding) => {
+        binding.persistOnSettled?.(async () => {
+          throw error;
+        });
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.push(toolInput("call_1"));
+    source.push(toolOutput("call_1"));
+    source.push(lifecycle("completed"));
+    source.close();
+    await running;
+    expect(await driver.settled).toBe("failed");
+    expect(driver.record.phase).toBe("failed");
+    await expect(driver.persistenceSettled()).rejects.toBe(error);
+    expect(lifecycleParts(driver).some((part) => part.state === "completed")).toBe(false);
+    expect(lifecycleParts(driver).at(-1)).toMatchObject({
+      state: "failed",
+      code: "transcript_save_failed",
+    });
+    const chunks = driver.record.ring.snapshot();
+    expect(
+      chunks.some(
+        (entry) =>
+          (entry.chunk as { data?: { code?: string } }).data?.code === "transcript_save_failed",
+      ),
+    ).toBe(true);
+    expect(chunks.some((entry) => entry.chunk.type === "tool-output-available")).toBe(true);
+    expect(chunks.map((entry) => entry.seq)).toEqual(chunks.map((_, index) => index + 1));
+  });
+
+  it("also refuses implicit success when its final transcript commit fails", async () => {
+    const source = controllable();
+    const error = new Error("final transcript storage unavailable");
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      open: (binding) => {
+        binding.persistOnSettled?.(async () => {
+          throw error;
+        });
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.close();
+    await running;
+    expect(await driver.settled).toBe("failed");
+    await expect(driver.persistenceSettled()).rejects.toBe(error);
+    expect(lifecycleParts(driver)).toMatchObject([
+      { state: "failed", code: "transcript_save_failed" },
+    ]);
+  });
+
+  it("snapshots structured tool receipts with an exact cursor and persists partial output", async () => {
+    const source = controllable();
+    const checkpoint = vi.fn(async () => {});
+    const finish = vi.fn(async () => {});
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      open: (binding) => {
+        binding.persistOnCheckpoint?.(checkpoint);
+        binding.persistOnSettled?.(finish);
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.push({ type: "text-start", id: "text" });
+    source.push({ type: "text-delta", id: "text", delta: "Partial answer" });
+    source.push(toolInput("call_1"));
+    source.push(toolOutput("call_1"));
+    await settle();
+    await driver.checkpointNow();
+    const snapshot = driver.snapshot()!;
+    expect(snapshot.lastSeq).toBe(driver.lastSeq);
+    expect(snapshot.message.parts).toMatchObject([
+      { type: "text", text: "Partial answer" },
+      {
+        type: "tool-workspace_run_command",
+        state: "output-available",
+        toolCallId: "call_1",
+        output: "done",
+      },
+    ]);
+    expect(checkpoint).toHaveBeenCalledWith([snapshot.message], false, snapshot.lastSeq);
+    snapshot.message.parts.splice(0);
+    expect(driver.snapshot()!.message.parts).toHaveLength(2);
+    expect(finish).not.toHaveBeenCalled();
+    source.push(lifecycle("completed"));
+    source.close();
+    await running;
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+  });
+
+  it("stops before more effects when a checkpoint cannot be persisted", async () => {
+    const source = controllable();
+    const error = new Error("storage disconnected");
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      graceMs: 1,
+      open: (binding) => {
+        binding.persistOnCheckpoint?.(async () => {
+          throw error;
+        });
+        binding.persistOnSettled?.(async () => {});
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.push(toolInput("call_1"));
+    await settle();
+    await expect(driver.checkpointNow()).rejects.toThrow("storage disconnected");
+    expect(await driver.settled).toBe("cancelled");
+    expect(
+      driver.record.ring
+        .snapshot()
+        .some(
+          (entry) =>
+            (entry.chunk as { data?: { code?: string } }).data?.code === "transcript_save_failed",
+        ),
+    ).toBe(true);
+    source.close();
+    await running;
+  });
+
+  it("keeps a checkpoint failure terminal even when the final partial save succeeds", async () => {
+    const source = controllable();
+    const error = new Error("checkpoint disk failure");
+    const checkpoint = vi.fn().mockRejectedValueOnce(error).mockResolvedValue(undefined);
+    const finish = vi.fn(async () => {});
+    const onInternalError = vi.fn();
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      graceMs: 1,
+      onInternalError,
+      open: (binding) => {
+        binding.persistOnCheckpoint?.(checkpoint);
+        binding.persistOnSettled?.(finish);
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.push(toolInput("call_1"));
+    await expect(driver.checkpointNow()).rejects.toBe(error);
+    await expect(driver.checkpointNow()).rejects.toBe(error);
+    await driver.settled;
+    source.close();
+    await running;
+    await expect(driver.checkpointNow()).rejects.toBe(error);
+    await expect(driver.persistenceSettled()).rejects.toBe(error);
+    expect(checkpoint).toHaveBeenCalledOnce();
+    expect(finish).toHaveBeenCalledOnce();
+    expect(onInternalError).toHaveBeenCalledOnce();
+    expect(onInternalError).toHaveBeenCalledWith(error);
+  });
+
+  it("never retries a queued save after an earlier checkpoint fails", async () => {
+    const source = controllable();
+    const error = new Error("first checkpoint failed");
+    let rejectSave!: (error: unknown) => void;
+    const checkpoint = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      graceMs: 1,
+      open: (binding) => {
+        binding.persistOnCheckpoint?.(checkpoint);
+        binding.persistOnSettled?.(async () => {});
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.push({ type: "text-start", id: "text" });
+    source.push({ type: "text-delta", id: "text", delta: "first" });
+    const first = expect(driver.checkpointNow()).rejects.toBe(error);
+    await vi.waitFor(() => expect(checkpoint).toHaveBeenCalledOnce());
+    source.push({ type: "text-delta", id: "text", delta: " later" });
+    const second = expect(driver.checkpointNow()).rejects.toBe(error);
+    await settle();
+    rejectSave(error);
+    await Promise.all([first, second]);
+    source.close();
+    await running;
+    expect(checkpoint).toHaveBeenCalledOnce();
+    await expect(driver.persistenceSettled()).rejects.toBe(error);
+  });
+
+  it("refuses further work when cancellation arrives during a successful save", async () => {
+    const source = controllable();
+    let resolveSave!: () => void;
+    const checkpoint = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      graceMs: 1,
+      open: (binding) => {
+        binding.persistOnCheckpoint?.(checkpoint);
+        binding.persistOnSettled?.(async () => {});
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    source.push({ type: "start", messageId: "msg_1" });
+    source.push(toolInput("call_1"));
+    const saving = expect(driver.checkpointNow()).rejects.toMatchObject({ name: "AbortError" });
+    await vi.waitFor(() => expect(checkpoint).toHaveBeenCalledOnce());
+    driver.cancel();
+    resolveSave();
+    await saving;
+    source.close();
+    await running;
+    await expect(driver.persistenceSettled()).resolves.toBeUndefined();
+  });
+
+  it("stops when a structured checkpoint cannot be assembled", async () => {
+    const source = controllable();
+    const checkpoint = vi.fn(async () => {});
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      graceMs: 1,
+      open: (binding) => {
+        binding.persistOnCheckpoint?.(checkpoint);
+        binding.persistOnSettled?.(async () => {});
+        return source.stream;
+      },
+    });
+    const running = driver.start();
+    await settle();
+    await expect(driver.checkpointNow()).rejects.toThrow("not available");
+    expect(driver.record.abort.signal.aborted).toBe(true);
+    expect(checkpoint).not.toHaveBeenCalled();
+    source.close();
+    await running;
+    await expect(driver.persistenceSettled()).rejects.toThrow("not available");
+  });
+
+  it("does not authorize work without registered durable persistence", async () => {
+    const source = controllable();
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      graceMs: 1,
+      open: () => source.stream,
+    });
+    const running = driver.start();
+    await settle();
+    await expect(driver.checkpointNow()).rejects.toThrow("not registered");
+    expect(driver.record.abort.signal.aborted).toBe(true);
+    source.close();
+    await running;
+  });
+});
+
 describe("RunDriver: the seq space", () => {
   it("numbers every chunk from 1, with no gaps, in emission order (R7.7)", async () => {
     const source = controllable();
@@ -145,6 +547,43 @@ describe("RunDriver: the seq space", () => {
     await running;
 
     expect(await driver.settled).toBe("completed");
+    expect(lifecycleParts(driver).at(-1)?.state).toBe("completed");
+  });
+
+  it("fails a broken response stream instead of reporting successful completion", async () => {
+    const source = controllable();
+    const onInternalError = vi.fn();
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      open: () => source.stream,
+      onInternalError,
+    });
+    const running = driver.start();
+    await settle();
+    source.fail(new Error("the response socket disappeared"));
+    await running;
+
+    expect(await driver.settled).toBe("failed");
+    expect(lifecycleParts(driver).at(-1)?.state).toBe("failed");
+    expect(onInternalError).toHaveBeenCalledOnce();
+    expect(source.stream.locked).toBe(false);
+  });
+
+  it("fails a native SDK error chunk even when the stream closes normally", async () => {
+    const source = controllable();
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      open: () => source.stream,
+    });
+    const running = driver.start();
+    source.push({ type: "error", errorText: "The request failed." });
+    source.close();
+    await running;
+
+    expect(await driver.settled).toBe("failed");
+    expect(lifecycleParts(driver).at(-1)?.state).toBe("failed");
   });
 
   it("reports a Run whose stream could never be opened, rather than hanging", async () => {
@@ -170,6 +609,26 @@ describe("RunDriver: the seq space", () => {
 });
 
 describe("RunDriver: cancellation (R16.1)", () => {
+  it("keeps cancellation as the outcome when opening the stream aborts", async () => {
+    let rejectOpen!: (error: unknown) => void;
+    const driver = new RunDriver({
+      record: record(),
+      messageId: "msg_1",
+      graceMs: 100,
+      open: () =>
+        new Promise((_resolve, reject) => {
+          rejectOpen = reject;
+        }),
+    });
+    const running = driver.start();
+    driver.cancel();
+    rejectOpen(new DOMException("Aborted", "AbortError"));
+    await running;
+
+    expect(await driver.settled).toBe("cancelled");
+    expect(lifecycleParts(driver).map((part) => part.state)).toEqual(["cancelled"]);
+  });
+
   it("aborts the signal the Run was dispatched with", async () => {
     const source = controllable();
     const seen: AbortSignal[] = [];
@@ -346,6 +805,31 @@ describe("RunDriver: cancellation (R16.1)", () => {
 });
 
 describe("RunManager: admission and the queue drain (R25.1, R25.2)", () => {
+  it("releases drivers when the corresponding finished records are pruned", async () => {
+    const store = new RunStore({ maxRetained: 2 });
+    const instance = new RunManager({
+      store,
+      slots: new SlotManager({ capacity: 1, isLocal: () => false }),
+    });
+    for (const runId of ["old", "recent", "current"]) {
+      const { driver } = instance.submit({
+        runId,
+        messageId: `msg_${runId}`,
+        sessionId: "s1",
+        provider: "openai",
+        model: "gpt-4o",
+        conversationMode: "agent",
+        permissionMode: "ask",
+        open: () => new ReadableStream({ start: (controller) => controller.close() }),
+      });
+      await driver.settled;
+    }
+
+    expect(instance.record("old")).toBeNull();
+    expect(instance.driver("old")).toBeNull();
+    expect(instance.driver("recent")).not.toBeNull();
+  });
+
   function manager(capacity: number): {
     manager: RunManager;
     sources: Map<string, ReturnType<typeof controllable>>;
@@ -550,6 +1034,21 @@ describe("RunManager: isolation happens at admission (UR9.5)", () => {
     harness.resolveIsolation();
     await settle();
     expect(harness.sources.has("run_a")).toBe(true);
+  });
+
+  it("does not dispatch a Run cancelled while its worktree is being prepared", async () => {
+    const harness = isolatingManager(1);
+    const { driver } = harness.submit("run_cancelled");
+    await settle();
+    harness.manager.cancel("run_cancelled");
+    // Resolve during the cancellation grace, before the timer could close it.
+    harness.resolveIsolation();
+    await driver.settled;
+    await settle();
+
+    expect(harness.sources.has("run_cancelled")).toBe(false);
+    expect(driver.record.phase).toBe("cancelled");
+    expect(lifecycleParts(driver).at(-1)?.state).toBe("cancelled");
   });
 
   it("leaves a Run that asked for nothing exactly as it was", async () => {

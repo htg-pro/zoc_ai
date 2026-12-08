@@ -12,6 +12,7 @@ function makeSession(id: string, updatedAt: string, status: SessionStatus = "act
     id,
     title: id,
     status,
+    pinned: false,
     workspace_root: "/tmp/ws",
     created_at: "2024-01-01T00:00:00.000Z",
     updated_at: updatedAt,

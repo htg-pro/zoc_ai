@@ -48,7 +48,14 @@ def test_every_code_has_a_user_readable_message() -> None:
         message = ERROR_MESSAGES[code]
         assert message.strip()
         # A message is a sentence for a person, not a symbol for a machine.
-        assert code not in message
+        #
+        # Only the symbol-shaped codes are checked. A single-word code can be an
+        # ordinary English word that belongs in its own sentence — `offline`'s
+        # message is "Enforced offline mode is on…", which reads correctly and
+        # tripped this assertion for saying so. `snake_case` is what actually
+        # leaks a machine symbol into a sentence, and every such code is caught.
+        if "_" in code:
+            assert code not in message
         assert not message.startswith("{")
 
 

@@ -214,8 +214,16 @@ export function finishRun(
   });
 }
 
-/** Human duration for a run card ("1m 04s"). */
-export function runDuration(run: TrackedRun, now: number): string {
+/**
+ * Human duration for a run card ("1m 04s").
+ *
+ * Takes the two timestamps rather than a whole `TrackedRun` — the same `Pick` the
+ * five predicates above use — so a *finished* run read back from the run history
+ * can be formatted by this function instead of by a second copy of the same
+ * arithmetic. `TrackedRun` is the in-flight bookkeeping shape and a stored run is
+ * not one of those.
+ */
+export function runDuration(run: Pick<TrackedRun, "startedAt" | "endedAt">, now: number): string {
   const end = run.endedAt ?? now;
   const seconds = Math.max(0, Math.round((end - run.startedAt) / 1000));
   if (seconds < 60) return `${seconds}s`;

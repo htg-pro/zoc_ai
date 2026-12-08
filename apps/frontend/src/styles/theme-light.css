@@ -1,0 +1,55 @@
+/* The light palette — 05-settings-pages.md §5.2: "Light must actually work — derive it from the same
+ * token names (that is why tokens are CSS variables), do not ship a broken light mode."
+ *
+ * Same names, inverted ladder. The dark set climbs from the window (#0b0c0e) to the control (#1e2126);
+ * this one descends from the window (#f4f5f7) to the control (#e2e5ea), so "bg-3 is the interactive
+ * surface" stays true in both and no component has to know which theme is on.
+ *
+ * ## Why this is a separate file
+ *
+ * `src/__tests__/token-contrast.test.ts` reads `theme.css` and asserts that `styles/tokens.ts` mirrors
+ * it exactly — a second `--color-bg-0` in that file would make the mirror ambiguous and the guard
+ * meaningless. The light values are mirrored as `LIGHT_TOKEN_VALUES` instead, and the same contrast
+ * pairs are measured over both.
+ *
+ * ## The accent trio is not here
+ *
+ * `lib/appearance.ts` owns `--color-accent`, `--color-accent-soft` and `--color-on-accent` in both
+ * themes, because the user picks one of seven and the theme decides what to do with it: light mode
+ * darkens the swatch so `text-accent` stays legible on white, and flips the glyph on an accent fill to
+ * near-white. Declaring them here would be overridden by that inline style anyway.
+ *
+ * The five tone colours *are* re-declared: #3fb950 on white is 2.4:1, which is not a legible "added"
+ * label, while #1a7f37 is 4.6:1.
+ */
+
+:root[data-theme="light"] {
+  --color-bg-0: #f4f5f7;
+  --color-bg-1: #ffffff;
+  --color-bg-2: #f7f8fa;
+  --color-bg-3: #e2e5ea;
+  --color-border: #d8dce2;
+  --color-border-2: #c2c8d0;
+
+  --color-text-0: #0d1117;
+  --color-text-1: #1f2328;
+  --color-text-2: #4a5159;
+  --color-text-3: #585f68;
+
+  --color-add: #1a7f37;
+  --color-del: #cf222e;
+  --color-warn: #9a6700;
+  --color-info: #0969da;
+  --color-violet: #6639ba;
+
+  --color-add-soft: #1a7f371a;
+  --color-del-soft: #cf222e1a;
+  --color-warn-soft: #9a67001a;
+  --color-info-soft: #0969da1a;
+  --color-violet-soft: #6639ba1a;
+
+  --color-diff-add: #1a7f371f;
+  --color-diff-del: #cf222e1f;
+
+  --color-backdrop: #1f2328b3;
+}

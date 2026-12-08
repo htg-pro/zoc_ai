@@ -8,8 +8,21 @@
  * storage, ui).
  */
 import { getActiveSelection, getActiveText, setActiveText } from "./editor-actions";
-import { getAgentClient, type AgentClient } from "./agent-client";
-import { useApp } from "./store";
+import { readWorkingPage } from "@/screens/working-page-store";
+import { presentExtensionRun } from "./extension-run-presentation";
+import {
+  commandCapability,
+  postCommandRun,
+  postAgentCancel,
+  waitForCommandRun,
+} from "./canonical-run-client";
+import { getWorkspaceServicesClient } from "./workspace-services-client";
+import {
+  parsePluginCommand,
+  type PluginCommandInput,
+  type PluginCommandOwner,
+  type PluginCommandResult,
+} from "./plugin-command";
 import type { Decision } from "./permissions-engine";
 import {
   createPluginSandbox,
@@ -25,7 +38,8 @@ import {
   setPluginCommandInvoker,
   subscribePlugins,
 } from "./plugins";
-import { checkAction } from "./trust";
+import { checkAction, getTrustConfig } from "./trust";
+import { notify } from "./notify";
 
 export interface ReconcilePlan {
   load: Array<[string, string]>;
@@ -117,73 +131,107 @@ export function initPluginRuntime(sandbox: PluginSandbox): () => void {
 }
 
 export interface PluginTerminalRunOptions {
-  client?: Pick<AgentClient, "spawnTerminal" | "stopTerminal" | "terminalStream">;
-  platform?: "unix" | "windows";
-  cwd?: string | null;
-  timeoutMs?: number;
-  maxOutputChars?: number;
+  workspaceRoot?: string;
+  owner?: PluginCommandOwner;
+  qualify?: typeof commandCapability;
+  admit?: typeof postCommandRun;
+  present?: typeof presentExtensionRun;
+  wait?: typeof waitForCommandRun;
+  cancel?: typeof postAgentCancel;
+  createSession?: (workspaceRoot: string, pluginId: string) => Promise<{ id: string }>;
 }
 
-/** Execute one plugin command through the confined gateway terminal API. */
+/** Exact argv, human approval, durable history and cancellation share the canonical runtime. */
 export async function runPluginTerminalCommand(
-  command: string,
+  raw: unknown,
   options: PluginTerminalRunOptions = {},
-): Promise<string> {
-  if (command.trim() === "" || command.length > 32_768) {
-    throw new Error("Plugin terminal command must contain 1–32768 characters.");
-  }
-  const client = options.client ?? (await getAgentClient());
-  const platform =
-    options.platform ??
-    (typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent) ? "windows" : "unix");
-  const executable = platform === "windows" ? "cmd.exe" : "/bin/sh";
-  const args = platform === "windows" ? ["/d", "/s", "/c", command] : ["-lc", command];
-  const cwd = options.cwd ?? useApp.getState().workspaceRoot ?? undefined;
-  const session = await client.spawnTerminal(executable, {
-    args,
-    ...(cwd ? { cwd } : {}),
-    cols: 120,
-    rows: 30,
-  });
-  const abort = new AbortController();
-  const timeoutMs = Math.max(1, options.timeoutMs ?? 30_000);
-  const maxOutput = Math.max(128, options.maxOutputChars ?? 64 * 1024);
-  const truncatedMarker = "\n[plugin output truncated]";
-  let output = "";
-  let truncated = false;
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    abort.abort();
-    void client.stopTerminal(session.id).catch(() => undefined);
-  }, timeoutMs);
-
+): Promise<PluginCommandResult> {
+  const input = parsePluginCommand(raw);
+  const workspaceRoot = options.workspaceRoot ?? readWorkingPage().workspaceRoot;
+  if (!workspaceRoot)
+    throw new Error("Open a trusted workspace before running an extension command.");
+  const owner = options.owner ?? {
+    pluginId: "extension",
+    invocationId: crypto.randomUUID(),
+    signal: new AbortController().signal,
+  };
+  owner.signal.throwIfAborted();
+  const policy = getTrustConfig(workspaceRoot);
+  const verdict = checkAction(
+    {
+      kind: "terminal",
+      name: input.command,
+      argv: [input.command, ...input.args],
+      ...(input.cwd ? { target: input.cwd } : {}),
+    },
+    workspaceRoot,
+  );
+  if (verdict.effect === "deny") throw new Error(verdict.reason);
+  const { endpoint, capability } = await (options.qualify ?? commandCapability)(
+    workspaceRoot,
+    owner.signal,
+  );
+  owner.signal.throwIfAborted();
+  const createSession =
+    options.createSession ??
+    (async (root: string, pluginId: string) => {
+      const client = await getWorkspaceServicesClient();
+      return client.createSession({
+        title: `Extension ${pluginId}: ${input.command}`.slice(0, 200),
+        workspace_root: root,
+        provider: "extension-command",
+        model: "command",
+      });
+    });
+  const session = await createSession(workspaceRoot, owner.pluginId);
+  owner.signal.throwIfAborted();
+  const request = {
+    ...input,
+    sessionId: session.id,
+    pluginId: owner.pluginId,
+    userMessageId: `user_extension_${owner.invocationId}`,
+    idempotencyKey: `extension:${owner.invocationId}`,
+    workspaceRoot,
+    workspaceGeneration: capability.workspaceGeneration,
+    policy: {
+      trust: policy.trust,
+      runMode: policy.runMode,
+      commandAllowlist: [...policy.commandAllowlist],
+      mcpAllowlist: [...policy.mcpAllowlist],
+      networkAllowlist: [...policy.networkAllowlist],
+      protectDeletions: policy.protectDeletions,
+      protectDotfiles: policy.protectDotfiles,
+      protectExternal: policy.protectExternal,
+    },
+  };
+  const admitted = await (options.admit ?? postCommandRun)(request, endpoint, owner.signal);
+  let cancellation: Promise<void> | undefined;
+  const cancel = () => {
+    cancellation ??= (options.cancel ?? postAgentCancel)(admitted.runId);
+    void cancellation.catch(() => undefined);
+  };
+  owner.signal.addEventListener("abort", cancel, { once: true });
   try {
-    for await (const event of client.terminalStream(session.id, abort.signal)) {
-      if (event.type === "data" && !truncated) {
-        const combined = output + event.chunk;
-        if (combined.length > maxOutput) {
-          output =
-            combined.slice(0, Math.max(0, maxOutput - truncatedMarker.length)) + truncatedMarker;
-          truncated = true;
-        } else {
-          output = combined;
-        }
-      } else if (event.type === "error") {
-        throw new Error(event.message);
-      } else if (event.type === "exit") {
-        break;
-      }
+    if (owner.signal.aborted) {
+      cancel();
+      owner.signal.throwIfAborted();
     }
+    await (options.present ?? presentExtensionRun)({ ...admitted, workspaceRoot });
+    owner.signal.throwIfAborted();
+    return await (options.wait ?? waitForCommandRun)(admitted.runId, owner.signal);
   } catch (error) {
-    if (!timedOut) throw error;
+    cancel();
+    try {
+      await cancellation;
+    } catch (failure) {
+      throw new Error(
+        `The command could not complete and cancellation failed: ${failure instanceof Error ? failure.message : String(failure)}. Inspect run ${admitted.runId} before retrying.`,
+      );
+    }
+    throw error;
   } finally {
-    clearTimeout(timer);
-    abort.abort();
-    await client.stopTerminal(session.id).catch(() => undefined);
+    owner.signal.removeEventListener("abort", cancel);
   }
-  if (timedOut) throw new Error(`Plugin terminal command timed out after ${timeoutMs} ms.`);
-  return output;
 }
 
 function pluginStoragePart(value: string): string {
@@ -197,23 +245,55 @@ function pluginStorageKey(pluginId: string, key: string): string {
   return `zoc.plugin.kv.${pluginStoragePart(pluginId)}.${pluginStoragePart(key)}`;
 }
 
+function requirePluginEditorAccess(write: boolean): void {
+  const root = readWorkingPage().workspaceRoot;
+  if (!root || getTrustConfig(root).trust !== "trusted")
+    throw new Error("Extension editor access requires an open trusted workspace.");
+  const decision = checkAction(
+    { kind: "plugin", name: write ? "editor.setText" : "editor.read", readOnly: !write },
+    root,
+  );
+  if (decision.effect !== "allow") throw new Error(decision.reason);
+}
+
 /**
- * Build a sandbox with real worker, gateway-terminal, editor, namespaced
+ * Build a sandbox with real worker, editor, namespaced
  * storage, command-registration, and failure-isolation dependencies.
  */
 export function createDefaultPluginSandbox(
-  runTerminal?: (command: string) => Promise<string>,
+  runTerminal?: (
+    command: PluginCommandInput,
+    owner: PluginCommandOwner,
+  ) => Promise<PluginCommandResult>,
 ): PluginSandbox {
   const deps: SandboxDeps = {
     workerFactory: () =>
       new Worker("/plugin-host.js", { type: "module" }) as unknown as SandboxWorker,
-    checkTerminalPermission: (command: string): Decision =>
-      checkAction({ kind: "terminal", name: command }),
-    runTerminal: runTerminal ?? runPluginTerminalCommand,
+    checkTerminalPermission: (command): Decision =>
+      checkAction(
+        {
+          kind: "terminal",
+          name: command.command,
+          argv: [command.command, ...command.args],
+          ...(command.cwd ? { target: command.cwd } : {}),
+        },
+        readWorkingPage().workspaceRoot,
+      ),
+    ...(runTerminal ? {} : { terminalApproval: "canonical" as const }),
+    runTerminal: runTerminal ?? ((command, owner) => runPluginTerminalCommand(command, { owner })),
     editor: {
-      getText: () => getActiveText(),
-      setText: (text: string) => setActiveText(text),
-      getSelection: () => getActiveSelection() ?? "",
+      getText: () => {
+        requirePluginEditorAccess(false);
+        return getActiveText();
+      },
+      setText: (text: string) => {
+        requirePluginEditorAccess(true);
+        setActiveText(text);
+      },
+      getSelection: () => {
+        requirePluginEditorAccess(false);
+        return getActiveSelection() ?? "";
+      },
     },
     storage: {
       get: (pluginId: string, key: string) => {
@@ -231,7 +311,17 @@ export function createDefaultPluginSandbox(
     },
     ui: {
       showMessage: (message: string, level: string) => {
-        console.info(`[plugin:${level}] ${message}`);
+        if (!message.trim() || message.length > 4096)
+          throw new Error("Extension messages must contain 1–4096 characters.");
+        const show =
+          level === "error"
+            ? notify.error
+            : level === "warning"
+              ? notify.warning
+              : level === "success"
+                ? notify.success
+                : notify.info;
+        show(message);
       },
     },
     onRegisterCommand: (pluginId: string, commandId: string) => {

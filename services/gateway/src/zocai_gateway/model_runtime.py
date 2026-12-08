@@ -9,6 +9,7 @@ and never logs credentials.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -18,9 +19,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from zocai_gateway.errors import ErrorCode
 from zocai_gateway.mode_router import AgentRunRequest
+from zocai_gateway.net_guard import OFFLINE_ERROR, offline_mode_enabled
 
 __all__ = [
     "PROVIDER_NATIVE_TOOLS",
@@ -49,6 +52,32 @@ _STREAM_DONE = object()
 
 class ModelRuntimeError(RuntimeError):
     """Raised when a configured model endpoint cannot produce text."""
+
+
+class OfflineModelError(ModelRuntimeError):
+    """Enforced offline mode permits inference only on the local machine."""
+
+    code: str = ErrorCode.OFFLINE
+
+
+def is_local_inference_url(url: str | None) -> bool:
+    try:
+        parsed = urlparse(url or "")
+        if parsed.scheme not in {"http", "https"}:
+            return False
+        host = parsed.hostname or ""
+        return host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def ensure_model_network_allowed(url: str) -> None:
+    if offline_mode_enabled() and not is_local_inference_url(url):
+        raise OfflineModelError(OFFLINE_ERROR)
+
+
+def _prior_messages(request: AgentRunRequest) -> list[dict[str, str]]:
+    return [{"role": turn.role, "content": turn.content} for turn in request.history]
 
 
 class ProviderAuthError(ModelRuntimeError):
@@ -271,7 +300,7 @@ def generate_text(
 ) -> str | None:
     """Generate a response with the selected provider, or ``None`` if unset."""
 
-    provider = (request.provider or "").strip()
+    provider = (request.provider or "").strip().lower()
     model = (request.model or "").strip()
     base_url = (request.base_url or "").strip().rstrip("/")
     api_key = (request.api_key or "").strip()
@@ -319,7 +348,7 @@ def generate_text_stream(
     callers pass nothing and are unaffected (§3.3 R11.4).
     """
 
-    provider = (request.provider or "").strip()
+    provider = (request.provider or "").strip().lower()
     model = (request.model or "").strip()
     base_url = (request.base_url or "").strip().rstrip("/")
     api_key = (request.api_key or "").strip()
@@ -409,6 +438,8 @@ def generate_with_tools(
                     tool_history=tool_history,
                     timeout=timeout,
                 )
+        except (ProviderAuthError, OfflineModelError, ModelContextWindowError):
+            raise
         except ModelRuntimeError:
             # Capability probe failed → fall back to the prompted-tool protocol.
             pass
@@ -439,6 +470,7 @@ def _openai_tools_chat(
     messages: list[dict[str, Any]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
+    messages.extend(_prior_messages(request))
     messages.append({"role": "user", "content": request.prompt})
     messages.extend(_openai_history_messages(tool_history))
     payload: dict[str, Any] = {
@@ -496,7 +528,10 @@ def _anthropic_tools_messages(
         "x-api-key": api_key,
         "anthropic-version": "2023-06-01",
     }
-    messages: list[dict[str, Any]] = [{"role": "user", "content": request.prompt}]
+    messages: list[dict[str, Any]] = [
+        *_prior_messages(request),
+        {"role": "user", "content": request.prompt},
+    ]
     messages.extend(_anthropic_history_messages(tool_history))
     payload: dict[str, Any] = {
         "model": model,
@@ -615,6 +650,8 @@ def _openai_history_messages(
                     "content": entry.get("content") or "",
                 }
             )
+        elif role == "user":
+            messages.append({"role": "user", "content": entry.get("content") or ""})
     return messages
 
 
@@ -653,6 +690,8 @@ def _anthropic_history_messages(
                     ],
                 }
             )
+        elif role == "user":
+            messages.append({"role": "user", "content": entry.get("content") or ""})
     return messages
 
 
@@ -662,11 +701,15 @@ def _prompted_history_text(tool_history: Sequence[Mapping[str, Any]]) -> str:
     for entry in tool_history:
         role = entry.get("role")
         if role == "assistant":
+            if entry.get("content"):
+                lines.append(f"Assistant: {entry['content']}")
             for call in entry.get("tool_calls") or []:
                 arguments = json.dumps(dict(call.get("arguments") or {}))
                 lines.append(f"Called {call.get('name') or ''}({arguments})")
         elif role == "tool":
             lines.append(f"Observation: {entry.get('content') or ''}")
+        elif role == "user":
+            lines.append(f"User: {entry.get('content') or ''}")
     return "\n".join(lines)
 
 
@@ -827,6 +870,7 @@ def _openai_compatible_chat(
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
+    messages.extend(_prior_messages(request))
     messages.append({"role": "user", "content": prompt})
     payload = {
         "model": model,
@@ -880,6 +924,7 @@ def _openai_compatible_chat_stream(
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
+    messages.extend(_prior_messages(request))
     messages.append({"role": "user", "content": prompt})
     payload = {
         "model": model,
@@ -1062,11 +1107,21 @@ def probe_local_health(base_url: str, timeout: float = LOCAL_HEALTH_TIMEOUT) -> 
     clean = (base_url or "").strip().rstrip("/")
     if not clean:
         return False
+    # The inference adapter accepts either the server root or its OpenAI API
+    # prefix. llama.cpp serves readiness at the root in both cases.
+    if clean.endswith("/v1/chat/completions"):
+        clean = clean[: -len("/v1/chat/completions")]
+    elif clean.endswith("/v1"):
+        clean = clean[: -len("/v1")]
+    try:
+        ensure_model_network_allowed(clean)
+    except OfflineModelError:
+        return False
     httpx = _import_httpx()
     bounded = max(0.1, float(timeout))
     limit = httpx.Timeout(bounded, connect=bounded, read=bounded, write=bounded, pool=bounded)
     try:
-        with httpx.Client(timeout=limit) as client:
+        with httpx.Client(timeout=limit, trust_env=not is_local_inference_url(clean)) as client:
             response = client.get(f"{clean}/health")
     except Exception:
         return False
@@ -1178,7 +1233,7 @@ def _anthropic_messages(
     payload: dict[str, Any] = {
         "model": model,
         "max_tokens": _positive_int(request.max_tokens, default=1024),
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [*_prior_messages(request), {"role": "user", "content": prompt}],
     }
     if stop:
         payload["stop_sequences"] = list(stop)
@@ -1255,10 +1310,16 @@ def _post_json(
     *,
     provider: str | None = None,
 ) -> dict[str, Any]:
+    ensure_model_network_allowed(url)
     httpx = _import_httpx()
 
     try:
-        with _inference_scope(), httpx.Client(timeout=_http_timeout(timeout)) as client:
+        with (
+            _inference_scope(),
+            httpx.Client(
+                timeout=_http_timeout(timeout), trust_env=not is_local_inference_url(url)
+            ) as client,
+        ):
             response = client.post(url, headers=dict(headers), json=dict(payload))
     except httpx.HTTPError as exc:
         raise ModelRuntimeError(str(exc)) from exc
@@ -1291,11 +1352,14 @@ def _stream_json_lines(
     *,
     provider: str | None = None,
 ) -> Iterator[dict[str, Any]]:
+    ensure_model_network_allowed(url)
     httpx = _import_httpx()
     try:
         with (
             _inference_scope(),
-            httpx.Client(timeout=_http_timeout(timeout)) as client,
+            httpx.Client(
+                timeout=_http_timeout(timeout), trust_env=not is_local_inference_url(url)
+            ) as client,
             client.stream(
                 "POST",
                 url,
@@ -1314,6 +1378,7 @@ def _stream_json_lines(
                     raise context_error
                 raise ModelRuntimeError(f"http {response.status_code}: {detail}")
             for line in response.iter_lines():
+                ensure_model_network_allowed(url)
                 frame = _parse_stream_line(line)
                 if frame is _STREAM_DONE:
                     break

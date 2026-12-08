@@ -10,10 +10,19 @@
  */
 
 import { useApp } from "@/lib/store";
+import { getTrustConfig, isActiveTrustWorkspace } from "@/lib/trust";
 import type { LspClient } from "./lsp-client";
 
 /** The three allowlisted logical language-server names (mirrors `lsp.py`). */
 export type ServerName = "typescript-language-server" | "pyright" | "rust-analyzer";
+
+/** Language servers may start workspace tooling while indexing. */
+export function languageServerTrustIssue(root?: string): string | null {
+  if (!isActiveTrustWorkspace(root)) return "Open this workspace to use its language server.";
+  return getTrustConfig(root).trust === "trusted"
+    ? null
+    : "Trust this workspace in Settings → Permissions to start its language server.";
+}
 
 /** Language_Id → Server_Name (R2.1). The four TS/JS ids share one server. */
 export const LANGUAGE_SERVERS: Readonly<Record<string, ServerName>> = {
@@ -82,19 +91,27 @@ export interface LspRegistry {
  * restarted — R2.3, enforced by `reconcile`). `dispose()` unsubscribes and
  * stops every running server.
  */
-export function createLspRegistry(client: LspClient): LspRegistry {
+export function createLspRegistry(
+  client: LspClient,
+  source?: {
+    getOpenFiles: () => ReadonlyArray<{ language: string }>;
+    subscribe: (apply: (files: ReadonlyArray<{ language: string }>) => void) => () => void;
+  },
+): LspRegistry {
   const apply = (openFiles: ReadonlyArray<{ language: string }>): void => {
     const { start, stop } = reconcile(client.runningServers(), requiredServers(openFiles));
     for (const server of stop) client.stop(server); // R2.4 (also disposes connection)
     for (const server of start) client.start(server); // R2.2 (reuse handled by reconcile → R2.3)
   };
   // Apply once against the current open files on creation.
-  apply(useApp.getState().openFiles);
+  apply(source ? source.getOpenFiles() : useApp.getState().openFiles);
   // Reconcile whenever the open-file set changes (identity compare is enough —
   // the store replaces the array on every mutation).
-  const unsubscribe = useApp.subscribe((state, prev) => {
-    if (state.openFiles !== prev.openFiles) apply(state.openFiles);
-  });
+  const unsubscribe = source
+    ? source.subscribe(apply)
+    : useApp.subscribe((state, prev) => {
+        if (state.openFiles !== prev.openFiles) apply(state.openFiles);
+      });
   return {
     dispose() {
       unsubscribe();

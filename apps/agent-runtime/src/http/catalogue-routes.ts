@@ -36,6 +36,25 @@ export interface CatalogueRoutesDeps {
    * that constructed one would be standing up half a Run to answer a `GET`.
    */
   toolDescriptors(): readonly ToolDescriptor[];
+  /**
+   * This workspace's skills, for Settings → Skills (P4 item 22).
+   *
+   * A thunk over the live workspace rather than a snapshot: the page is the surface a user opens
+   * *after* adding a `.zoc/skills` directory, and a catalogue captured at process start would tell them
+   * it did not work. Bodies are excluded from the response — the page lists what exists and where, and
+   * shipping every body to the renderer would send a workspace's whole instruction set over the wire to
+   * render a table.
+   */
+  skills(): Promise<{
+    readonly skills: readonly {
+      readonly name: string;
+      readonly description: string;
+      readonly path: string;
+      /** `workspace` or `user` — which of the two directories it came from (P4 item 22). */
+      readonly source: string;
+    }[];
+    readonly problems: readonly { readonly path: string; readonly reason: string }[];
+  }>;
 }
 
 export function registerCatalogueRoutes(router: Router, deps: CatalogueRoutesDeps): void {
@@ -55,5 +74,9 @@ export function registerCatalogueRoutes(router: Router, deps: CatalogueRoutesDep
 
   router.get("/v1/tools", ({ res }) => {
     json(res, 200, { tools: toolCatalogue(deps.toolDescriptors()) });
+  });
+
+  router.get("/v1/skills", async ({ res }) => {
+    json(res, 200, await deps.skills());
   });
 }

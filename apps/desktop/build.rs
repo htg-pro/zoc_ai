@@ -48,6 +48,9 @@ const COMMANDS: &[&str] = &[
     "fs_list_dir",
     "fs_read_text",
     "fs_write_text",
+    "workspace_read_document",
+    "workspace_save_document",
+    "execution_sandbox_status",
     "fs_watch_start",
     "fs_watch_stop",
     "fs_stat",
@@ -60,19 +63,24 @@ const COMMANDS: &[&str] = &[
     "fs_reveal",
     // search & replace
     "fs_search",
-    "fs_replace_preview",
-    "fs_replace_apply",
+    "fs_search_paths",
+    "workspace_replace_preview",
+    "workspace_replace_apply",
     // source control
     "git_status",
+    "git_workspace_snapshot",
+    "git_workspace_action",
+    "github_pr_status",
+    "github_pr_credential",
+    "github_pr_preview",
+    "github_pr_discard",
+    "github_pr_publish",
     "git_diff",
     "git_stage",
     "git_unstage",
     "git_discard",
     "git_commit",
-    "git_checkpoint_commit",
     "git_branches",
-    "git_checkout",
-    "git_create_branch",
     "git_pull",
     "git_push",
     "git_log",
@@ -80,11 +88,19 @@ const COMMANDS: &[&str] = &[
     "git_blame",
     // checks & tasks
     "run_check",
+    "lsp_workspace_trust",
+    "lsp_open",
+    "lsp_read",
+    "lsp_write",
+    "lsp_close",
+    // Settings → Developer's inspector switch.
+    "toggle_devtools",
+    "devtools_open",
     "run_task",
     // patch application
-    "apply_patch",
-    "apply_transaction",
     "workspace_rollback",
+    "workspace_checkpoints",
+    "workspace_checkpoint_preview",
     // Local provenance ledger (ui-rebuild UR7)
     "provenance_query",
     "provenance_export",
@@ -106,16 +122,33 @@ const COMMANDS: &[&str] = &[
     "telemetry_stats",
     "telemetry_drain",
     "telemetry_clear",
+    // Response feedback, written to ~/.zoc-studio/feedback.jsonl (02-main-screens.md §2.6)
+    "agent_feedback_append",
     // Central network policy and guarded updater (ui-rebuild UR8)
     "offline_status",
     "offline_set",
     "network_check",
     "updater_check",
+    "updater_status",
     "updater_install",
+    "updater_acknowledge_recovery",
     // local model server
     "llamacpp_load",
     "llamacpp_unload",
     "llamacpp_status",
+    // The accelerators the resolved engine can offload to (05-settings-pages.md §5.10).
+    "llamacpp_devices",
+    // Downloadable llama.cpp builds, over the project's own releases (§5.9). All six were registered in
+    // `generate_handler!` and declared in neither this list nor `capabilities/default.json`, so
+    // tauri-macros stripped them at compile time and the renderer's calls resolved to nothing: Settings
+    // → Runtime's "Check llama.cpp releases" and every install button were dead in the shipped app, and
+    // the Hardware page's device probe with them. `tests/capability_allowlist.rs` is the guard.
+    "engine_registry_list",
+    "engine_inventory",
+    "engine_install",
+    "engine_install_cancel",
+    "engine_select",
+    "engine_uninstall",
     // read-only LAN share
     "share_session",
     "share_session_stop",
@@ -129,6 +162,12 @@ const COMMANDS: &[&str] = &[
     "agent_runtime_status",
     "runtime_restart",
     "local_model_hardware_fit",
+    // The machine's own figures, no model in hand (03-onboarding.md §3.2)
+    "probe_hardware",
+    // Startup preflight (P3 item 18)
+    "preflight",
+    // GGUF header facts: block count, and whether the model is MoE (`--cpu-moe` eligibility).
+    "gguf_metadata",
     // Model_Catalog browse (doc/requirements.md R1, R2)
     "model_catalog_search",
     "model_catalog_repo_files",
@@ -145,8 +184,8 @@ const COMMANDS: &[&str] = &[
     "model_catalog_context_length",
     // Per-Run worktree isolation (ui-rebuild UR9)
     "worktree_create",
-    "worktree_diff",
-    "worktree_merge",
+    "worktree_review_preview",
+    "worktree_review_apply",
     "worktree_remove",
 ];
 

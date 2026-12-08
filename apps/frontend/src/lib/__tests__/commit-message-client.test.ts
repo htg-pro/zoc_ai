@@ -34,7 +34,6 @@ vi.mock("../active-model-context", () => ({
     Promise.resolve({
       provider: "openai",
       model: "gpt-4o",
-      // Returned by the shared resolver; the point of the fixture is that neither travels.
       apiKey: "test-key",
       baseUrl: "https://api.example/v1",
     }),
@@ -134,11 +133,9 @@ describe("Feature: zoc-agent-chat-rebuild, task 11.8: the request carries a sele
       branch: "main",
       provider: "openai",
       model: "gpt-4o",
+      baseUrl: "https://api.example/v1",
     });
-    // Named separately: the runtime's schema is closed, so either field is a 422 the user reads
-    // as the button being broken (R7.8).
     expect(payload).not.toHaveProperty("apiKey");
-    expect(payload).not.toHaveProperty("baseUrl");
   });
 
   // ui-rebuild UR10.4, task 11.9. The client does not resolve the pin, it carries it: whether

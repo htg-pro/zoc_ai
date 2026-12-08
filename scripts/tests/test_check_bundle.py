@@ -33,6 +33,15 @@ CHUNKS = {"views": 5_000, "editor.api": 4_000, "vendor": 2_000}
 ENTRY = 1_000
 
 
+def test_modern_entry_budget_and_required_lazy_chunks(tmp_path: Path) -> None:
+    baseline = tmp_path / "modern.json"
+    baseline.write_text(json.dumps({"entryMaxBytes": 1100, "lazyChunks": ["views"]}))
+    assert check_bundle.run(_dist(tmp_path), baseline, update=False) == 0
+    assert check_bundle.run(_dist(tmp_path, "too-big", entry=1101), baseline, update=False) == 1
+    baseline.write_text(json.dumps({"entryMaxBytes": 1100, "lazyChunks": ["MissingPopup"]}))
+    assert check_bundle.run(_dist(tmp_path, "missing"), baseline, update=False) == 1
+
+
 def _dist(
     tmp_path: Path, name: str = "dist", *, entry: int = ENTRY, chunks: dict[str, int] | None = None
 ) -> Path:

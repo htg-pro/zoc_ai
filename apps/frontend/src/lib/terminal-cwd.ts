@@ -51,7 +51,7 @@ export function resolveTerminalCwd(workspaceRoot: string | null | undefined): Te
     return {
       ok: false,
       reason: "no-workspace",
-      message: "Open a project folder to start a terminal.",
+      message: "Open a workspace folder to start a terminal.",
     };
   }
   return { ok: true, cwd: root };

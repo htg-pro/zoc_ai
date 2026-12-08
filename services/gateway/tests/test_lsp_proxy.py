@@ -11,8 +11,11 @@ import asyncio
 import json
 from pathlib import Path
 
+from fastapi.routing import APIWebSocketRoute
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from starlette.types import Message
+from zocai_gateway.app import create_app
 from zocai_gateway.auth import is_request_admitted
 from zocai_gateway.routes.lsp import (
     ABNORMAL_SERVER_TERMINATION_CLOSE_CODE,
@@ -28,6 +31,50 @@ from zocai_gateway.routes.lsp import (
     resolve_server_command,
 )
 from zocai_gateway.settings import LOOPBACK_HOSTS, GatewaySettings
+
+
+def test_installed_gateway_lsp_route_only_returns_retirement_notice(tmp_path: Path) -> None:
+    app = create_app(
+        settings=GatewaySettings(host="0.0.0.0", auth_token="test-gateway-admission"),
+        workspace_root=tmp_path,
+        lazy_index=True,
+    )
+    route = next(
+        route
+        for route in app.routes
+        if isinstance(route, APIWebSocketRoute) and route.path == "/v1/lsp/{server_name}/ws"
+    )
+
+    async def connect(headers: list[tuple[bytes, bytes]]) -> list[Message]:
+        messages: list[Message] = []
+
+        async def receive() -> Message:
+            return {"type": "websocket.connect"}
+
+        async def send(message: Message) -> None:
+            messages.append(message)
+
+        await route.app(
+            {
+                "type": "websocket",
+                "path": "/v1/lsp/pyright/ws",
+                "root_path": "",
+                "query_string": b"",
+                "headers": headers,
+                "path_params": {"server_name": "pyright"},
+            },
+            receive,
+            send,
+        )
+        return messages
+
+    assert asyncio.run(connect([])) == [
+        {"type": "websocket.close", "code": 1008, "reason": "unauthorized"}
+    ]
+    admitted = asyncio.run(connect([(b"authorization", b"Bearer test-gateway-admission")]))
+    assert [message["type"] for message in admitted] == ["websocket.accept", "websocket.close"]
+    assert admitted[-1]["code"] == 1008
+    assert "native desktop" in admitted[-1]["reason"]
 
 
 class _Disconnect(Exception):

@@ -10,13 +10,15 @@
  */
 import { useEffect } from "react";
 import { useApp } from "@/lib/store";
+import { subscribeTrust } from "@/lib/trust";
 import { onFsChanged, fsStat } from "@/lib/tauri-bridge";
 import { createDiagnosticsBridge } from "./lsp/diagnostics-bridge";
 import { createLspClient } from "./lsp/lsp-client";
-import { createLspRegistry } from "./lsp/lsp-registry";
+import { createLspRegistry, languageServerTrustIssue } from "./lsp/lsp-registry";
 import { ensureServicesInitialized } from "./lsp/monaco-services";
+import { useDocumentBuffers } from "./document-buffers/store";
 
-export function useLspLifecycle(): void {
+export function useLspLifecycle(workspaceRoot?: string): void {
   useEffect(() => {
     // Store actions are stable identities, so reading them once here keeps the
     // effect single-run (mount → unmount).
@@ -36,15 +38,40 @@ export function useLspLifecycle(): void {
     });
 
     const client = createLspClient({
+      workspaceRoot,
       ensureServicesInitialized, // uses the Monaco instance captured in MonacoView
       onServerState: setServerState, // writes the status slice (R5.7)
       onServerRemoved: removeServer, // clears the status entry (R5.6)
       onPublishDiagnostics: bridge.onPublishDiagnostics, // §3.2 R1
     });
-    const registry = createLspRegistry(client); // subscribes to store.openFiles
+    const files = () =>
+      languageServerTrustIssue(workspaceRoot)
+        ? []
+        : Object.values(useDocumentBuffers.getState().documents).filter(
+            (document) => document.workspaceRoot === workspaceRoot && document.status === "ready",
+          );
+    const registry = createLspRegistry(client, {
+      getOpenFiles: files,
+      subscribe: (apply) => {
+        const offBuffers = useDocumentBuffers.subscribe((state, prev) => {
+          if (state.documents !== prev.documents) apply(files());
+        });
+        let previousIssue = languageServerTrustIssue(workspaceRoot);
+        const offTrust = subscribeTrust(() => {
+          const issue = languageServerTrustIssue(workspaceRoot);
+          if (issue === previousIssue) return;
+          previousIssue = issue;
+          apply(files());
+        });
+        return () => {
+          offTrust();
+          offBuffers();
+        };
+      },
+    });
     return () => {
       registry.dispose();
       bridge.dispose(); // R5.5: ignore fs events after teardown
     };
-  }, []);
+  }, [workspaceRoot]);
 }

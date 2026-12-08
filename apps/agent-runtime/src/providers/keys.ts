@@ -34,7 +34,11 @@
  */
 
 import { ErrorCode, HttpError, envelope } from "../http/errors.ts";
-import { providerSpec } from "./registry.ts";
+import {
+  endpointProviderKeyName,
+  legacyProviderKeyName,
+} from "@zoc-studio/shared-types/provider-endpoints";
+import { cloudProviderEndpoint, providerSpecFor, type ModelRef } from "./registry.ts";
 
 /** The marker a redacted value is replaced with. */
 export const REDACTION = "«redacted»";
@@ -59,7 +63,7 @@ const CREDENTIAL_SHAPES: readonly RegExp[] = [
 
 /** The keychain key format. Retained verbatim so existing saved keys resolve (R23). */
 export function secretKeyName(providerId: string): string {
-  return `provider.${providerId}.api_key`;
+  return legacyProviderKeyName(providerId);
 }
 
 /**
@@ -85,6 +89,7 @@ export class DesktopCoreSecretSource implements SecretSource {
   async get(name: string): Promise<string | null> {
     const response = await fetch(this.endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${this.token}`,
@@ -138,10 +143,30 @@ export function secretSourceFromEnv(env: NodeJS.ProcessEnv): SecretSource {
  * error — it is the local path, and treating a missing key as a failure there
  * would break the zero-key offline guarantee.
  */
-export async function resolveKey(providerId: string, source: SecretSource): Promise<string | null> {
-  const spec = providerSpec(providerId);
+export async function resolveKey(selection: ModelRef | string, source: SecretSource): Promise<string | null> {
+  const ref = typeof selection === "string" ? { provider: selection, modelId: "" } : selection;
+  const spec = providerSpecFor(ref);
   if (!spec.requiresKey) return null;
-  return source.get(secretKeyName(providerId));
+  return source.get(await endpointProviderKeyName(ref.provider, cloudProviderEndpoint(ref)));
+}
+
+/** A queued request or a later step must still have the same authorized credential. */
+export function fetchWithProviderKey(
+  model: ModelRef,
+  key: string | null,
+  source: SecretSource,
+  transport: typeof fetch,
+): typeof fetch {
+  if (key === null) return transport;
+  return async (input, init) => {
+    if ((await resolveKey(model, source)) !== key)
+      throw HttpError.conflict(
+        ErrorCode.NO_KEY_CONFIGURED,
+        "The provider key changed. Start a new run with the current settings.",
+      );
+    (init?.signal ?? (input instanceof Request ? input.signal : undefined))?.throwIfAborted();
+    return transport(input, init);
+  };
 }
 
 // ── Redaction ─────────────────────────────────────────────────────────────

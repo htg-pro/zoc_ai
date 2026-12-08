@@ -73,10 +73,15 @@ describe("Feature: zoc-agent-chat-rebuild, task 11.9: the pin reaches the wire a
     expect(activeSessionModelPin()).toEqual({
       provider: "anthropic",
       modelId: "claude-haiku-4-5",
+      baseUrl: "https://api.anthropic.com/v1",
     });
 
     setPins("session-b", useApp.getState().modelPins);
-    expect(activeSessionModelPin()).toEqual({ provider: "openai", modelId: "gpt-4o-mini" });
+    expect(activeSessionModelPin()).toEqual({
+      provider: "openai",
+      modelId: "gpt-4o-mini",
+      baseUrl: "https://api.openai.com/v1",
+    });
   });
 
   it("translates the local provider id, because the runtime resolves the other name", () => {

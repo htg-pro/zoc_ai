@@ -121,6 +121,7 @@ export function historyFrom(records: readonly unknown[]): readonly HistoryMessag
   for (const raw of records) {
     if (!isObject(raw)) continue;
     const record = raw as StoredRecord;
+    if (isObject(raw.metadata) && typeof raw.metadata.parentRunId === "string") continue;
     const id = typeof record.id === "string" ? record.id : "";
     const role = typeof record.role === "string" ? record.role : "";
     if (id === "" || !MODEL_ROLES.has(role)) continue;

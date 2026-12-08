@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 2,
+  "suite": "linux-upgrade-mounted-reopen-v2",
+  "contractSha256": "replace-with-exact-version-2-upgrade-contract-sha256",
+  "keyringValueSha256": "replace-with-the-exported-keyring-value-sha256",
+  "tools": {
+    "Xvfb": {
+      "path": "/usr/bin/Xvfb",
+      "sha256": "replace-with-pinned-Xvfb-sha256"
+    },
+    "WebKitWebDriver": {
+      "path": "/usr/bin/WebKitWebDriver",
+      "sha256": "replace-with-pinned-WebKitWebDriver-sha256"
+    },
+    "dbus-daemon": {
+      "path": "/usr/bin/dbus-daemon",
+      "sha256": "replace-with-pinned-dbus-daemon-sha256"
+    },
+    "gnome-keyring-daemon": {
+      "path": "/usr/bin/gnome-keyring-daemon",
+      "sha256": "replace-with-pinned-gnome-keyring-daemon-sha256"
+    },
+    "gdbus": {
+      "path": "/usr/bin/gdbus",
+      "sha256": "replace-with-pinned-gdbus-sha256"
+    },
+    "secret-tool": {
+      "path": "/usr/bin/secret-tool",
+      "sha256": "replace-with-pinned-secret-tool-sha256"
+    }
+  },
+  "sessionId": "replace-with-original-session-id",
+  "assistantMarker": "Replace with an identifiable phrase from the saved assistant reply",
+  "draftSha256": "replace-with-sha256-of-the-original-saved-draft-text",
+  "modelId": "replace-with-original-local-model-id",
+  "documentTitle": "Replace with the exact indexed fixture source title",
+  "documentSha256": "replace-with-sha256-of-the-original-reviewed-source-text",
+  "taskId": "replace-with-original-task-id",
+  "taskCheckpointHash": "replace-with-original-task-checkpoint-hash",
+  "theme": "Light"
+}

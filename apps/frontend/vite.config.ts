@@ -23,24 +23,17 @@ export default defineConfig(async () => ({
   },
   clearScreen: false,
   server: {
-    // Listen on all interfaces so Replit's proxy can reach the dev server.
-    host: "0.0.0.0",
-    port: 5000,
-    strictPort: false,
-    // Allow any hostname (Replit uses a *.replit.dev proxy domain).
-    allowedHosts: true as true,
-    hmr: {
-      // HMR over the same port — works through Replit's TLS proxy.
-      clientPort: 443,
-      protocol: "wss",
-    },
+    // Match the desktop devUrl and fail if that exact local port is occupied.
+    host: "127.0.0.1",
+    port: 1420,
+    strictPort: true,
+    allowedHosts: ["localhost", "127.0.0.1", "[::1]"],
+    // Same-origin HMR defaults serve both the desktop webview and a browser tab.
     watch: {
       ignored: ["**/src-tauri/**", "**/legacy/**", "**/node_modules/**"],
     },
-    // Proxy /v1, /api, /health to the Workspace_Services sidecar. In browser dev
-    // mode `lib/workspace-services-endpoint.ts` assumes `DEFAULT_DEV_PORT`, so run
-    // `pnpm dev:agent` with ZOC_STUDIO_AGENT_PORT=3001 alongside `pnpm dev:frontend`.
-    // Task 26.7 deleted `server/index.js`, the Replit-era mock that used to squat here.
+    // `pnpm dev:web` runs the real gateway with its local browser FS extension
+    // on 3001. The production sidecar has no browser filesystem routes.
     proxy: {
       "/v1": {
         target: "http://127.0.0.1:3001",

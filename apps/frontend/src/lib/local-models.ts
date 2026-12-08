@@ -70,7 +70,12 @@ export interface LocalModel {
   n_batch?: number;
   /**
    * Enable Flash Attention optimization. Passed to llama-server as
-   * `--flash-attn`. Defaults to `DEFAULT_FLASH_ATTN` (false) when missing.
+   * `--flash-attn on` when true. Absent → `--flash-attn auto`, which is llama.cpp's own per-backend
+   * judgement rather than a refusal: `off` would forbid the feature on a card that supports it.
+   *
+   * Worth knowing before turning it on: llama.cpp needs flash attention to quantise the **V** half of
+   * the KV cache, so `kv_cache_type` below only pays off fully with this enabled — Settings → Hardware's
+   * precision row says so on the same page.
    */
   flash_attn?: boolean;
   /**
@@ -102,6 +107,70 @@ export interface LocalModel {
    * (`RECOMMENDED_LARGE_MODEL_DEADLINE_SECS` in `llama_server.rs`).
    */
   readiness_deadline_secs?: number;
+  /**
+   * Which accelerators this model offloads to — a comma-separated list of the
+   * names `llama-server --list-devices` prints (`Vulkan1`, `ROCm0`), passed
+   * straight through as `--device`.
+   *
+   * Absent means the engine default, which is **not** llama.cpp's own. llama.cpp offloads to every
+   * device it finds, and on a machine with an integrated GPU beside a discrete one that is the wrong
+   * answer: a 512 MB iGPU is usually device 0, so an unrestricted `-ngl 99` splits layers onto it and
+   * the load either fails on its VRAM or crawls. `default_devices` in `llama_server.rs` narrows the
+   * default to the cards that can hold a share, and {@link defaultDeviceNames} is the renderer's copy of
+   * that rule so the toggles show what the load will actually do. Settings → Hardware writes this per
+   * device when the user overrides it.
+   *
+   * A stale list no longer reaches the engine. `reconcile_devices` in `llama_server.rs` filters this
+   * against what `--list-devices` actually enumerates before the load, so swapping an installed build
+   * from ROCm to Vulkan falls back to the narrowed default instead of failing with llama-server's own
+   * "invalid device". The probe that makes that possible is cached per resolved binary, so it costs one
+   * spawn per engine rather than one per load.
+   */
+  devices?: string;
+  /**
+   * Keep this model's KV cache in video memory. Absent → `true`, which is llama.cpp's own default;
+   * `false` passes `--no-kv-offload`.
+   *
+   * The one lever that trades speed for VRAM without touching the weights: a model that fits the card
+   * but whose 32k context does not can keep every layer offloaded and hold the cache in system RAM.
+   * Settings → Hardware shipped this switch disabled with a tooltip claiming the supervisor took no such
+   * flag; `-nkvo` has been in `common/arg.cpp` the whole time.
+   */
+  kv_offload?: boolean;
+  /**
+   * Keep the Mixture-of-Experts weights of the first N layers in system RAM (`--n-cpu-moe N`).
+   * Absent or `0` = every expert on the accelerator, llama.cpp's own default.
+   *
+   * Only meaningful for a MoE model, which `ggufMetadata` is what establishes. It is the lever a MoE
+   * model has and a dense one does not: attention and the shared tensors stay on the card while the
+   * experts — most of the weights, and only a fraction of them active per token — live in RAM.
+   *
+   * A layer *count*, not a switch, because `--n-cpu-moe <block_count>` is exactly what `--cpu-moe`
+   * expands to. So "all of them" needs no sentinel value: the UI passes the model's own depth, which
+   * the GGUF header now supplies.
+   */
+  n_cpu_moe?: number;
+  /**
+   * KV cache element type for both halves (`--cache-type-k` / `--cache-type-v`). Absent → `f16`,
+   * llama.cpp's own default.
+   *
+   * The cheapest context the app has to sell: `q8_0` halves the cache for a quality cost most users
+   * cannot measure, which on a 12 GB card is the difference between an 8k and a 16k window — and
+   * context is what an agent run exhausts first. It is also the only setting that grows the window
+   * without touching the weights. Validated against llama.cpp's own list in Rust (`KV_CACHE_TYPES`),
+   * not here: it reaches an argv.
+   */
+  kv_cache_type?: string;
+  /**
+   * Render the chat template with llama.cpp's jinja engine (`--jinja`). Absent → **true**.
+   *
+   * Deliberately the opposite of llama.cpp's default. Without it the server substitutes a built-in
+   * approximation of the model's template, and a tool-calling model whose template encodes its tool
+   * grammar emits calls the agent loop cannot parse. Every modern GGUF ships
+   * `tokenizer.chat_template`; the only reason to turn this off is a model whose own template is
+   * broken, which is why the field exists at all rather than the flag being unconditional.
+   */
+  jinja?: boolean;
 }
 
 /** The Readiness_Deadline applied when a `LocalModel` carries no override (R3.11). */
@@ -118,13 +187,173 @@ export function readinessDeadlineSecs(model: Pick<LocalModel, "readiness_deadlin
 /** llama.cpp's "offload all layers" sentinel, applied when a LocalModel
  *  doesn't carry an explicit `n_gpu_layers`. */
 export const DEFAULT_N_GPU_LAYERS = 99;
+/** A useful partial-offload starting point when a model was previously CPU-only or GPU-first. */
+export const DEFAULT_HYBRID_GPU_LAYERS = 48;
+
+export type LocalExecutionMode = "cpu" | "hybrid" | "gpu";
+
+/** The persisted layer count is the execution mode; no second setting can drift from it. */
+export function localExecutionMode(nGpuLayers?: number): LocalExecutionMode {
+  const layers = nGpuLayers ?? DEFAULT_N_GPU_LAYERS;
+  if (layers === 0) return "cpu";
+  return layers >= DEFAULT_N_GPU_LAYERS ? "gpu" : "hybrid";
+}
+
+/** Map the three UI choices back to the single value llama.cpp already consumes. */
+export function gpuLayersForExecutionMode(mode: LocalExecutionMode, current?: number): number {
+  if (mode === "cpu") return 0;
+  if (mode === "gpu") return DEFAULT_N_GPU_LAYERS;
+  return current !== undefined && current > 0 && current < DEFAULT_N_GPU_LAYERS
+    ? current
+    : DEFAULT_HYBRID_GPU_LAYERS;
+}
+
+/**
+ * Is `name` one of the devices this model offloads to?
+ *
+ * An absent list means the engine's *default*, which is not the same as "every device" — see
+ * {@link defaultDeviceNames}. The engine list is passed in rather than the caller doing the resolution,
+ * because a toggle that disagreed with the load about what "unconfigured" means is the exact bug this
+ * pair exists to close.
+ */
+export function deviceEnabled(
+  devices: string | undefined,
+  engine: readonly DeviceLike[],
+  name: string,
+): boolean {
+  return enabledDeviceNames(devices, engine).includes(name);
+}
+
+/** The fields this module needs off an `EngineDevice`. */
+export interface DeviceLike {
+  readonly name: string;
+  readonly total_mib: number | null;
+}
+
+/**
+ * A device smaller than this fraction of the biggest one is not a card anybody chose to infer on.
+ *
+ * Mirrors `DEVICE_MIN_SHARE` in `apps/desktop/src/llama_server.rs`, which is where the same number
+ * decides the `--device` list an unconfigured load actually gets. Two copies of one constant is a real
+ * cost; the alternative is a probe round-trip to render a toggle, and the toggle has to agree with the
+ * load or it is lying about what will happen.
+ */
+export const DEVICE_MIN_SHARE = 0.25;
+
+/**
+ * The devices an unconfigured model offloads to — every card that can hold a real share of the weights.
+ *
+ * llama.cpp's own default is *every* device it enumerates, in PCI order, which is wrong on any machine
+ * with an integrated GPU beside a discrete one: a 512 MB Raphael iGPU is `Vulkan0` and a 12 GB RX 7800
+ * XT is `Vulkan1`, so `-ngl 99` with no list puts a share of the weights where it cannot fit and the
+ * load fails or crawls. A card with no memory reading is kept — it cannot be judged, and dropping a
+ * working GPU over a missing byte count is the opposite of the point.
+ */
+export function defaultDeviceNames(engine: readonly DeviceLike[]): string[] {
+  const every = engine.map((device) => device.name);
+  const largest = Math.max(0, ...engine.map((device) => device.total_mib ?? 0));
+  if (largest === 0) return every;
+  const floor = largest * DEVICE_MIN_SHARE;
+  const kept = engine
+    .filter((device) => device.total_mib === null || device.total_mib >= floor)
+    .map((device) => device.name);
+  return kept.length === 0 ? every : kept;
+}
+
+/** The devices this model will actually be handed: its own list, or the default when it has none. */
+export function enabledDeviceNames(
+  devices: string | undefined,
+  engine: readonly DeviceLike[],
+): string[] {
+  if (devices === undefined) return defaultDeviceNames(engine);
+  const chosen = splitDevices(devices);
+  const kept = engine.map((device) => device.name).filter((name) => chosen.includes(name));
+  // A wholly stale list — every name renamed by an engine swap — is left as it stands rather than
+  // silently becoming the default, which is the ceiling `LocalModel.devices` documents.
+  return kept.length === 0 ? chosen : kept;
+}
+
+/**
+ * The `--device` value after flipping one device on or off, or `undefined` for "the engine default".
+ *
+ * The result is filtered through the engine's own list, in its own order: the flag is positional to
+ * nothing but it is read by a human on the Runtime page, and a list that reordered itself on every
+ * click would be unreadable. It also drops a name the current engine no longer enumerates, which is
+ * what happens when a build is swapped from ROCm to Vulkan.
+ *
+ * Collapsing to `undefined` when the result *is* the default is what keeps "I changed nothing" and "I
+ * turned the small card back off" the same stored state. Turning every device on, including one the
+ * default excludes, stores the explicit list — otherwise `undefined` would quietly drop the iGPU the
+ * user had just asked for.
+ *
+ * Turning the last device off is a no-op rather than an empty list: `--device` with nothing in it is
+ * not a thing llama.cpp accepts, and "no accelerators" is already the CPU execution mode
+ * (`n_gpu_layers: 0` → `--device none`). The UI disables that toggle too; this is the guard that does
+ * not depend on it.
+ */
+export function devicesAfterToggle(
+  devices: string | undefined,
+  engine: readonly DeviceLike[],
+  name: string,
+  on: boolean,
+): string | undefined {
+  const enabled = new Set(enabledDeviceNames(devices, engine));
+  if (on) enabled.add(name);
+  else enabled.delete(name);
+  const kept = engine.map((device) => device.name).filter((device) => enabled.has(device));
+  if (kept.length === 0) return devices;
+  const fallback = defaultDeviceNames(engine);
+  return kept.length === fallback.length && kept.every((device, i) => device === fallback[i])
+    ? undefined
+    : kept.join(",");
+}
+
+function splitDevices(devices: string): string[] {
+  return devices
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
 
 /** Default context window when a `LocalModel` doesn't pin one. Most
  *  llama.cpp builds default to 4096–8192 unless the user opts higher. */
 export const DEFAULT_CONTEXT_WINDOW = 8192;
 export const DEFAULT_N_THREADS = 8;
 export const DEFAULT_N_BATCH = 2048;
+/**
+ * What an absent {@link LocalModel.flash_attn} means.
+ *
+ * `false` here does **not** reach llama.cpp as `off` — `build_server_args` sends `--flash-attn auto`,
+ * so the engine decides per backend. The distinction matters because the flag is not a boolean in
+ * current llama.cpp: it is `[on|off|auto]`, and a bare `--flash-attn` consumes the next argument as its
+ * value, which is how every load with it enabled used to fail before it started.
+ */
 export const DEFAULT_FLASH_ATTN = false;
+/** llama.cpp keeps the KV cache on the card unless told otherwise, and so does this. */
+export const DEFAULT_KV_OFFLOAD = true;
+
+/** llama.cpp's own KV element type, and what an absent {@link LocalModel.kv_cache_type} means. */
+export const DEFAULT_KV_CACHE_TYPE = "f16";
+
+/**
+ * The KV cache types worth putting in front of a user, cheapest context last.
+ *
+ * A subset of llama.cpp's nine (`KV_CACHE_TYPES` in `llama_server.rs` holds the full list, because it
+ * is the validator). `f32` is omitted — it doubles the cache to buy precision nobody generating text
+ * can perceive — and so are `bf16` (same size as `f16`), `q4_1`, `q5_0` and `iq4_nl`, which sit
+ * between these rungs without giving a user a reason to choose one over its neighbour. A dropdown of
+ * nine near-identical options is a dropdown nobody reads.
+ *
+ * `halves` is how many times smaller than `f16` the cache is — the number the row turns into "roughly
+ * 1/2 the context memory". Approximate by design: the real ratio moves with head dimensions.
+ */
+export const KV_CACHE_CHOICES = [
+  { value: "f16", label: "f16 — full precision (default)", halves: 1 },
+  { value: "q8_0", label: "q8_0 — half the cache", halves: 2 },
+  { value: "q5_1", label: "q5_1 — ~⅓ the cache", halves: 3 },
+  { value: "q4_0", label: "q4_0 — a quarter the cache", halves: 4 },
+] as const;
+
 export const DEFAULT_HOST = "127.0.0.1";
 /**
  * The port the Add-model form seeds, and what a browser preview assumes for a

@@ -54,7 +54,7 @@ DEFAULT_BASE = "origin/main"
 class Addition:
     """One added suppression line, with enough context to review it."""
 
-    __slots__ = ("path", "line", "text")
+    __slots__ = ("line", "path", "text")
 
     def __init__(self, path: str, line: int, text: str) -> None:
         self.path = path

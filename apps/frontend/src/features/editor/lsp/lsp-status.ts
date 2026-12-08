@@ -6,7 +6,7 @@
  */
 import { activeLanguageIds, serverForLanguage } from "./lsp-registry";
 import type { ServerName } from "./lsp-registry";
-import type { LanguageServerState } from "./lsp-connection";
+import type { LanguageServerState, LanguageServerStatus } from "./lsp-connection";
 
 /** The display view for one language's server state (drives one indicator). */
 export interface LspStatusView {
@@ -50,12 +50,12 @@ export function formatLspStatus(languageId: string, state: LanguageServerState):
  */
 export function lspIndicatorViews(
   openFiles: ReadonlyArray<{ language: string }>,
-  serverStates: ReadonlyMap<ServerName, LanguageServerState>,
+  serverStates: ReadonlyMap<ServerName, LanguageServerStatus>,
 ): LspStatusView[] {
   return activeLanguageIds(openFiles).map((languageId) => {
     // `activeLanguageIds` only yields mapped ids, so this lookup is defined.
     const server = serverForLanguage(languageId) as ServerName;
-    const state = serverStates.get(server) ?? "starting";
+    const state = serverStates.get(server)?.state ?? "starting";
     return formatLspStatus(languageId, state);
   });
 }
@@ -66,8 +66,8 @@ export function lspIndicatorViews(
  */
 export function isLspActive(
   languageId: string,
-  serverStates: ReadonlyMap<ServerName, LanguageServerState>,
+  serverStates: ReadonlyMap<ServerName, LanguageServerStatus>,
 ): boolean {
   const server = serverForLanguage(languageId);
-  return server !== undefined && serverStates.get(server) === "connected";
+  return server !== undefined && serverStates.get(server)?.state === "connected";
 }

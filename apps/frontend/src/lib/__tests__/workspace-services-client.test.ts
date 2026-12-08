@@ -80,6 +80,42 @@ afterEach(() => {
 describe("Feature: zoc-agent-chat-rebuild, task 22.1: the Workspace_Services client", () => {
   const client = () => makeWorkspaceServicesClient(8712);
 
+  it("requests a scoped historical migration and retains its conflict report", async () => {
+    const report = {
+      schemaVersion: 1,
+      sessions: [{ sessionId: "saved", outcome: "source-changed" }],
+      skippedRecords: 2,
+      conflictingRuns: ["legacy-r1"],
+    };
+    fetchMock.mockResolvedValue(jsonOk(report));
+    expect(await client().migrateLegacyDiary?.("/work with spaces")).toEqual(report);
+    const [url, init] = callArgs();
+    expect(url).toBe("http://127.0.0.1:8712/v1/sessions/migrate-legacy-diary");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ workspaceRoot: "/work with spaces" });
+  });
+
+  it("reads one live hardware sample, not the fit verdict (§16.2, R13.6)", async () => {
+    // `hardware` sat in the retired list below until the status bar needed it, on
+    // the grounds that R13.6 relocated it to Desktop_Core. R13.6 moved model
+    // *admission*: `local_model_hardware_fit` takes a model path and answers "will
+    // this load", and carries no cpu_percent and no tokens/second. The live reading
+    // is a different question with no Desktop_Core producer at all, so it stayed
+    // here — and it is neither a provider call (R6.2) nor a stream (R6.5), which is
+    // what that list exists to keep out.
+    fetchMock.mockResolvedValue(
+      jsonOk({ detected: true, snapshot: { cpu_percent: 12, ram_used_gb: 8 } }),
+    );
+    const response = await client().hardware();
+    const [url, init] = callArgs();
+    expect(url).toBe("http://127.0.0.1:8712/v1/hardware");
+    // The snapshot form, not `/v1/hardware/stream`: jsdom has no EventSource, so
+    // subscribing would put a global shim under every test that mounts the shell.
+    expect(url).not.toContain("/stream");
+    expect(init.method).toBeUndefined();
+    expect(response.snapshot.cpu_percent).toBe(12);
+  });
+
   it("reads and writes a Session on the routes the gateway serves (R15.1–R15.4)", async () => {
     await client().listSessions();
     expect(callArgs()[0]).toBe("http://127.0.0.1:8712/v1/sessions");
@@ -283,7 +319,6 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.1: the retired surface stays 
       "setPermissions",
       "listToolGrants",
       "setToolGrants",
-      "hardware",
       "memoryStats",
       "compactMemory",
       "forgetMemory",

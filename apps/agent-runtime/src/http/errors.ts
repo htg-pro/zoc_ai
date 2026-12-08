@@ -59,6 +59,13 @@ export const ErrorCode = {
   CANCELLED: "cancelled",
   RUNTIME_UNAVAILABLE: "runtime_unavailable",
   SLOT_QUEUE_FULL: "slot_queue_full",
+  IDEMPOTENCY_CONFLICT: "idempotency_conflict",
+  ADMISSION_CAPACITY: "admission_capacity",
+  RUN_CLOSED: "run_closed",
+  STEERING_QUEUE_FULL: "steering_queue_full",
+  BUDGET_EXCEEDED: "budget_exceeded",
+  TASK_TOKENIZER_UNAVAILABLE: "task_tokenizer_unavailable",
+  CONTEXT_STALE: "context_stale",
 
   // ── Policy and permission ────────────────────────────────────────────
   MODE_NOT_PERMITTED: "mode_not_permitted",

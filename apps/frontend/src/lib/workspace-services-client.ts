@@ -18,6 +18,7 @@
  * | checkpoints | R10.5's references travel with a restored transcript. |
  * | context search | R12.1's mention index, which resolves while the user types — before a Run. |
  * | rules | R30.1 discovery, for the header's "rules applied" display. |
+ * | `hardware` | The status bar's live CPU/RAM/VRAM reading (§1.2). See below. |
  * | settings | Gateway-scoped settings, read by Settings and never during a Run. |
  * | index | R6.1 names it: status, query, rebuild, files-changed, config. |
  * | terminal | The PTY host's control calls (spawn, stop, input, resize). |
@@ -34,8 +35,12 @@
  *   grants. R6.2 moved all of them to the Agent_Runtime.
  * - **Slash commands, review, testgen.** Retired, with the user-visible loss
  *   recorded in the design's retired-behaviour register.
- * - **`hardware`.** Relocated to Desktop_Core (R13.6); the renderer asks
- *   `local_model_hardware_fit` instead.
+ * - **`hardware`, the *fit* question.** Relocated to Desktop_Core (R13.6); the
+ *   renderer asks `local_model_hardware_fit` whether a given model will load.
+ *   The *live reading* is a different question and stayed here, because
+ *   Desktop_Core has no producer for it: `local_model_hardware_fit` needs a model
+ *   path, returns a verdict rather than a sample, and carries no `cpu_percent` or
+ *   tokens/second at all. R13.6 moved model admission, not telemetry.
  * - **`apply` / `restore` / `discard` / `testrun`.** They survive on
  *   Workspace_Services but the *runtime* is their caller — they are tools inside
  *   the loop, and a renderer-side path to them would be a second way to write to
@@ -62,6 +67,7 @@ import type {
   IndexConfig,
   IndexQueryResult,
   IndexStatus,
+  LegacyDiaryMigrationReport,
   ProjectRulesInfo,
   Session,
   SettingsSnapshot,
@@ -69,8 +75,12 @@ import type {
   UpdateIndexConfigRequest,
   UpdateSessionRequest,
   UpdateSettingsRequest,
+  TranscriptSnapshot,
+  TranscriptOperationsRequest,
+  TranscriptOperation,
 } from "@zoc-studio/shared-types";
 
+import type { HardwareSnapshot } from "./status-bar";
 import {
   resolveWorkspaceServicesEndpoint,
   type ResolvedWorkspaceServices,
@@ -90,6 +100,16 @@ export class WorkspaceServicesRequestError extends Error {
   }
 }
 
+/** Feature: zoc-agent-chat-rebuild, R15.2, R16.4 — unreadable history is never an empty writable snapshot. */
+export function assertReadableTranscript(snapshot: Pick<TranscriptSnapshot, "recovery">): void {
+  if (snapshot.recovery?.error)
+    throw new WorkspaceServicesRequestError(
+      503,
+      `Conversation unavailable: ${snapshot.recovery.error}.`,
+      { detail: { code: "transcript_corrupt", message: snapshot.recovery.error, retryable: true } },
+    );
+}
+
 export interface SpawnTerminalOpts {
   args?: string[];
   cwd?: string;
@@ -97,19 +117,87 @@ export interface SpawnTerminalOpts {
   rows?: number;
 }
 
+/**
+ * `GET /v1/hardware` — a detected profile, a model recommendation, and a live reading.
+ *
+ * Only `snapshot` is modelled beyond the two memory totals, because only those
+ * three are read here. `recommendation` belongs to the onboarding wizard's
+ * hardware step and naming it in this client would put the wizard's contract in
+ * a module that has no other reason to know it exists.
+ *
+ * `HardwareSnapshot` is imported rather than redeclared: `lib/status-bar.ts`
+ * already mirrors this exact payload, and two mirrors of one wire shape is one
+ * mirror that will drift.
+ */
+export interface HardwareResponse {
+  gpu_memory_gb: number | null;
+  system_memory_gb: number | null;
+  detected: boolean;
+  snapshot: HardwareSnapshot;
+}
+
+/**
+ * One row of `GET /v1/agent/runs` — the wire form of the gateway's
+ * `run_history.RunSummary`.
+ *
+ * Declared here rather than in `shared-types` because that package is generated
+ * from the Python schemas and this shape is folded out of the diary by a route,
+ * not by a schema. Three fields need reading carefully:
+ *
+ * - `modelTier` is `local-slm | edge | cloud`, never a model *name*. No event in
+ *   the diary contract carries one, so a run row cannot say "qwen3-coder-30b"
+ *   however much the design wants it to.
+ * - `durationMs` is null when either timestamp was unparseable, which a torn
+ *   diary line can produce. A row must render without it.
+ * - `tokensUsed` is null when the run emitted no `budget` frame at all — a run
+ *   that fell over before the ReAct loop. That is *unknown*, not zero, and the
+ *   two must not be collapsed: zero would claim the models were asked for
+ *   nothing. `filesChanged` reads 0 far more often, because only a positive
+ *   `done.filesChanged` is trustworthy (see the gateway's `run_history`).
+ */
+export interface AgentRunSummary {
+  runId: string;
+  title: string;
+  state: "merged" | "review" | "running" | "failed" | "cancelled";
+  filesChanged: number;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number | null;
+  modelTier: string | null;
+  tokensUsed: number | null;
+}
+
+export type { LegacyDiaryMigrationReport } from "@zoc-studio/shared-types";
+
 export interface WorkspaceServicesClient {
   readonly baseUrl: string;
   readonly port: number;
 
   health(): Promise<HealthResponse>;
 
+  /**
+   * One live CPU/RAM/VRAM reading (§16.2).
+   *
+   * `GET /v1/hardware/stream` pushes the same payload every 2 s, and is the
+   * better shape on paper. This is the snapshot instead for one reason that
+   * outranks it: jsdom has no `EventSource`, so the streaming form would make
+   * every test that mounts the shell depend on a global shim, while a `fetch`
+   * is already mocked by the house pattern. The server's own stream interval is
+   * 2 s, so a 1 s poll is not less fresh than subscribing would be.
+   */
+  hardware(): Promise<HardwareResponse>;
+
   // ── Sessions (R15.1–R15.11, R35.1) ──────────────────────────────────────
   listSessions(): Promise<Session[]>;
+  migrateLegacyDiary?(workspaceRoot: string): Promise<LegacyDiaryMigrationReport>;
   getSession(id: string): Promise<Session>;
   createSession(req: CreateSessionRequest): Promise<Session>;
   /** Rename, re-provider, re-model, or archive (`status: "closed"`, R15.11). */
   updateSession(id: string, req: UpdateSessionRequest): Promise<Session>;
   deleteSession(id: string): Promise<void>;
+  exportSession(
+    id: string,
+  ): Promise<{ exportVersion: 1; session: Session; transcript: TranscriptSnapshot }>;
 
   // ── Transcript persistence (R15.6) ──────────────────────────────────────
   // ── Transcript persistence (R15.6) ──────────────────────────────────────
@@ -119,13 +207,32 @@ export interface WorkspaceServicesClient {
   // R2.3 keeps free of chat-surface logic — is the wrong place to name it.
   // `features/chat/transcript-persistence.ts` is the one module that narrows them.
   listMessages(sessionId: string): Promise<readonly unknown[]>;
+  getTranscript(sessionId: string): Promise<TranscriptSnapshot>;
+  applyTranscriptOperations(
+    sessionId: string,
+    request: TranscriptOperationsRequest,
+  ): Promise<TranscriptSnapshot>;
   /** Append one message, replacing any earlier record with the same id (R15.7). */
   postMessage(sessionId: string, message: unknown): Promise<readonly unknown[]>;
   /** Replace the whole transcript. The runtime's path; here for tests and tooling. */
-  replaceMessages(sessionId: string, messages: readonly unknown[]): Promise<readonly unknown[]>;
+  replaceMessages(
+    sessionId: string,
+    messages: readonly unknown[],
+    expectedRevision?: number,
+  ): Promise<readonly unknown[]>;
 
   /** Restorable checkpoints, newest first (R10.5). */
   listCheckpoints(sessionId: string): Promise<CheckpointInfo[]>;
+
+  /**
+   * Run history for this workspace, newest activity first.
+   *
+   * Not the run *bus*: `applyRun`/`restoreRun`/`discardRun` are retired below
+   * because acting on a live run is the runtime's job. This is the read of a
+   * closed one, and only the gateway can answer it — `RunLifecycle` is in-memory,
+   * so after a restart `.zocai/session_diary.jsonl` is the sole record.
+   */
+  agentRuns(limit?: number): Promise<AgentRunSummary[]>;
 
   /** Files, folders, and symbols for the composer's `@` index (R12.1). */
   searchContext(sessionId: string, query: string, limit?: number): Promise<ContextCandidate[]>;
@@ -203,6 +310,42 @@ export function makeWorkspaceServicesClient(port: number): WorkspaceServicesClie
     method: "POST",
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+  const snapshot = (id: string) =>
+    jsonFetch<TranscriptSnapshot>(`${v1}/sessions/${encodeURIComponent(id)}/transcript`);
+  const operations = (id: string, request: TranscriptOperationsRequest) =>
+    jsonFetch<TranscriptSnapshot>(
+      `${v1}/sessions/${encodeURIComponent(id)}/transcript/operations`,
+      post(request),
+    );
+  const append = async (id: string, message: unknown): Promise<readonly unknown[]> => {
+    if (!message || typeof message !== "object" || Array.isArray(message))
+      throw new Error("A transcript message must be an object.");
+    const operationId = crypto.randomUUID();
+    const change: TranscriptOperation = {
+      type: "append-message",
+      message: message as Record<string, unknown>,
+    };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const current = await snapshot(id);
+      assertReadableTranscript(current);
+      try {
+        return (
+          await operations(id, {
+            expectedRevision: current.revision,
+            operationId,
+            operations: [change],
+          })
+        ).messages;
+      } catch (error) {
+        const detail =
+          error instanceof WorkspaceServicesRequestError
+            ? (error.body as { detail?: { code?: string } })?.detail
+            : undefined;
+        if (detail?.code !== "transcript_revision_conflict" || attempt === 2) throw error;
+      }
+    }
+    throw new Error("Conversation changed repeatedly while saving. Retry this save.");
+  };
 
   return {
     baseUrl,
@@ -210,7 +353,14 @@ export function makeWorkspaceServicesClient(port: number): WorkspaceServicesClie
 
     health: () => jsonFetch<HealthResponse>(`${baseUrl}/health`),
 
+    hardware: () => jsonFetch<HardwareResponse>(`${v1}/hardware`),
+
     listSessions: () => jsonFetch<Session[]>(`${v1}/sessions`),
+    migrateLegacyDiary: (workspaceRoot) =>
+      jsonFetch<LegacyDiaryMigrationReport>(
+        `${v1}/sessions/migrate-legacy-diary`,
+        post({ workspaceRoot }),
+      ),
     getSession: (id) => jsonFetch<Session>(`${v1}/sessions/${id}`),
     createSession: (req) => jsonFetch<Session>(`${v1}/sessions`, post(req)),
     updateSession: (id, req) =>
@@ -219,27 +369,41 @@ export function makeWorkspaceServicesClient(port: number): WorkspaceServicesClie
         body: JSON.stringify(req),
       }),
     deleteSession: (id) => jsonFetch<void>(`${v1}/sessions/${id}`, { method: "DELETE" }),
+    exportSession: (id) => jsonFetch(`${v1}/sessions/${encodeURIComponent(id)}/export`),
 
     listMessages: async (sessionId) =>
       (await jsonFetch<{ messages?: unknown[] }>(`${v1}/sessions/${sessionId}/messages`))
         .messages ?? [],
-    postMessage: async (sessionId, message) =>
-      (
-        await jsonFetch<{ messages?: unknown[] }>(
-          `${v1}/sessions/${sessionId}/messages`,
-          post({ message }),
-        )
-      ).messages ?? [],
-    replaceMessages: async (sessionId, messages) =>
-      (
-        await jsonFetch<{ messages?: unknown[] }>(`${v1}/sessions/${sessionId}/messages`, {
-          method: "PUT",
-          body: JSON.stringify({ messages }),
-        })
-      ).messages ?? [],
+    getTranscript: snapshot,
+    applyTranscriptOperations: operations,
+    postMessage: append,
+    replaceMessages: async (sessionId, messages, expectedRevision) => {
+      if (expectedRevision === undefined)
+        throw new WorkspaceServicesRequestError(
+          428,
+          "Replacing a transcript requires its expected revision.",
+          { code: "transcript_revision_required" },
+        );
+      return (
+        (
+          await jsonFetch<{ messages?: unknown[] }>(`${v1}/sessions/${sessionId}/messages`, {
+            method: "PUT",
+            body: JSON.stringify({ messages, expectedRevision }),
+          })
+        ).messages ?? []
+      );
+    },
 
     listCheckpoints: (sessionId) =>
       jsonFetch<CheckpointInfo[]>(`${v1}/sessions/${sessionId}/agent/checkpoints`),
+
+    // The route caps `limit` at 200 and defaults to 20; 20 is more than the five
+    // rows the Overview draws, and the default is left to the server so the cap
+    // lives in one place.
+    agentRuns: (limit) =>
+      jsonFetch<AgentRunSummary[]>(
+        limit === undefined ? `${v1}/agent/runs` : `${v1}/agent/runs?limit=${String(limit)}`,
+      ),
 
     searchContext: (sessionId, query, limit = 25) =>
       jsonFetch<ContextCandidate[]>(

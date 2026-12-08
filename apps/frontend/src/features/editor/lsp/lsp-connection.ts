@@ -1,116 +1,129 @@
-/**
- * LSP WebSocket transport with reconnect/backoff (monaco-lsp-integration).
- *
- * Mirrors the reconnect/backoff shape of `src/lib/index-progress.ts`: an
- * injected socket factory, an authoritative `disposed` flag, and a
- * `500ms → 5000ms` exponential backoff. The one addition is that `onclose`
- * receives the WebSocket close code so the connection can distinguish the two
- * application close codes the Gateway may send, and it reports a
- * `LanguageServerState` through an `onState` callback that drives the
- * per-language status indicator.
- */
-import { resolveWorkspaceServicesEndpoint } from "@/lib/workspace-services-endpoint";
+/** A single reconnect owner for the local language server transport and LSP handshake. */
+import { NativeLanguageSocket } from "./native-socket";
+import type { ServerName } from "./lsp-registry";
 
-// Application close codes the Gateway may send (kept in sync with the
-// `services/gateway/src/zocai_gateway/routes/lsp.py` mirror constants).
 export const ABNORMAL_SERVER_TERMINATION_CLOSE_CODE = 4050;
 export const SERVER_NOT_INSTALLED_CLOSE_CODE = 4041;
-
 export const INITIAL_RECONNECT_MS = 500;
 export const MAX_RECONNECT_MS = 5_000;
+export const STARTUP_LIMIT_MS = 25_000;
 
 export type LanguageServerState = "starting" | "connected" | "error";
-
-/**
- * Minimal socket surface (a real `WebSocket` satisfies it). `onclose` receives
- * the close code so the two Application_Close_Codes can be told apart; the
- * browser `CloseEvent.code` provides it.
- */
-export interface LspSocket {
-  onopen: (() => void) | null;
-  onmessage: ((event: { data: string }) => void) | null;
-  onclose: ((event: { code: number }) => void) | null;
-  onerror: (() => void) | null;
-  send(data: string): void;
-  close(): void;
+export interface LanguageServerStatus {
+  state: LanguageServerState;
+  detail?: string;
 }
 
-export type LspSocketFactory = (url: string) => LspSocket;
+export type LspSocket = Pick<WebSocket, "addEventListener" | "send" | "close">;
+export type LspSocketFactory = (server: ServerName, root?: string) => LspSocket;
 
 export interface LspConnectionOptions {
-  /**
-   * Called on each successful open with the live socket, so the LSP_Client can
-   * build its vscode-ws-jsonrpc reader/writer and start a client.
-   */
-  onOpen: (socket: LspSocket) => void;
-  /** Called when an established socket closes (any reason). */
-  onClose: () => void;
-  /** Called on every Language_Server_State transition (drives the indicator). */
-  onState: (state: LanguageServerState) => void;
-  /** Injected for tests; defaults to the real WebSocket. */
+  /** Resolves after LSP initialize. The signal expires with this physical socket. */
+  onOpen: (socket: LspSocket, signal: AbortSignal) => void | Promise<void>;
+  onState: (state: LanguageServerState, detail?: string) => void;
   socketFactory?: LspSocketFactory;
+  signal?: AbortSignal;
+  workspaceRoot?: string;
 }
 
 export interface LspConnection {
-  /** Idempotent teardown: cancels any pending reconnect and closes the socket. */
   dispose(): void;
 }
 
-export function lspConnectionUrl(port: number, serverName: string): string {
-  return `ws://127.0.0.1:${port}/v1/lsp/${serverName}/ws`;
-}
-
 export async function openLspConnection(
-  serverName: string,
+  serverName: ServerName,
   options: LspConnectionOptions,
 ): Promise<LspConnection> {
-  const factory = options.socketFactory ?? ((url) => new WebSocket(url) as unknown as LspSocket);
-  const { port } = await resolveWorkspaceServicesEndpoint();
-  const url = lspConnectionUrl(port, serverName);
-
-  let socket: LspSocket | null = null;
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  options.signal?.throwIfAborted();
+  const lifetime = new AbortController();
+  const factory =
+    options.socketFactory ?? ((server, root) => new NativeLanguageSocket(server, root));
+  let active: { socket: LspSocket; lifecycle: AbortController } | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let reconnectDelay = INITIAL_RECONNECT_MS;
-  let disposed = false; // caller teardown — authoritative
-  let stopped = false; // server-not-installed: terminal, but not a dispose
 
-  const setState = (state: LanguageServerState) => options.onState(state);
+  const dispose = () => {
+    lifetime.abort();
+    options.signal?.removeEventListener("abort", dispose);
+    clearTimeout(reconnectTimer);
+    const last = active;
+    active = undefined;
+    last?.lifecycle.abort();
+    last?.socket.close();
+  };
 
-  const connect = () => {
-    if (disposed || stopped) return;
-    setState("starting");
-    socket = factory(url);
-    socket.onopen = () => {
-      reconnectDelay = INITIAL_RECONNECT_MS;
-      setState("connected");
-      if (socket) options.onOpen(socket);
-    };
-    socket.onerror = () => socket?.close();
-    socket.onclose = (event) => {
-      socket = null;
-      options.onClose();
-      if (disposed) return;
-      if (event.code === SERVER_NOT_INSTALLED_CLOSE_CODE) {
-        stopped = true; // stop reconnecting
-        setState("error");
-        return;
+  function connect() {
+    if (lifetime.signal.aborted) return;
+    options.onState("starting");
+    let socket: LspSocket;
+    try {
+      socket = factory(serverName, options.workspaceRoot);
+    } catch (error) {
+      if (!lifetime.signal.aborted) {
+        dispose();
+        options.onState("error", error instanceof Error ? error.message : String(error));
       }
-      // Abnormal termination or any transient drop → backoff reconnect.
-      setState("starting");
-      reconnectTimer = setTimeout(connect, reconnectDelay);
-      reconnectDelay = Math.min(MAX_RECONNECT_MS, reconnectDelay * 2);
-    };
-  };
+      return;
+    }
+    const lifecycle = new AbortController();
+    active = { socket, lifecycle };
+    const timeout = setTimeout(() => {
+      if (lifecycle.signal.aborted) return;
+      dispose();
+      options.onState(
+        "error",
+        "The language server did not finish initializing. Reopen the editor to retry.",
+      );
+    }, STARTUP_LIMIT_MS);
+    lifecycle.signal.addEventListener("abort", () => clearTimeout(timeout), { once: true });
+    socket.addEventListener(
+      "open",
+      async () => {
+        if (lifecycle.signal.aborted) return;
+        try {
+          await options.onOpen(socket, lifecycle.signal);
+          if (lifecycle.signal.aborted) return;
+          clearTimeout(timeout);
+          reconnectDelay = INITIAL_RECONNECT_MS;
+          options.onState("connected");
+        } catch (error) {
+          if (lifecycle.signal.aborted) return;
+          dispose();
+          options.onState("error", error instanceof Error ? error.message : String(error));
+        }
+      },
+      { once: true },
+    );
+    socket.addEventListener("error", () => {
+      if (!lifecycle.signal.aborted) socket.close();
+    });
+    socket.addEventListener(
+      "close",
+      (event) => {
+        if (lifecycle.signal.aborted) return;
+        active = undefined;
+        lifecycle.abort();
+        if (event.code === SERVER_NOT_INSTALLED_CLOSE_CODE) {
+          const executable = serverName === "pyright" ? "pyright-langserver" : serverName;
+          options.onState("error", `Install ${executable} on PATH and reopen the editor.`);
+          return;
+        }
+        if (event.code === 1008 || event.code === 4004) {
+          options.onState(
+            "error",
+            event.reason || "The desktop could not start this language server.",
+          );
+          return;
+        }
+        options.onState("starting", "Reconnecting to the language server…");
+        reconnectTimer = setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(MAX_RECONNECT_MS, reconnectDelay * 2);
+      },
+      { once: true },
+    );
+  }
 
+  options.signal?.addEventListener("abort", dispose, { once: true });
   connect();
-
-  return {
-    dispose() {
-      disposed = true;
-      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-      socket?.close();
-      socket = null;
-    },
-  };
+  return { dispose };
 }

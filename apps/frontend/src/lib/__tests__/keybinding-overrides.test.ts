@@ -47,7 +47,9 @@ describe("keybinding-overrides", () => {
     expect(isValidChord("g")).toBe(true); // single key, no modifier required by grammar
     expect(isValidChord("mod+shift")).toBe(false); // no real key
     expect(isValidChord("")).toBe(false);
-    expect(isValidChord("ctrl+x")).toBe(false); // "ctrl" is not a known token (use "mod")
+    expect(isValidChord("ctrl+x")).toBe(true); // Settings shortcuts use physical Control on Macs.
+    expect(isValidChord("x+shift")).toBe(false);
+    expect(isValidChord("mod+mod+x")).toBe(false);
   });
 
   it("sanitizeOverrides keeps valid chords and explicit unbinds only", () => {

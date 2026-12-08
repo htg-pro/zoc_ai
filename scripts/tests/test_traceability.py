@@ -92,4 +92,14 @@ def test_the_repository_is_clean() -> None:
 
     assert unmarked == []
     assert uncited == []
-    assert len(traceability.guarded_files(REPO_ROOT)) > 200
+    guarded = set(traceability.guarded_files(REPO_ROOT))
+    # Check coverage of every current source file, independent of deletions/restructuring.
+    for prefix in traceability.GUARDED_PREFIXES:
+        tree = REPO_ROOT / prefix
+        expected = {
+            path
+            for path in tree.rglob("*")
+            if path.is_file() and path.suffix in traceability.SOURCE_SUFFIXES
+        }
+        assert expected, f"Guarded source tree is missing or empty: {prefix}"
+        assert expected <= guarded

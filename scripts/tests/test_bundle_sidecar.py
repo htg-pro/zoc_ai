@@ -19,6 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPTS = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
@@ -63,6 +65,7 @@ def test_falls_back_to_rustc_vv_on_an_older_toolchain(monkeypatch) -> None:
     assert bundle_sidecar._detect_triple() == "aarch64-unknown-linux-gnu"
 
 
+@pytest.mark.integration
 def test_every_external_bin_is_produced_under_the_triple_suffixed_name() -> None:
     config = json.loads((REPO_ROOT / "apps" / "desktop" / "tauri.conf.json").read_text())
     entries = config["bundle"]["externalBin"]

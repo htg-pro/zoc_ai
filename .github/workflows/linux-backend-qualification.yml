@@ -1,0 +1,200 @@
+name: Qualify the installed CPU and AMD Vulkan releases together
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Exact trusted release tag installed on both runners
+        required: true
+        type: string
+      release_run_id:
+        description: Run ID of the successful tagged Linux release workflow
+        required: true
+        type: string
+      release_run_attempt:
+        description: Attempt number that built and smoke-tested these packages
+        required: true
+        type: string
+      cpu_fixture_path:
+        description: Absolute CPU runner-local pinned fixture JSON
+        required: true
+        type: string
+      cpu_manifest_path:
+        description: Absolute CPU runner-local verified release PROVENANCE.json
+        required: true
+        type: string
+      vulkan_fixture_path:
+        description: Absolute AMD Vulkan runner-local pinned fixture JSON
+        required: true
+        type: string
+      vulkan_manifest_path:
+        description: Absolute AMD Vulkan runner-local verified release PROVENANCE.json
+        required: true
+        type: string
+      allow_research:
+        description: Grant research consent for the exact URLs specified in both fixtures
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-attempt:
+    name: Verify the tagged build and all six clean installations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      cpu_manifest_sha256: ${{ steps.packages.outputs.cpu_manifest_sha256 }}
+      vulkan_manifest_sha256: ${{ steps.packages.outputs.vulkan_manifest_sha256 }}
+      evidence_artifact: ${{ steps.retain.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/tags/${{ inputs.source_tag }}
+          persist-credentials: false
+      - id: attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZOC_TAG: ${{ inputs.source_tag }}
+          ZOC_RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          ZOC_RELEASE_RUN_ATTEMPT: ${{ inputs.release_run_attempt }}
+        run: |
+          [[ "$ZOC_RELEASE_RUN_ID" =~ ^[1-9][0-9]{0,18}$ ]]
+          [[ "$ZOC_RELEASE_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,18}$ ]]
+          dir="$RUNNER_TEMP/zoc-release-preflight"
+          mkdir -m 700 "$dir"
+          metadata="$dir/RELEASE-ATTEMPT.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ZOC_RELEASE_RUN_ID/attempts/$ZOC_RELEASE_RUN_ATTEMPT" \
+            --jq '{id,run_attempt,path,event,status,conclusion,head_sha}' > "$metadata"
+          python3 - "$metadata" <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from qualify_linux_backends import ROOT, source_identity, verified_release_attempt
+          source = source_identity(ROOT, require_tag=True)
+          if source["tag"] != os.environ["ZOC_TAG"]:
+              sys.exit("Select the exact VERSION-matching release tag")
+          path = Path(sys.argv[1])
+          observed = verified_release_attempt(path, source)
+          if observed != {"runId": int(os.environ["ZOC_RELEASE_RUN_ID"]), "runAttempt": int(os.environ["ZOC_RELEASE_RUN_ATTEMPT"])}:
+              sys.exit("Release workflow returned a different run or attempt")
+          PY
+      - name: Retrieve the exact package manifests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run_id }}
+          pattern: linux-release-provenance-*-${{ inputs.release_run_id }}-${{ inputs.release_run_attempt }}
+          path: ${{ runner.temp }}/zoc-release-preflight/manifests
+      - name: Retrieve the six clean installation reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run_id }}
+          pattern: clean-linux-install-*-${{ inputs.release_run_id }}-${{ inputs.release_run_attempt }}
+          path: ${{ runner.temp }}/zoc-release-preflight/packages
+      - name: Verify package and smoke identity before allocating fixture runners
+        id: packages
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from qualify_linux_backends import ROOT, preflight_release_packages, source_identity, write_report
+          root = Path(os.environ["RUNNER_TEMP"]) / "zoc-release-preflight"
+          result = preflight_release_packages(root, source_identity(ROOT, require_tag=True))
+          write_report(root / "CLEAN-PACKAGES.json", result)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for backend, record in result["backends"].items():
+                  print(f"{backend}_manifest_sha256={record['manifestSha256']}", file=output)
+          PY
+      - name: Retain the release preflight inputs and verdict
+        id: retain
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zoc-release-preflight/
+          if-no-files-found: warn
+          retention-days: 30
+
+  cpu:
+    needs: release-attempt
+    uses: ./.github/workflows/desktop-qualification.yml
+    with:
+      source_tag: ${{ inputs.source_tag }}
+      backend: "off"
+      fixture_path: ${{ inputs.cpu_fixture_path }}
+      manifest_path: ${{ inputs.cpu_manifest_path }}
+      manifest_sha256: ${{ needs.release-attempt.outputs.cpu_manifest_sha256 }}
+      allow_research: ${{ inputs.allow_research }}
+  vulkan:
+    needs: release-attempt
+    uses: ./.github/workflows/desktop-qualification.yml
+    with:
+      source_tag: ${{ inputs.source_tag }}
+      backend: vulkan
+      fixture_path: ${{ inputs.vulkan_fixture_path }}
+      manifest_path: ${{ inputs.vulkan_manifest_path }}
+      manifest_sha256: ${{ needs.release-attempt.outputs.vulkan_manifest_sha256 }}
+      allow_research: ${{ inputs.allow_research }}
+
+  pair:
+    needs: [release-attempt, cpu, vulkan]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/tags/${{ inputs.source_tag }}
+          persist-credentials: false
+      - name: Retrieve this run's CPU evidence
+        if: ${{ !cancelled() && needs.cpu.outputs.evidence_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.cpu.outputs.evidence_artifact }}
+          path: ${{ runner.temp }}/zoc-backends/cpu
+          merge-multiple: true
+      - name: Retrieve this run's AMD Vulkan evidence
+        if: ${{ !cancelled() && needs.vulkan.outputs.evidence_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.vulkan.outputs.evidence_artifact }}
+          path: ${{ runner.temp }}/zoc-backends/vulkan
+          merge-multiple: true
+      - name: Retrieve this run's package and release attempt evidence
+        if: ${{ !cancelled() && needs.release-attempt.outputs.evidence_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.release-attempt.outputs.evidence_artifact }}
+          path: ${{ runner.temp }}/zoc-backends
+          merge-multiple: true
+      - name: Recheck installed reports, clean package observations and release identities
+        if: ${{ !cancelled() }}
+        env:
+          ZOC_TAG: ${{ inputs.source_tag }}
+          ZOC_CPU_RESULT: ${{ needs.cpu.result }}
+          ZOC_VULKAN_RESULT: ${{ needs.vulkan.result }}
+        run: |
+          dir="$RUNNER_TEMP/zoc-backends"
+          python3 scripts/qualify_linux_backends.py \
+            --expected-tag "$ZOC_TAG" --producer-results "$ZOC_CPU_RESULT" "$ZOC_VULKAN_RESULT" \
+            --cpu-manifest "$dir/cpu/PROVENANCE.json" --cpu-report "$dir/cpu/QUALIFICATION.json" \
+            --vulkan-manifest "$dir/vulkan/PROVENANCE.json" --vulkan-report "$dir/vulkan/QUALIFICATION.json" \
+            --release-attempt "$dir/RELEASE-ATTEMPT.json" --clean-install-root "$dir/packages" \
+            --output "$dir/BACKENDS.json"
+      - name: Retain the paired verdict and readable backend evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installed-linux-backends-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zoc-backends/
+          if-no-files-found: error
+          retention-days: 30

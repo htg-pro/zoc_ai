@@ -528,6 +528,14 @@ export class SlotManager {
     return this.waiting.length;
   }
 
+  providerFor(runId: string): string | null {
+    return (
+      this.active.get(runId) ??
+      this.waiting.find((entry) => entry.runId === runId)?.providerId ??
+      null
+    );
+  }
+
   /** 1-based queue position, or null when the Run is not waiting. */
   positionOf(runId: string): number | null {
     const index = this.waiting.findIndex((request) => request.runId === runId);
@@ -570,7 +578,7 @@ export class SlotManager {
       // Releasing a queued Run is a cancel-before-start, not an error: 9.7's
       // cancel route does not know or care which side of admission it is on.
       this.cancelQueued(runId);
-      return [];
+      return this.drain();
     }
     return this.drain();
   }

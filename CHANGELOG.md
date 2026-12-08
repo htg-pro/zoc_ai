@@ -2,6 +2,74 @@
 
 All notable changes to Zoc AI.
 
+## [Unreleased]
+
+### Added
+
+- **A local model can be registered from Settings.** Settings → Model Defaults grows a "Local models"
+  section: choose a `.gguf` with the native picker, and the file is registered by path with the launch
+  parameters `llama-server` is given. Each row loads that model, promotes it to the default, or drops the
+  registration — the weights themselves are never deleted, and the row says so. `pickGgufFile` had been in
+  the bridge since the wizard was written, with a comment saying "Used by Settings → Models to register a
+  locally-downloaded model", and the wizard was its only caller: a user who skipped the model step or moved
+  a `.gguf` afterwards had no way to fix the shell's "No model is loaded" banner, because every path to it
+  was behind first-run. "Default" is the first entry rather than a flag, because `loadLocalModels()[0]` is
+  what the banner, the picker and `useResidentModel` all already read.
+- **Engine registry** — Settings → Runtime can install `llama.cpp` builds. The registry is
+  `ggml-org/llama.cpp`'s own release API rather than a manifest we host: the assets already carry
+  their size and, since GitHub started computing them, a `sha256` digest, so the checksum verified
+  before an archive is unpacked is the publisher's and not a number copied into this repo. A build
+  with no published digest is listed as unverifiable and refused. The list is filtered to the
+  machine's own platform, ordered with the backend `hardware-probe` recommends first, and says so
+  when that backend is one upstream does not publish — release `b10566` ships no Ubuntu ROCm build,
+  which is exactly what an AMD Linux machine needs told. Downloads verify size and digest, unpack
+  through a path guard that refuses an entry escaping the install directory, and publish
+  `engine.json` last, so a directory without one is an interrupted install rather than a broken
+  engine. Nothing is fetched until the user presses the button (design §11), and offline mode
+  refuses the request through the same central gate as the model catalog.
+- `llamacpp_load` resolves a selected installed build ahead of the bundled sidecar, and
+  `llamacpp_status` reports which of the three it used (`installed` / `bundled` / `path`) with the
+  path — so "I installed the Vulkan build and still see `ngl 0`" is answerable.
+- Settings → Runtime reports acceleration as two readings that can disagree: what the machine could
+  run, from the probe's GPU vendor and bound driver, and what the engine actually did, from
+  `gpu_offload_unsupported`. Before the first load the second is reported as unknown rather than as
+  a working GPU.
+
+### Performance
+
+- **The initial chunk is 582 kB, down from 813 kB.** 06-polish.md §6.4 asks for the Settings popup, the
+  Code/Diff popup and the Activity chart to be lazy; two of the three were, and the Code/Diff popup was
+  not — `ReviewDiff` imported it statically, which puts a module back in the entry chunk however many
+  other importers use `lazy()`. Rollup had been printing that on every build ("dynamically imported …
+  but also statically imported …") and nothing read it. Agent Chat (180 kB), Review Diff and the
+  Working Page are now split too, so a window that opens on Overview parses the Overview.
+- **`bundle-baseline.json` is enforced instead of decorative.** Nothing read it: it claimed the entry
+  chunk was 1,545,228 bytes when it was 812,712, and described Monaco chunks the tree no longer emits.
+  It is now a budget (`entryMaxBytes`, plus the modules that must have their own chunk) checked by
+  `scripts/check-bundle.mjs` at the end of `pnpm build`. A build that pulls a lazy module back into the
+  entry chunk fails with the module named.
+- **The status bar stopped reconciling MCP servers six times a minute.** `GET /v1/mcp/servers` runs a
+  full `control.refresh()` in the runtime — `overview-loader.ts` said so, in a comment asking that it
+  not be put behind a timer without a cache, and then the connections poll put it behind a 10 s timer.
+  `fetchMcpServers` now single-flights concurrent callers (the Overview tile and the status bar's first
+  pass were two reconciliations in the same instant on every cold start) and serves background callers
+  an answer up to 30 s old, while a settings page still gets the truth. `reloadMcp` seeds the cache and
+  a tool toggle drops it, so no reader can be handed a stale status.
+- **Both samplers stop while the window is hidden.** A minimised window was still making an HTTP round
+  trip a second for meters nobody could see, plus the 10 s connections pass. They skip on
+  `document.hidden` and take one fresh sample on the way back, so nothing shows pre-hide numbers.
+
+### Fixed
+
+- Settings → Advanced's pick-lists are the design's `Select`, not the platform's `<select>`, whose
+  popup the browser paints with the OS colours — a white menu on a dark app, at a height the OS
+  chose rather than the 28px row. The design-token guard now refuses a native `<select>` on any
+  surface, so the next one fails a test instead of a screenshot.
+- Settings → Hardware stopped claiming the probe cannot read the CPU model, the core/thread split,
+  the GPU vendor or the card count. It has read all four since onboarding §3.2 needed them, and a
+  settings page reporting a value as unavailable while the wizard three screens back prints it is
+  the same defect as a fake number, in the other direction.
+
 ## [0.0.3] - 2026-08-11
 
 Interface release: six surfaces rebuilt against the design canvas, and seven

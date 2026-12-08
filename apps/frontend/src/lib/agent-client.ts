@@ -214,8 +214,14 @@ async function jsonFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
  * agent-transport dedup). Used by `terminalStream` and the slash-command run
  * path. Each yielded value is the parsed `data:` line; multi-line `data:`
  * blocks are concatenated with newlines per the SSE spec.
+ *
+ * Exported for `lib/agent-run-stream.ts`, which needs exactly this parser against
+ * the Gateway's `/v1/agent/events` bus. `EventSource` is not an option there —
+ * it cannot be aborted mid-frame, it has no place to put a resume cursor, and
+ * jsdom does not implement it — and a second copy of the frame splitting would
+ * be a second place for the `\r\n\r\n` case to be got wrong.
  */
-async function* sseJson<T = unknown>(
+export async function* sseJson<T = unknown>(
   url: string,
   init: RequestInit & { signal?: AbortSignal } = {},
 ): AsyncIterable<T> {
@@ -546,8 +552,9 @@ function makeClient(port: number): AgentClient {
 }
 
 export async function getAgentClient(): Promise<AgentClient> {
-  if (cached) return cached;
+  // Feature: zoc-agent-chat-rebuild. A supervisor restart can move the sidecar to another port.
   const { port } = await resolveWorkspaceServicesEndpoint();
+  if (cached && cachedPort === port) return cached;
   cachedPort = port;
   cached = makeClient(port);
   return cached;

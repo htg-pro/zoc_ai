@@ -16,10 +16,15 @@ import type {
   ConversationMode,
   DiffPart,
   ErrorPart,
+  InferenceReceipt,
   PermissionRequestPart,
   PlanPart,
+  RunActivityPart,
   RunLifecyclePart,
+  RuntimeContextManifest,
+  KnowledgeCitation,
   SourcePart,
+  SteeringPart,
   UsagePart,
 } from "@zoc-studio/shared-types";
 
@@ -58,6 +63,15 @@ export interface ZocMessageMetadata {
   summaryActive: boolean;
   /** Rules sources applied to this Run (R30.4). Populated in M1. */
   rulesSources: string[];
+  /** Stream sequence committed with this assembled message, for durable reconnect. */
+  lastSeq?: number;
+  userMessageId?: string;
+  contextRefs?: { path: string; token: string; name?: string }[];
+  /** Actual assembled input receipts retained for live inspection and durable restore. */
+  contextManifest?: RuntimeContextManifest;
+  knowledgeCitations?: KnowledgeCitation[];
+  /** Runtime observations for this run's provider requests, retained on durable restore. */
+  inferenceReceipts?: InferenceReceipt[];
 }
 
 /**
@@ -90,6 +104,8 @@ export type ZocDataParts = {
   "zoc-error": ErrorPart;
   "zoc-source": SourcePart;
   "zoc-compaction": CompactionPart;
+  "zoc-steering": SteeringPart;
+  "zoc-activity": RunActivityPart;
 };
 
 export type ZocUIMessage = UIMessage<ZocMessageMetadata, ZocDataParts>;

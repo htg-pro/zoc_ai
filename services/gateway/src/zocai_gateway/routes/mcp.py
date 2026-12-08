@@ -68,7 +68,7 @@ def create_mcp_router(
     ``no_workspace`` 409 — never a ``/nonexistent`` sentinel host.
     """
 
-    def require_online() -> None:
+    async def require_online() -> None:
         if offline_policy():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -86,6 +86,7 @@ def create_mcp_router(
         host = await resolve_host()
         if host is None:
             return {"servers": []}
+        await host.sync_startup_policy()
         return {"servers": host.servers()}
 
     @router.get("/tools")
@@ -94,7 +95,57 @@ def create_mcp_router(
         host = await resolve_host()
         if host is None:
             return {"tools": []}
+        await host.sync_startup_policy()
         return {"tools": host.tools()}
+
+    @router.get("/startup-requests")
+    async def startup_requests() -> dict[str, object]:
+        host = await resolve_host()
+        if host is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=error_body(ErrorCode.NO_WORKSPACE),
+            )
+        await host.sync_startup_policy()
+        return host.startup_requests()
+
+    @router.post("/startup-grants")
+    async def grant_startup(body: dict[str, object] = Body(...)) -> dict[str, object]:
+        host = await resolve_host()
+        if host is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=error_body(ErrorCode.NO_WORKSPACE),
+            )
+        fingerprint = body.get("fingerprint")
+        if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "invalid_request",
+                    "message": "A startup request fingerprint is required.",
+                },
+            )
+        try:
+            servers = await host.grant_startup(
+                fingerprint, workspace_trusted=body.get("workspaceTrusted") is True
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "startup_grant_denied", "message": str(exc)},
+            ) from exc
+        return {"servers": servers, "startupRequest": host.startup_requests()}
+
+    @router.delete("/startup-grants")
+    async def revoke_startup() -> dict[str, object]:
+        host = await resolve_host()
+        if host is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=error_body(ErrorCode.NO_WORKSPACE),
+            )
+        return {"servers": await host.revoke_startup()}
 
     @router.post("/reload")
     async def reload_servers() -> dict[str, object]:

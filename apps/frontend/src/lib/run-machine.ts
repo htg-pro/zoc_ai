@@ -115,11 +115,7 @@ export function isActive(lifecycle: RunLifecycle): boolean {
 }
 
 /** On entering a terminal state the active run id is cleared (R7.10). */
-function enterTerminal(
-  state: RunState,
-  lifecycle: RunLifecycle,
-  error: string | null,
-): RunState {
+function enterTerminal(state: RunState, lifecycle: RunLifecycle, error: string | null): RunState {
   return { ...state, lifecycle, runId: null, error };
 }
 
@@ -144,9 +140,7 @@ export function runReducer(state: RunState, action: RunAction): RunState {
         boundMessageId: action.boundMessageId,
         startedAt: action.at,
         error: null,
-        config: action.config
-          ? { ...state.config, ...action.config }
-          : state.config,
+        config: action.config ? { ...state.config, ...action.config } : state.config,
       };
 
     case "start-failed":
@@ -160,37 +154,25 @@ export function runReducer(state: RunState, action: RunAction): RunState {
       };
 
     case "pause":
-      return state.lifecycle === "running"
-        ? { ...state, lifecycle: "paused" }
-        : state;
+      return state.lifecycle === "running" ? { ...state, lifecycle: "paused" } : state;
 
     case "resume":
-      return state.lifecycle === "paused"
-        ? { ...state, lifecycle: "running" }
-        : state;
+      return state.lifecycle === "paused" ? { ...state, lifecycle: "running" } : state;
 
     case "stop":
-      return isActive(state.lifecycle)
-        ? enterTerminal(state, "stopped", state.error)
-        : state;
+      return isActive(state.lifecycle) ? enterTerminal(state, "stopped", state.error) : state;
 
     case "done":
-      return isActive(state.lifecycle)
-        ? enterTerminal(state, "completed", state.error)
-        : state;
+      return isActive(state.lifecycle) ? enterTerminal(state, "completed", state.error) : state;
 
     case "await-review":
       // A run that produced changes finished executing and now waits for
       // the user's Apply/Discard decision. Keep the run id so the review
       // controls can reference it.
-      return isActive(state.lifecycle)
-        ? { ...state, lifecycle: "awaiting_review" }
-        : state;
+      return isActive(state.lifecycle) ? { ...state, lifecycle: "awaiting_review" } : state;
 
     case "apply":
-      return state.lifecycle === "awaiting_review"
-        ? { ...state, lifecycle: "applying" }
-        : state;
+      return state.lifecycle === "awaiting_review" ? { ...state, lifecycle: "applying" } : state;
 
     case "applied":
       return state.lifecycle === "applying" || state.lifecycle === "awaiting_review"
@@ -209,9 +191,7 @@ export function runReducer(state: RunState, action: RunAction): RunState {
 
     case "queue":
       // Only hold a queued message while a run is active (R4.11).
-      return isActive(state.lifecycle)
-        ? { ...state, queuedMessage: action.text }
-        : state;
+      return isActive(state.lifecycle) ? { ...state, queuedMessage: action.text } : state;
 
     case "config":
       return { ...state, config: { ...state.config, ...action.config } };
@@ -227,9 +207,7 @@ export interface ControlAvailability {
 }
 
 /** Enabled/disabled state of the run controls, purely from the lifecycle (R7.8). */
-export function controlAvailability(
-  lifecycle: RunLifecycle,
-): ControlAvailability {
+export function controlAvailability(lifecycle: RunLifecycle): ControlAvailability {
   switch (lifecycle) {
     case "running":
       return { pause: true, resume: false, stop: true, showResume: false };

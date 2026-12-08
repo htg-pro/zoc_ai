@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 2,
+  "suite": "linux-upgrade-preservation-v2",
+  "fixtureId": "replace-with-reviewed-fixture-id",
+  "packageFormat": "deb",
+  "priorRelease": {
+    "path": "/replace/prior/PROVENANCE.json",
+    "sha256": "replace-with-exact-prior-manifest-sha256",
+    "packagePath": "/replace/prior/replace-with-prior-package.deb"
+  },
+  "candidateRelease": {
+    "path": "/replace/candidate/PROVENANCE.json",
+    "sha256": "replace-with-exact-candidate-manifest-sha256",
+    "packagePath": "/replace/candidate/replace-with-candidate-package.deb"
+  },
+  "installedBinDirs": {
+    "prior": "/usr/bin",
+    "candidate": "/usr/bin"
+  },
+  "stateRoots": {
+    "home": "/replace/private-app-home",
+    "workspace": "/replace/private-workspace",
+    "models": "/replace/authorized-model-directory"
+  },
+  "entries": [
+    {
+      "id": "settings",
+      "category": "settings",
+      "root": "home",
+      "path": ".zoc-studio/desktop.json",
+      "kind": "file"
+    },
+    {
+      "id": "model-weights",
+      "category": "models",
+      "root": "models",
+      "path": "replace-with-selected-model.gguf",
+      "kind": "file"
+    },
+    {
+      "id": "knowledge",
+      "category": "knowledge",
+      "root": "home",
+      "path": ".zoc-studio/knowledge",
+      "kind": "tree"
+    },
+    {
+      "id": "sessions",
+      "category": "sessions",
+      "root": "home",
+      "path": ".zoc-studio/sessions",
+      "kind": "tree"
+    },
+    {
+      "id": "drafts",
+      "category": "drafts",
+      "root": "home",
+      "path": ".zoc-studio/sessions/replace-with-seeded-session-id/messages.json",
+      "kind": "file"
+    },
+    {
+      "id": "tasks",
+      "category": "tasks",
+      "root": "home",
+      "path": ".zoc-studio/tasks",
+      "kind": "tree"
+    },
+    {
+      "id": "checkpoints",
+      "category": "checkpoints",
+      "root": "home",
+      "path": ".zoc-studio/checkpoints",
+      "kind": "tree"
+    },
+    {
+      "id": "secrets-vault",
+      "category": "secrets",
+      "root": "home",
+      "path": ".zoc-studio/secrets.vault",
+      "kind": "file"
+    }
+  ]
+}

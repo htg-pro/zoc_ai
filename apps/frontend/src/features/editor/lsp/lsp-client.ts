@@ -1,29 +1,6 @@
-/**
- * One `MonacoLanguageClient` per Server_Name (design.md "lsp/lsp-client.ts").
- *
- * A thin, singleton-guarded adapter over `monaco-languageclient` and
- * `vscode-ws-jsonrpc`. It holds a `Map<ServerName, ManagedClient>` so there is
- * at most one client per server (R3.5). `start` opens an `LSP_Connection`; on
- * each successful open it (re)builds the JSON-RPC transports from the live
- * socket, creates a `MonacoLanguageClient`, and starts it (which sends
- * `initialize`, R3.3). On close it stops+disposes the client so a fresh one is
- * built on reconnect. `stop` disposes both the client and the connection
- * (R3.4, R2.4) and removes the status entry (R5.6).
- *
- * The real `monaco-languageclient` / `vscode-ws-jsonrpc` are loaded through a
- * dynamic import inside the default factory so this module is import-safe in
- * the unit-test environment (tests inject `createLanguageClient` + a fake
- * `socketFactory` and never touch the heavy vscode stack). Providers register
- * only on a successful `onOpen`, which is what gates F12/Shift+F12/F2/hover on
- * a connected server (R4.5/R4.6, Property 8).
- */
+/** Lazily initialize one Monaco language client for each required local server. */
 import { openLspConnection } from "./lsp-connection";
-import type {
-  LanguageServerState,
-  LspConnection,
-  LspSocket,
-  LspSocketFactory,
-} from "./lsp-connection";
+import type { LanguageServerState, LspSocket, LspSocketFactory } from "./lsp-connection";
 import type { LspDiagnostic } from "./diagnostics-bridge";
 import type { ServerName } from "./lsp-registry";
 
@@ -52,13 +29,8 @@ export interface ManagedLanguageClient {
 export type CreateLanguageClient = (args: {
   server: ServerName;
   socket: LspSocket;
+  onPublishDiagnostics?: LspClientDeps["onPublishDiagnostics"];
 }) => ManagedLanguageClient | Promise<ManagedLanguageClient>;
-
-interface ManagedClient {
-  connection: LspConnection | null;
-  languageClient: ManagedLanguageClient | null;
-  state: LanguageServerState;
-}
 
 export interface LspClient {
   start(server: ServerName): void;
@@ -67,10 +39,11 @@ export interface LspClient {
 }
 
 export interface LspClientDeps {
+  workspaceRoot?: string;
   /** Idempotent one-time init of the monaco-languageclient service layer. */
   ensureServicesInitialized: () => Promise<void> | void;
   /** Reports state to the status slice (drives the indicator). */
-  onServerState: (server: ServerName, state: LanguageServerState) => void;
+  onServerState: (server: ServerName, state: LanguageServerState, detail?: string) => void;
   /** Removes the server's status entry when it shuts down (R5.6). */
   onServerRemoved: (server: ServerName) => void;
   /** Injected in tests; forwarded to the connection. */
@@ -86,56 +59,63 @@ export interface LspClientDeps {
   onPublishDiagnostics?: (server: ServerName, uri: string, diags: readonly LspDiagnostic[]) => void;
 }
 
-async function defaultCreateLanguageClient(args: {
-  server: ServerName;
-  socket: LspSocket;
-  onPublishDiagnostics?: (server: ServerName, uri: string, diags: readonly LspDiagnostic[]) => void;
-}): Promise<ManagedLanguageClient> {
-  const { server, socket, onPublishDiagnostics } = args;
+const defaultCreateLanguageClient: CreateLanguageClient = async ({
+  server,
+  socket,
+  onPublishDiagnostics,
+}) => {
   const { MonacoLanguageClient } = await import("monaco-languageclient");
-  const { toSocket, WebSocketMessageReader, WebSocketMessageWriter } =
-    await import("vscode-ws-jsonrpc");
-  const rpc = toSocket(socket as unknown as WebSocket);
+  const { WebSocketMessageReader, WebSocketMessageWriter } = await import("vscode-ws-jsonrpc");
+  // Use DOM listeners so the reader and the reconnect owner both receive close/error.
+  const rpc: import("vscode-ws-jsonrpc").IWebSocket = {
+    send: (data) => socket.send(data),
+    onMessage: (cb) => socket.addEventListener("message", (event) => cb(event.data)),
+    onClose: (cb) => socket.addEventListener("close", (event) => cb(event.code, event.reason)),
+    onError: (cb) =>
+      socket.addEventListener("error", () => cb(new Error("Language server socket error"))),
+    dispose: () => socket.close(),
+  };
   const reader = new WebSocketMessageReader(rpc);
   const writer = new WebSocketMessageWriter(rpc);
   return new MonacoLanguageClient({
     name: server,
     clientOptions: {
       documentSelector: SERVER_LANGUAGES[server],
-      // §3.2 R1: intercept parsed diagnostics, then preserve native squiggles.
-      // vscode's `Diagnostic` shape differs from our minimal `LspDiagnostic`, so
-      // bridge at this boundary; the forwarding is unit-tested directly via
-      // `createDiagnosticsMiddleware`.
-      middleware: createDiagnosticsMiddleware(server, onPublishDiagnostics) as unknown as never,
+      // A replacement client needs fresh JSON-RPC transports after every close.
+      connectionOptions: { maxRestartCount: 0 },
+      middleware: createDiagnosticsMiddleware(server, onPublishDiagnostics),
     },
     messageTransports: { reader, writer },
   });
-}
+};
 
-/** The minimal middleware surface `vscode-languageclient` calls for diagnostics. */
-interface DiagnosticsMiddleware {
-  handleDiagnostics(
-    uri: { toString(): string },
-    diagnostics: readonly LspDiagnostic[],
-    next: (uri: { toString(): string }, diagnostics: readonly LspDiagnostic[]) => void,
-  ): void;
-}
+// vscode-languageclient converts the wire severity (1–4) to VS Code severity
+// (0–3) before calling this middleware. Native squiggles keep the original objects.
+type EditorDiagnostic = Omit<LspDiagnostic, "severity"> & { severity: 0 | 1 | 2 | 3 };
+const WIRE_SEVERITIES = [1, 2, 3, 4] as const;
 
-/**
- * Build the `handleDiagnostics` middleware (§3.2, R1). Extracted as a pure
- * factory so it is unit-testable without the heavy `monaco-languageclient`
- * stack: it forwards each publish to `onPublishDiagnostics` (with the URI
- * stringified) inside a `try`, and ALWAYS calls `next(uri, diagnostics)` in a
- * `finally` so native LSP squiggles render even if the bridge hook throws.
- */
 export function createDiagnosticsMiddleware(
   server: ServerName,
-  onPublishDiagnostics?: (server: ServerName, uri: string, diags: readonly LspDiagnostic[]) => void,
-): DiagnosticsMiddleware {
+  onPublishDiagnostics?: LspClientDeps["onPublishDiagnostics"],
+) {
   return {
-    handleDiagnostics(uri, diagnostics, next) {
+    handleDiagnostics<Uri extends { toString(): string }, D extends EditorDiagnostic>(
+      uri: Uri,
+      diagnostics: D[],
+      next: (uri: Uri, diagnostics: D[]) => void,
+    ): void {
       try {
-        onPublishDiagnostics?.(server, uri.toString(), diagnostics);
+        onPublishDiagnostics?.(
+          server,
+          uri.toString(),
+          diagnostics.map((d) => ({
+            range: d.range,
+            message: d.message,
+            code: d.code,
+            source: d.source,
+            severity: WIRE_SEVERITIES[d.severity],
+          })),
+        );
       } finally {
         next(uri, diagnostics);
       }
@@ -143,89 +123,93 @@ export function createDiagnosticsMiddleware(
   };
 }
 
-export function createLspClient(deps: LspClientDeps): LspClient {
-  const clients = new Map<ServerName, ManagedClient>();
-  const buildLanguageClient: CreateLanguageClient =
-    deps.createLanguageClient ??
-    ((args) =>
-      defaultCreateLanguageClient({
-        ...args,
-        onPublishDiagnostics: deps.onPublishDiagnostics,
-      }));
+async function disposeClient(client: ManagedLanguageClient): Promise<void> {
+  try {
+    await client.stop();
+  } catch {
+    // A disconnected or still-initializing client may already refuse shutdown.
+  }
+  try {
+    await client.dispose?.();
+  } catch {
+    // The physical socket was already closed by the connection owner.
+  }
+}
 
-  const disposeClient = (lc: ManagedLanguageClient | null): void => {
-    if (!lc) return;
-    // R3.4: stop, then dispose once the stop settles (success or failure).
-    void Promise.resolve(lc.stop())
-      .catch(() => undefined)
-      .finally(() => {
-        lc.dispose?.();
-      });
-  };
+export function createLspClient(deps: LspClientDeps): LspClient {
+  const clients = new Map<ServerName, AbortController>();
+  const build = deps.createLanguageClient ?? defaultCreateLanguageClient;
+  const diagnosticOwners = new Map<string, AbortSignal>();
 
   return {
     start(server) {
-      if (clients.has(server)) return; // R3.5 singleton / R2.3 reuse
-      const managed: ManagedClient = {
-        connection: null,
-        languageClient: null,
-        state: "starting",
-      };
-      clients.set(server, managed);
-      void Promise.resolve(deps.ensureServicesInitialized())
-        .then(async () => {
-          if (clients.get(server) !== managed) return; // stopped during init
-          const connection = await openLspConnection(server, {
+      if (clients.has(server)) return;
+      const lifetime = new AbortController();
+      clients.set(server, lifetime);
+      deps.onServerState(server, "starting");
+      void (async () => {
+        try {
+          await deps.ensureServicesInitialized();
+          if (lifetime.signal.aborted) return;
+          await openLspConnection(server, {
+            signal: lifetime.signal,
+            workspaceRoot: deps.workspaceRoot,
             socketFactory: deps.socketFactory,
-            onState: (state) => {
-              managed.state = state;
-              deps.onServerState(server, state);
-            },
-            onOpen: (socket) => {
-              void Promise.resolve(buildLanguageClient({ server, socket }))
-                .then((lc) => {
-                  if (clients.get(server) !== managed) {
-                    disposeClient(lc); // stopped mid-build → tear it back down
-                    return;
+            onState: (state, detail) => deps.onServerState(server, state, detail),
+            onOpen: async (socket, signal) => {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  for (const [uri, owner] of diagnosticOwners) {
+                    if (owner === signal) {
+                      diagnosticOwners.delete(uri);
+                      deps.onPublishDiagnostics?.(server, uri, []);
+                    }
                   }
-                  managed.languageClient = lc;
-                  return Promise.resolve(lc.start()).catch((err) => {
-                    console.warn(`monaco-lsp: "${server}" client failed to start`, err);
-                  });
-                })
-                .catch((err) => {
-                  console.warn(`monaco-lsp: "${server}" client build failed`, err);
-                });
-            },
-            onClose: () => {
-              // Drop the client so a reconnect rebuilds it on the next onOpen.
-              const lc = managed.languageClient;
-              managed.languageClient = null;
-              disposeClient(lc);
+                },
+                { once: true },
+              );
+              const client = await build({
+                server,
+                socket,
+                onPublishDiagnostics: (name, uri, diagnostics) => {
+                  if (signal.aborted) return;
+                  if (diagnostics.length) diagnosticOwners.set(uri, signal);
+                  else diagnosticOwners.delete(uri);
+                  deps.onPublishDiagnostics?.(name, uri, diagnostics);
+                },
+              });
+              if (signal.aborted) {
+                await disposeClient(client);
+                return;
+              }
+              signal.addEventListener(
+                "abort",
+                () => {
+                  void disposeClient(client);
+                },
+                { once: true },
+              );
+              await client.start();
             },
           });
-          if (clients.get(server) !== managed) {
-            connection.dispose(); // stopped while awaiting the connection
-            return;
+        } catch (error) {
+          if (!lifetime.signal.aborted) {
+            deps.onServerState(
+              server,
+              "error",
+              error instanceof Error ? error.message : String(error),
+            );
           }
-          managed.connection = connection;
-        })
-        .catch((err) => {
-          if (clients.get(server) !== managed) return;
-          managed.state = "error";
-          deps.onServerState(server, "error");
-          console.warn(`monaco-lsp: "${server}" failed to start`, err);
-        });
+        }
+      })();
     },
     stop(server) {
-      const managed = clients.get(server);
-      if (!managed) return;
+      const lifetime = clients.get(server);
+      if (!lifetime) return;
       clients.delete(server);
-      const lc = managed.languageClient;
-      managed.languageClient = null;
-      disposeClient(lc); // R3.4
-      managed.connection?.dispose(); // R1.4 / R2.4
-      deps.onServerRemoved(server); // R5.6
+      lifetime.abort();
+      deps.onServerRemoved(server);
     },
     runningServers() {
       return new Set(clients.keys());

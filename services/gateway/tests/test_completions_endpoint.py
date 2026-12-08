@@ -66,7 +66,7 @@ def _patch_fake_model(monkeypatch, tokens: list[str]) -> None:
 
 def test_loopback_request_is_admitted(monkeypatch) -> None:
     _patch_fake_model(monkeypatch, ["x"])
-    with TestClient(create_app()) as client:  # default = loopback, no credential
+    with TestClient(create_app(drive=False)) as client:  # default = loopback, no credential
         resp = client.post("/v1/completions", json=_BODY_FIM)
     assert resp.status_code == 200
 
@@ -74,14 +74,14 @@ def test_loopback_request_is_admitted(monkeypatch) -> None:
 def test_non_loopback_tokenless_request_is_rejected(monkeypatch) -> None:
     _patch_fake_model(monkeypatch, ["x"])
     settings = GatewaySettings(host="0.0.0.0", port=0, auth_token="secret")
-    with TestClient(create_app(settings=settings)) as client:
+    with TestClient(create_app(settings=settings, drive=False)) as client:
         resp = client.post("/v1/completions", json=_BODY_FIM)  # no token presented
     assert resp.status_code == 401
 
 
 def test_streams_ordered_tokens_then_done_on_fim_path(monkeypatch) -> None:
     _patch_fake_model(monkeypatch, ["foo", "(", "bar)"])
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(drive=False)) as client:
         resp = client.post("/v1/completions", json=_BODY_FIM)
         frames = _parse_sse(resp.text)
 
@@ -93,7 +93,7 @@ def test_streams_ordered_tokens_then_done_on_fim_path(monkeypatch) -> None:
 
 def test_streams_ordered_tokens_then_done_on_fallback_path(monkeypatch) -> None:
     _patch_fake_model(monkeypatch, ["= 1", ";"])
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(drive=False)) as client:
         resp = client.post("/v1/completions", json=_BODY_FALLBACK)  # non-FIM model
         frames = _parse_sse(resp.text)
 
@@ -105,7 +105,7 @@ def test_streams_ordered_tokens_then_done_on_fallback_path(monkeypatch) -> None:
 
 def test_empty_completion_streams_only_done(monkeypatch) -> None:
     _patch_fake_model(monkeypatch, [])  # model emits nothing
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(drive=False)) as client:
         resp = client.post("/v1/completions", json=_BODY_FIM)
         frames = _parse_sse(resp.text)
     assert [e for e, _ in frames if e == "token"] == []  # R12.4: no token events

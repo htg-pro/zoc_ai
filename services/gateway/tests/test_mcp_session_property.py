@@ -9,7 +9,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from zocai_gateway.context.mcp_host import framing
-from zocai_gateway.context.mcp_host.session import ServerSession, SessionError
+from zocai_gateway.context.mcp_host.session import INHERITED_ENV_KEYS, ServerSession, SessionError
 
 _env_key = st.text(st.characters(min_codepoint=65, max_codepoint=90), min_size=1, max_size=5)
 _env_val = st.text(st.characters(min_codepoint=97, max_codepoint=122), max_size=6)
@@ -95,7 +95,7 @@ def test_env_overlay(inherited: dict[str, str], config: dict[str, str]) -> None:
 
     session = ServerSession("s", ["cmd"], env=config, spawn=spawn, environ=inherited)
     asyncio.run(session.start())
-    expected = dict(inherited)
+    expected = {key: value for key, value in inherited.items() if key in INHERITED_ENV_KEYS}
     expected.update(config)
     assert recorded[0] == expected
 

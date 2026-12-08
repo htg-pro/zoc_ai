@@ -1,9 +1,15 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+const native = vi.hoisted(() => ({
+  updaterCheck: vi.fn(), updaterStatus: vi.fn(), updaterInstall: vi.fn(), networkCheck: vi.fn(),
+}));
+const relaunch = vi.hoisted(() => vi.fn());
+vi.mock("../tauri-bridge", () => native);
+vi.mock("@tauri-apps/plugin-process", () => ({ relaunch }));
 import {
   DISMISS_WINDOW_MS,
   RELEASES_URL,
-  __resetUpdateStateForTests,
   checkForUpdate,
+  checkForUpdateDetailed,
   dismissUpdate,
   installUpdate,
   isDismissed,
@@ -23,7 +29,9 @@ function memoryStorage() {
 const NOW = 1_800_000_000_000;
 
 beforeEach(() => {
-  __resetUpdateStateForTests();
+  vi.resetAllMocks();
+  native.updaterCheck.mockRejectedValue(new Error("Unavailable"));
+  native.updaterStatus.mockResolvedValue({ available: false, reason: "Update qualification is pending." });
 });
 
 describe("isDismissed / dismissUpdate", () => {
@@ -87,7 +95,35 @@ describe("checkForUpdate", () => {
 });
 
 describe("installUpdate", () => {
-  it("rejects when no update is pending", async () => {
-    await expect(installUpdate()).rejects.toThrow(/no update is pending/i);
+  it("installs the selected check and relaunches after native success", async () => {
+    await installUpdate("specific-check");
+    expect(native.updaterInstall).toHaveBeenCalledWith("specific-check");
+    expect(relaunch).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for manual recovery when the installer outcome is uncertain", async () => {
+    native.updaterInstall.mockRejectedValueOnce(new Error("Check the system package manager"));
+    await expect(installUpdate("specific-check")).rejects.toThrow("system package manager");
+    expect(relaunch).not.toHaveBeenCalled();
+  });
+});
+
+describe("detailed update results", () => {
+  it("reports pending qualification without accessing the feed", async () => {
+    await expect(checkForUpdateDetailed()).resolves.toEqual({ kind: "unavailable", reason: "Update qualification is pending." });
+    expect(native.updaterCheck).not.toHaveBeenCalled();
+    expect(native.networkCheck).not.toHaveBeenCalled();
+  });
+  it("does not infer current from an unrelated successful website check", async () => {
+    native.updaterStatus.mockResolvedValue({ available: true, reason: null });
+    native.networkCheck.mockResolvedValue(true);
+    await expect(checkForUpdateDetailed()).resolves.toEqual({ kind: "unreachable", reason: "Unavailable" });
+    expect(native.networkCheck).not.toHaveBeenCalled();
+    expect(native.updaterInstall).not.toHaveBeenCalled();
+  });
+  it("reports current only after the qualified native feed returns no update", async () => {
+    native.updaterStatus.mockResolvedValue({ available: true, reason: null });
+    native.updaterCheck.mockResolvedValue(null);
+    await expect(checkForUpdateDetailed()).resolves.toEqual({ kind: "current" });
   });
 });

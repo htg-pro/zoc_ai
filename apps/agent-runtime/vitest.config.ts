@@ -11,11 +11,12 @@ export default defineConfig({
     pool: "forks",
   },
   resolve: {
-    alias: {
-      "@zoc-studio/shared-types": new URL(
+    alias: [{
+      find: /^@zoc-studio\/shared-types$/u,
+      replacement: new URL(
         "../../packages/shared-types/typescript/src/index.ts",
         import.meta.url,
       ).pathname,
-    },
+    }],
   },
 });

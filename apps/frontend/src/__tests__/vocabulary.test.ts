@@ -3,21 +3,46 @@
  *
  * "A workspace is not a project three screens later" has no compiler either, and it drifts the same
  * way the brand did: one surface is written months after another, by someone reading the transport's
- * function names rather than the screen beside it. `brand-literals.test.ts` is the argument for this
- * being a test — it caught two violations in a section written minutes earlier.
+ * function names rather than the screen beside it. It has already caught four violations — two in a
+ * section written minutes earlier, and two in modules that survived the rebuild, one of which used
+ * both words for the same thing inside a single sentence ("No workspace is open. Open a project
+ * folder…").
  *
- * Scope is per rule, not one global word list, because the same word can be right on one surface and
- * wrong on the next: "conversation" is legitimate in Conversation_Mode's own control and wrong on the
- * sessions surface, where the thing being listed is a stored Session. A rule therefore carries the
- * files it governs, and widening a rule is a decision someone writes down here.
+ * ## Scope
+ *
+ * Every rebuilt `.tsx` surface, discovered by glob, plus the short `EXTRA_COPY` list of `.ts` modules
+ * that hold user-readable strings. The previous version hand-listed nine, eight and six files per rule
+ * and every one of them is now deleted — the drift a static list always has, in the direction that
+ * takes the suite red rather than the direction that lets a violation through.
+ *
+ * `.ts` is not globbed wholesale, and that is a deliberate limit rather than an oversight: `lib/` still
+ * holds ~40 legacy modules awaiting rewrite (`store.ts` alone has ten "project" strings), and turning
+ * those red today would be a failing suite about code that is scheduled for deletion. They join
+ * `EXTRA_COPY` as they are rebuilt.
  *
  * Only user-facing text is read: quoted strings and JSX prose, with comments stripped first. Wire
- * names are deliberately out of scope — `lib/plugins.ts`, `getProjectRules` and `data-zoc-plugin`
- * are read by nobody but us, and renaming them would be a large diff that changes nothing on screen.
+ * names are deliberately out of scope — `lib/plugins.ts`, `getProjectRules` and `data-zoc-plugin` are
+ * read by nobody but us, and renaming them would be a large diff that changes nothing on screen.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+
+import { surfaceFiles } from "./surfaces";
+
+/**
+ * Copy-bearing `.ts` modules the rules govern alongside the surfaces.
+ *
+ * The first two are here because the probe that retargeted this test found a live violation in each.
+ * A module earns a place by holding a string a user reads, not by being adjacent to one that does —
+ * which is why `settingsNav.ts` joined them: it holds all 21 labels of the settings rail, and the rail
+ * is the one surface in the app that has to say "Extensions" where the export says the other word.
+ */
+const EXTRA_COPY: readonly string[] = [
+  "src/lib/errors.ts",
+  "src/lib/terminal-cwd.ts",
+  "src/features/settings/settingsNav.ts",
+];
 
 interface VocabularyRule {
   /** The word the user should never read on these surfaces. Whole word, case-insensitive. */
@@ -26,8 +51,8 @@ interface VocabularyRule {
   readonly use: string;
   /** Why the drift matters, so a future reader can disagree with the rule rather than delete it. */
   readonly why: string;
-  /** The surfaces this rule governs, relative to the frontend package root. */
-  readonly files: readonly string[];
+  /** Files this rule does not govern, each with the reason the word is right there. */
+  readonly except?: Readonly<Record<string, string>>;
 }
 
 const RULES: readonly VocabularyRule[] = [
@@ -38,17 +63,6 @@ const RULES: readonly VocabularyRule[] = [
       "The wizard asks the user to choose a workspace, the status bar names the workspace root, and " +
       "the submission gate refuses a write without one. A surface that calls the same thing a " +
       "project is asking about something the user has never been offered.",
-    files: [
-      "src/features/chat/panel-state.ts",
-      "src/features/chat/EmptyState.tsx",
-      "src/features/chat/AssistantView.tsx",
-      "src/features/chat/rules/RulesEditor.tsx",
-      "src/features/chat/composer/submission-gate.ts",
-      "src/features/onboarding/OnboardingWizard.tsx",
-      "src/features/onboarding/wizard-steps.ts",
-      "src/features/sessions/SessionsView.tsx",
-      "src/components/layout/Shell.tsx",
-    ],
   },
   {
     banned: /\bplugins?\b/iu,
@@ -57,11 +71,6 @@ const RULES: readonly VocabularyRule[] = [
       "The nav entry, the section heading and the palette command all say Extensions. The copy " +
       "inside the section said plugin five times, and the palette filed contributed commands under " +
       "a 'Plugin' category, so the same object had two names one click apart.",
-    files: [
-      "src/features/settings/sections/Extensions.tsx",
-      "src/features/settings/sections/Trust.tsx",
-      "src/lib/commands.ts",
-    ],
   },
   {
     banned: /\b(?:conversations?|threads?)\b/iu,
@@ -69,18 +78,25 @@ const RULES: readonly VocabularyRule[] = [
     why:
       "R35.5 already required this of the sessions surface: what is stored and listed is a Session. " +
       "Conversation belongs to Conversation_Mode, which is a different concept — a mode for one " +
-      "turn, not a record of many. The chat header's running exchange is deliberately outside this " +
-      "rule's file list; the stored thing is what has to read 'session'.",
-    files: [
-      "src/features/sessions/SessionsView.tsx",
-      "src/features/sessions/SessionList.tsx",
-      "src/features/sessions/SessionRow.tsx",
-      "src/features/sessions/SessionsPanel.tsx",
-      "src/features/sessions/SessionDeleteDialog.tsx",
-      "src/features/sessions/session-list-model.ts",
-    ],
+      "turn, not a record of many.",
+    except: {
+      // Conversation_Mode's own vocabulary, and a compaction notice about the running exchange rather
+      // than about a stored record. Both are the concept the word actually names.
+      "src/lib/errors.ts":
+        "compaction copy is about the in-flight exchange, which is a conversation and not a Session",
+      "src/features/onboarding/RuntimeStep.tsx":
+        "\"CPU threads\" is llama-server's --threads, a count of hardware lanes and not a stored Session",
+      "src/features/settings/pages/AdvancedPage.tsx":
+        "the same --threads row as the wizard's, on the page 05 §5.14 says shares its store slice",
+    },
   },
 ];
+
+/** Every file a rule governs unless it names an exception. */
+function governedFiles(rule: VocabularyRule): readonly string[] {
+  const except = rule.except ?? {};
+  return [...surfaceFiles(), ...EXTRA_COPY].filter((file) => !(file in except));
+}
 
 function source(file: string): string {
   return readFileSync(resolve(process.cwd(), file), "utf8");
@@ -141,7 +157,7 @@ describe("one word per concept, on every surface that names it (UR6.9)", () => {
   for (const rule of RULES) {
     it(`says "${rule.use}" and never ${String(rule.banned)}`, () => {
       const offenders: string[] = [];
-      for (const file of rule.files) {
+      for (const file of governedFiles(rule)) {
         for (const { text, number } of userFacingText(file)) {
           if (rule.banned.test(text)) {
             offenders.push(`${file}:${String(number)} — "${text}" (use "${rule.use}")`);
@@ -152,12 +168,21 @@ describe("one word per concept, on every surface that names it (UR6.9)", () => {
     });
   }
 
-  it("keeps every governed file readable, so a rule cannot silently cover nothing", () => {
-    // The failure this catches is a rename: the file moves, the entry goes stale, and the rule
-    // passes over an empty set for ever.
+  it("governs a real set of files", () => {
+    // A glob that matches nothing satisfies every rule above. This is the only way the retargeted
+    // version can fail silently, so the count is asserted rather than assumed.
     for (const rule of RULES) {
-      for (const file of rule.files) {
-        expect(source(file).length, file).toBeGreaterThan(200);
+      expect(governedFiles(rule).length, String(rule.banned)).toBeGreaterThan(10);
+    }
+  });
+
+  it("names a reason for every exception", () => {
+    // An exception with no reason is an unexplained hole, and the next reader cannot tell a considered
+    // one from a convenient one.
+    for (const rule of RULES) {
+      for (const [file, reason] of Object.entries(rule.except ?? {})) {
+        expect(reason.length, `${file} is exempted without a reason`).toBeGreaterThan(20);
+        expect(source(file).length, `${file} is exempted but does not exist`).toBeGreaterThan(200);
       }
     }
   });

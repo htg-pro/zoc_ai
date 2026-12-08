@@ -1,0 +1,48 @@
+{
+  "$comment": [
+    "Pinned prebuilt dependencies — P3 item 20. Read by scripts/install_manifest.py; nothing else may",
+    "resolve a version. Adding a tool means adding a row here, not a line of shell.",
+    "",
+    "Every version is exact. 'latest' was what this file replaced: two machines running the same",
+    "setup script a week apart got different language servers, and a rust-analyzer that changed its",
+    "protocol between them was a bug nobody could reproduce.",
+    "",
+    "'sha256' is per-artifact and optional today. When present the installer refuses a mismatch; when",
+    "absent it installs and says loudly that the download was unverified. Fill it in from the release",
+    "page — `python3 scripts/install_manifest.py --print-digest rust-analyzer <file>` prints the value",
+    "for a file you already downloaded."
+  ],
+  "tools": {
+    "pyinstaller": {
+      "version": "6.16.0",
+      "kind": "pypi",
+      "$comment": "Build-time Python sidecar bundler; shipped hashes are captured in release provenance."
+    },
+    "rust-analyzer": {
+      "version": "2025-08-11",
+      "kind": "release-artifact",
+      "url": "https://github.com/rust-lang/rust-analyzer/releases/download/{version}/rust-analyzer-{target}.gz",
+      "targets": {
+        "linux-x86_64": { "target": "x86_64-unknown-linux-gnu", "sha256": null },
+        "linux-aarch64": { "target": "aarch64-unknown-linux-gnu", "sha256": null },
+        "darwin-x86_64": { "target": "x86_64-apple-darwin", "sha256": null },
+        "darwin-arm64": { "target": "aarch64-apple-darwin", "sha256": null },
+        "windows-x86_64": { "target": "x86_64-pc-windows-msvc", "sha256": null }
+      }
+    },
+    "pyright": {
+      "version": "1.1.404",
+      "kind": "pypi",
+      "$comment": "Provides pyright-langserver. `uv pip install pyright==<version>`."
+    },
+    "typescript-language-server": {
+      "version": "4.4.0",
+      "kind": "npm"
+    },
+    "typescript": {
+      "version": "5.9.2",
+      "kind": "npm",
+      "$comment": "typescript-language-server needs a tsserver; pinning one and not the other pins nothing."
+    }
+  }
+}

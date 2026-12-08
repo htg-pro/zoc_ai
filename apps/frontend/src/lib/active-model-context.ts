@@ -55,9 +55,14 @@ export async function resolveActiveModelRequestContext(): Promise<ActiveModelReq
  * from the request rather than filled in from the selection, or the policy reads a pin the user never
  * set and stops looking for a cheaper model.
  */
-export function activeSessionModelPin(): { provider: string; modelId: string } | null {
+export function activeSessionModelPin(): { provider: string; modelId: string; baseUrl?: string } | null {
   const state = useApp.getState();
   const pin = state.modelPins[state.activeSessionId];
   if (pin === undefined) return null;
-  return { provider: wireProviderId(pin.provider), modelId: pin.modelId };
+  const baseUrl = getProvider(pin.provider)?.baseUrl;
+  return {
+    provider: wireProviderId(pin.provider),
+    modelId: pin.modelId,
+    ...(baseUrl === undefined ? {} : { baseUrl }),
+  };
 }

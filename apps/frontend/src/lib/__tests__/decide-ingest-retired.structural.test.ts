@@ -35,8 +35,7 @@ describe("decideIngest retirement (Task 12.10)", () => {
     // An importer (`import { … decideIngest … }`) or a call (`decideIngest(`)
     // is the regression this guards against; a prose mention of the retired
     // symbol in a doc comment is allowed and does not reintroduce the gate.
-    const importsIt = (src: string) =>
-      /import\b[^;]*\bdecideIngest\b[^;]*from/.test(src);
+    const importsIt = (src: string) => /import\b[^;]*\bdecideIngest\b[^;]*from/.test(src);
     const callsIt = (src: string) => /\bdecideIngest\s*\(/.test(src);
     const offenders = collectSources(SRC).filter((file) => {
       const src = readFileSync(file, "utf-8");

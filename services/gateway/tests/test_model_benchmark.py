@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from shared_schema.models import RunModelBenchmarkRequest
@@ -106,3 +108,43 @@ def test_benchmark_endpoints_use_camel_case_contract(tmp_path) -> None:
     history = client.get("/v1/model-benchmarks", params={"modelId": "local-model"})
     assert history.status_code == 200
     assert history.json()["runs"][0]["id"] == response.json()["id"]
+
+
+def test_production_benchmark_keeps_history_without_dispatching_python_inference(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = RunModelBenchmarkRequest(
+        modelId="local-model",
+        modelName="Local Model",
+        baseUrl="http://127.0.0.1:8080",
+    )
+    fixture = make_benchmarker(tmp_path / "benchmarks.json")
+    recorded = fixture.run(request)
+    monkeypatch.setattr("zocai_gateway.app.BenchmarkStore", lambda: fixture.store)
+
+    async def run_store_call(function, *args):
+        # Run the local storage call without the event loop's cross-thread socket.
+        assert function == fixture.store.history
+        return function(*args)
+
+    monkeypatch.setattr("zocai_gateway.app.asyncio.to_thread", run_store_call)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Python benchmark inference must not run in production")
+
+    monkeypatch.setattr(ModelBenchmarker, "run", forbidden)
+    app = create_app(workspace_root=tmp_path, lazy_index=True)
+
+    async def check() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.post(
+                "/v1/model-benchmarks", json=request.model_dump(by_alias=True, mode="json")
+            )
+            assert response.status_code == 503
+            assert "inference receipt" in response.json()["detail"]
+            history = await client.get("/v1/model-benchmarks", params={"modelId": "local-model"})
+            assert history.status_code == 200
+            assert [item["id"] for item in history.json()["runs"]] == [recorded.id]
+
+    asyncio.run(check())

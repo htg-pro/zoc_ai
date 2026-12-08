@@ -256,7 +256,7 @@ describe("Feature: zoc-ui-rebuild, task 10.4: provider adapters", () => {
     expect(dispatched).toBe(1);
   });
 
-  it("dispatches a cloud request with an unreachable bridge and no enforcement", async () => {
+  it("refuses a cloud request when native policy evidence is unavailable", async () => {
     // The other half of the branch above: without `ZOC_OFFLINE` there is no policy to
     // apply, and a bridge that cannot answer must not become a permanent refusal.
     await startBridge(true);
@@ -266,8 +266,8 @@ describe("Feature: zoc-ui-rebuild, task 10.4: provider adapters", () => {
       return new Response("{}");
     });
 
-    await guarded(CLOUD_URL, { method: "POST" });
-    expect(dispatched).toBe(1);
+    await expect(guarded(CLOUD_URL, { method: "POST" })).rejects.toThrow(/authorize/u);
+    expect(dispatched).toBe(0);
   });
 
   it("does not read `localhost.evil.example` as loopback in the fallback", async () => {

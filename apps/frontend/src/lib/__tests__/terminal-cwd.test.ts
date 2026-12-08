@@ -21,7 +21,7 @@ describe("resolveTerminalCwd", () => {
       expect(decision.ok).toBe(false);
       if (!decision.ok) {
         expect(decision.reason).toBe("no-workspace");
-        expect(decision.message).toContain("Open a project folder");
+        expect(decision.message).toContain("Open a workspace folder");
       }
     }
   });

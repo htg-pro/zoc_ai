@@ -1,6 +1,14 @@
 import { test, expect } from "vitest";
 import fc from "fast-check";
-import { upsertWorkspaceServer, parseMcpConfig, type McpServer } from "../mcp-config";
+/* Imported from the package that owns the parser rather than through a renderer re-export.
+ * `lib/mcp-config.ts` was that re-export — a compatibility barrel for callers that no longer exist,
+ * since Settings → MCP Servers reads status through `lib/mcp-client.ts` and nothing in the renderer
+ * edits the config document. The property is about the parser, so it now names the parser. */
+import {
+  upsertWorkspaceServer,
+  parseMcpConfig,
+  type McpServer,
+} from "@zoc-studio/agent-runtime/mcp/config";
 
 // Feature: mcp-host-and-servers, Property 26: Settings write preservation and override
 // Validates: Requirements 13.8, 13.9

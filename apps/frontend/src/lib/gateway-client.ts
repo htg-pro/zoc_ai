@@ -25,6 +25,7 @@
 import { resolveWorkspaceServicesEndpoint } from "@/lib/workspace-services-endpoint";
 import { getTrustConfig } from "@/lib/trust";
 import type { EditorRunContext } from "@/lib/editor-context";
+import type { WorkspaceContextSnapshot } from "@/features/chat/context/snapshot-attachment";
 import type {
   ModelBenchmarkHistory,
   ModelBenchmarkRun,
@@ -47,8 +48,12 @@ export type AgentMode = "ask" | "plan" | "agent";
 export interface AgentRunRequest {
   input: string;
   mode: AgentMode;
+  sessionId?: string;
+  /** Prior conversational turns only. The gateway supplies its own system/tool messages. */
+  history?: ConversationMessage[];
   runId?: string | null;
   contextFiles?: ContextFileRef[];
+  workspaceContext?: WorkspaceContextSnapshot[];
   model?: string | null;
   provider?: string | null;
   apiKey?: string | null;
@@ -97,6 +102,12 @@ export interface AgentDecisionRequest {
 /** The accepted-run handle returned by `POST /v1/agent/run`. */
 export interface AgentRunHandle {
   runId: string;
+  sessionId?: string;
+}
+
+export interface ConversationMessage {
+  role: "user" | "assistant";
+  content: string;
 }
 
 /** Resolve the loopback base URL the canonical `/v1/agent/*` paths hang off. */
@@ -223,35 +234,40 @@ function decisionKind(decision: AgentDecision): "approval" | "budget-continuatio
  * `GET /v1/agent/events`.
  */
 export async function postAgentRun(req: AgentRunRequest): Promise<AgentRunHandle> {
-  const accepted = await postJson<{ runId?: string; run_id?: string }>("/v1/agent/run", {
-    prompt: req.input,
-    mode: req.mode,
-    // Part 7.1: send the live workspace trust PermissionConfig so the gateway
-    // gates tools with the exact policy the UI configured (read as `req.permission`).
-    permission: getTrustConfig(req.workspaceRoot),
-    runId: req.runId ?? null,
-    context_files: req.contextFiles ?? [],
-    context: req.context ?? null,
-    model: req.model ?? null,
-    provider: req.provider ?? null,
-    api_key: req.apiKey ?? null,
-    base_url: req.baseUrl ?? null,
-    workspace_root: req.workspaceRoot ?? null,
-    review_changes: req.reviewChanges ?? false,
-    temperature: req.temperature ?? null,
-    top_p: req.topP ?? null,
-    top_k: req.topK ?? null,
-    repeat_penalty: req.repeatPenalty ?? null,
-    max_tokens: req.maxTokens ?? null,
-    // R17.4: omit the field entirely for models with no effort parameter, so
-    // the Gateway issues the request without a defaulted reasoning-effort value.
-    ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
-  });
+  const accepted = await postJson<{ runId?: string; run_id?: string; sessionId?: string }>(
+    "/v1/agent/run",
+    {
+      prompt: req.input,
+      mode: req.mode,
+      // Part 7.1: send the live workspace trust PermissionConfig so the gateway
+      // gates tools with the exact policy the UI configured (read as `req.permission`).
+      permission: getTrustConfig(req.workspaceRoot),
+      runId: req.runId ?? null,
+      ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+      ...(req.history?.length ? { history: req.history } : {}),
+      context_files: req.contextFiles ?? [],
+      context: req.context ?? null,
+      model: req.model ?? null,
+      provider: req.provider ?? null,
+      api_key: req.apiKey ?? null,
+      base_url: req.baseUrl ?? null,
+      workspace_root: req.workspaceRoot ?? null,
+      review_changes: req.reviewChanges ?? false,
+      temperature: req.temperature ?? null,
+      top_p: req.topP ?? null,
+      top_k: req.topK ?? null,
+      repeat_penalty: req.repeatPenalty ?? null,
+      max_tokens: req.maxTokens ?? null,
+      // R17.4: omit the field entirely for models with no effort parameter, so
+      // the Gateway issues the request without a defaulted reasoning-effort value.
+      ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
+    },
+  );
   const runId = accepted.runId ?? accepted.run_id;
   if (!runId) {
     throw new Error("Gateway accepted the run without returning a runId.");
   }
-  return { runId };
+  return { runId, ...(accepted.sessionId ? { sessionId: accepted.sessionId } : {}) };
 }
 
 /**
@@ -266,6 +282,46 @@ export async function postAgentDecision(req: AgentDecisionRequest): Promise<void
     decision: req.decision,
     acceptedPaths: req.acceptedPaths ?? [],
   });
+}
+
+/**
+ * A finished run's frames, from the durable diary — `GET /v1/agent/diary?runId=…`.
+ *
+ * Not `…/events/replay`: that reads the run's in-memory circular buffer and 404s for a run the registry
+ * has forgotten, which is every run old enough to be worth reopening. The diary is
+ * `.zocai/session_diary.jsonl` and outlives a restart, so it is the only producer that can answer for a
+ * run from last week.
+ *
+ * Frames come back as raw JSON objects. They are the same wire events the SSE bus emits, so the caller
+ * folds them with the same `appendTurnEvent` path rather than a second reader.
+ */
+export async function getAgentDiary(runId: string): Promise<Record<string, unknown>[]> {
+  const rows = await getJson<Record<string, unknown>[] | undefined>(
+    `/v1/agent/diary?runId=${encodeURIComponent(runId)}`,
+  );
+  return rows ?? [];
+}
+
+/**
+ * Hand extra words to a run that is already producing — `POST /v1/agent/interject`.
+ *
+ * Answers `false` rather than throwing when the run cannot take them: the Gateway reports
+ * `accepted: false` for a settled or forgotten run, and an older Gateway with no such route answers
+ * 404/405. All three mean the same thing to the caller — hold the text and send it as the next turn —
+ * so they are one boolean rather than three error paths.
+ */
+export async function postAgentInterject(req: { runId: string; text: string }): Promise<boolean> {
+  try {
+    const body = await postJson<{ accepted?: boolean } | undefined>("/v1/agent/interject", {
+      runId: req.runId,
+      text: req.text,
+    });
+    return body?.accepted === true;
+  } catch (err) {
+    // A transport failure is not a refusal to report to the user: the fallback delivers the words.
+    if (err instanceof GatewayRequestError) return false;
+    throw err;
+  }
 }
 
 /**

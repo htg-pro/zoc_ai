@@ -180,6 +180,101 @@ describe("Feature: zoc-ui-rebuild, task 6.4: a value survives a restart", () => 
 });
 
 describe("Feature: zoc-ui-rebuild, task 6.2: opening another project reloads its scope", () => {
+  it("persists an edit made immediately after an empty flush", async () => {
+    const app = await restart();
+    const empty = app.flushSettings();
+    app.setSetting("workspace", "editor.fontSize", 18);
+    await app.flushSettings();
+    await empty;
+    expect(disk.get("workspace")).toEqual({ "editor.fontSize": 18 });
+  });
+
+  it("blocks a workspace switch on an in-flight automatic write, keeping its retry in the old root", async () => {
+    vi.useFakeTimers();
+    try {
+      const app = await restart();
+      let root = "/old";
+      let failFirst = true;
+      let rejectWrite!: (cause: Error) => void;
+      const writing = new Promise<void>((_resolve, reject) => {
+        rejectWrite = reject;
+      });
+      bridge.settingsScopeSet.mockImplementation(
+        async (scope: string, values: Record<string, unknown>) => {
+          const targetRoot = root;
+          if (failFirst) {
+            failFirst = false;
+            await writing;
+          }
+          disk.set(`${targetRoot}:${scope}`, { ...values });
+          return values;
+        },
+      );
+      app.setSetting("workspace", "editor.fontSize", 18);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(bridge.settingsScopeSet).toHaveBeenCalledTimes(1);
+      const switching = app.flushSettings().then(() => {
+        root = "/new";
+      });
+      await Promise.resolve();
+      expect(root).toBe("/old");
+      rejectWrite(new Error("disk is full"));
+      await expect(switching).rejects.toThrow("disk is full");
+      expect(root).toBe("/old");
+      await app.flushSettings();
+      expect(disk.get("/old:workspace")).toEqual({ "editor.fontSize": 18 });
+      expect(disk.has("/new:workspace")).toBe(false);
+      root = "/new";
+      await app.reloadWorkspaceScope(true);
+      app.setSetting("workspace", "editor.fontSize", 20);
+      await app.flushSettings();
+      expect(disk.get("/new:workspace")).toEqual({ "editor.fontSize": 20 });
+      expect(disk.get("/old:workspace")).toEqual({ "editor.fontSize": 18 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drains edits queued during a write before a concurrent flush can complete", async () => {
+    const app = await restart();
+    let finishWrite!: () => void;
+    const writing = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    bridge.settingsScopeSet.mockImplementationOnce(
+      async (scope: string, values: Record<string, unknown>) => {
+        await writing;
+        disk.set(scope, { ...values });
+        return values;
+      },
+    );
+    app.setSetting("workspace", "editor.fontSize", 14);
+    const first = app.flushSettings();
+    app.setSetting("workspace", "editor.fontSize", 18);
+    const concurrent = app.flushSettings();
+    finishWrite();
+    await Promise.all([first, concurrent]);
+    expect(bridge.settingsScopeSet).toHaveBeenCalledTimes(2);
+    expect(disk.get("workspace")).toEqual({ "editor.fontSize": 18 });
+  });
+
+  it("clears the previous workspace's overrides even when reading the new root fails", async () => {
+    const app = await restart();
+    app.setSetting("workspace", "agent.autonomy", "High");
+    await app.flushSettings();
+    bridge.settingsScopeGet.mockResolvedValue(null);
+    await expect(app.reloadWorkspaceScope(true)).rejects.toThrow(/settings are unavailable/);
+    expect(app.effectiveSource("agent.autonomy")).toBe("default");
+  });
+
+  it("retains a failed pending write so the next explicit flush can retry it", async () => {
+    const app = await restart();
+    app.setSetting("workspace", "editor.fontSize", 18);
+    bridge.settingsScopeSet.mockRejectedValueOnce(new Error("disk is full"));
+    await expect(app.flushSettings()).rejects.toThrow("disk is full");
+    await app.flushSettings();
+    expect(disk.get("workspace")).toEqual({ "editor.fontSize": 18 });
+  });
   it("takes the new project's file, empty included, and never writes the old one's up", async () => {
     const app = await restart();
     app.setSetting("workspace", "agent.autonomy", "High");

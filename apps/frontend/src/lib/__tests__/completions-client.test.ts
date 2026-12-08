@@ -29,12 +29,13 @@ vi.mock("../active-model-context", () => ({
       // Still returned by the shared resolver, which the inline-edit path also uses. The point of this
       // fixture is that the client must *not* forward these two.
       apiKey: "test-key",
-      baseUrl: "https://api.example/v1",
+      baseUrl: "https://api.openai.com/v1",
     }),
   ),
 }));
 
 import { streamCompletion } from "../completions-client";
+import { resolveActiveModelRequestContext } from "../active-model-context";
 
 function sseBody(frames: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -100,6 +101,14 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.11: the completions client ta
     // the client swallows.
     expect(payload).not.toHaveProperty("apiKey");
     expect(payload).not.toHaveProperty("baseUrl");
+  });
+
+  it("does not use the public endpoint when an override is configured", async () => {
+    vi.mocked(resolveActiveModelRequestContext).mockResolvedValueOnce({
+      provider: "openai", model: "gpt-4o-mini", baseUrl: "https://gateway.invalid/v1",
+    });
+    await streamCompletion(body, () => undefined, new AbortController().signal);
+    expect(mockFetch()).not.toHaveBeenCalled();
   });
 });
 

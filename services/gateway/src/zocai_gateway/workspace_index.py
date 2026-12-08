@@ -149,7 +149,7 @@ class _FastEmbedModel(Protocol):
 
 
 class FastEmbedEmbedder:
-    """CPU-local embeddings from ``BAAI/bge-small-en-v1.5`` (dimension 384)."""
+    """CPU-local embeddings from already provisioned BGE small weights."""
 
     MODEL_ID = "BAAI/bge-small-en-v1.5"
     DIMENSION = 384
@@ -161,6 +161,7 @@ class FastEmbedEmbedder:
             model = TextEmbedding(
                 model_name=self.MODEL_ID,
                 providers=["CPUExecutionProvider"],
+                local_files_only=True,
             )
         self._model = model
 

@@ -4,6 +4,7 @@
 //! `FileNode` tree shape, and (c) own the file-watcher channel that drives
 //! Monaco's "disk-truth" refresh.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,8 +14,255 @@ use notify_debouncer_mini::{new_debouncer, DebounceEventResult, Debouncer};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
+use zoc_studio_hotpath::transaction::{Transaction, TransactionError};
 
-use crate::workspace::{ensure_within_workspace, WorkspaceState};
+use crate::workspace::{ensure_within_root, ensure_within_workspace, WorkspaceState};
+
+const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) static DOCUMENT_IO: Mutex<()> = Mutex::new(());
+
+/// Content-addressed snapshot used by the human editor's optimistic save.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceDocument {
+    pub path: String,
+    pub content: String,
+    pub hash: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct DocumentError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl DocumentError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+    fn io(error: impl std::fmt::Display) -> Self {
+        Self::new("document_io", error.to_string())
+    }
+}
+
+#[derive(Serialize, Debug)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DocumentSaveResult {
+    Saved { document: WorkspaceDocument },
+    Conflict { document: Option<WorkspaceDocument> },
+}
+
+fn document_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+fn read_document_at(path: &Path) -> Result<Option<WorkspaceDocument>, DocumentError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A special file must not hold the editor and workspace locks waiting for a writer.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(DocumentError::io(error)),
+    };
+    let metadata = file.metadata().map_err(DocumentError::io)?;
+    if !metadata.is_file() {
+        return Err(DocumentError::new(
+            "not_text",
+            "Choose a regular UTF-8 text file.",
+        ));
+    }
+    if metadata.len() > MAX_DOCUMENT_BYTES as u64 {
+        return Err(DocumentError::new(
+            "document_too_large",
+            "The editor supports text files up to 2 MiB.",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_DOCUMENT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(DocumentError::io)?;
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(DocumentError::new(
+            "document_too_large",
+            "The editor supports text files up to 2 MiB.",
+        ));
+    }
+    let hash = document_hash(&bytes);
+    if bytes.contains(&0) {
+        return Err(DocumentError::new(
+            "not_text",
+            "Binary files cannot be edited as text.",
+        ));
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| DocumentError::new("not_text", "This file is not valid UTF-8 text."))?;
+    Ok(Some(WorkspaceDocument {
+        path: path.to_string_lossy().into_owned(),
+        content,
+        hash,
+    }))
+}
+
+fn document_path(
+    root: Option<&PathBuf>,
+    path: &str,
+    expected_root: &str,
+) -> Result<PathBuf, DocumentError> {
+    let root = root.ok_or_else(|| {
+        DocumentError::new(
+            "workspace_changed",
+            "Choose a workspace before editing a file.",
+        )
+    })?;
+    let current = std::fs::canonicalize(root).map_err(DocumentError::io)?;
+    let expected = std::fs::canonicalize(expected_root).map_err(|_| {
+        DocumentError::new(
+            "workspace_changed",
+            "The workspace changed. Reopen the file in the current workspace.",
+        )
+    })?;
+    if current != expected {
+        return Err(DocumentError::new(
+            "workspace_changed",
+            "The workspace changed. Reopen the file in the current workspace.",
+        ));
+    }
+    ensure_within_root(&current, Path::new(path))
+        .map_err(|error| DocumentError::new("outside_workspace", error))
+}
+
+fn read_document(
+    workspace: &WorkspaceState,
+    path: &str,
+    expected_root: &str,
+) -> Result<WorkspaceDocument, DocumentError> {
+    // Keep a workspace switch from changing the authorization root midway through I/O.
+    let root = workspace.root.lock();
+    let _io = DOCUMENT_IO.lock();
+    let resolved = document_path(root.as_ref(), path, expected_root)?;
+    read_document_at(&resolved)?.ok_or_else(|| {
+        DocumentError::new(
+            "document_missing",
+            "The file no longer exists. Refresh the workspace tree.",
+        )
+    })
+}
+
+fn save_document(
+    workspace: &WorkspaceState,
+    path: &str,
+    content: &str,
+    expected_hash: &str,
+    expected_root: &str,
+    before_replace: impl FnOnce(),
+) -> Result<DocumentSaveResult, DocumentError> {
+    if content.len() > MAX_DOCUMENT_BYTES {
+        return Err(DocumentError::new(
+            "document_too_large",
+            "The editor supports text files up to 2 MiB.",
+        ));
+    }
+    if content.as_bytes().contains(&0) {
+        return Err(DocumentError::new(
+            "not_text",
+            "Binary content cannot be saved by the text editor.",
+        ));
+    }
+    let root = workspace.root.lock();
+    let _io = DOCUMENT_IO.lock();
+    let resolved = document_path(root.as_ref(), path, expected_root)?;
+    let current = read_document_at(&resolved)?;
+    if current.as_ref().map(|document| document.hash.as_str()) != Some(expected_hash) {
+        return Ok(DocumentSaveResult::Conflict { document: current });
+    }
+    let permissions = std::fs::metadata(&resolved)
+        .map_err(DocumentError::io)?
+        .permissions();
+    if permissions.readonly() {
+        return Err(DocumentError::new(
+            "document_read_only",
+            "The file is read-only. Change its permissions before saving.",
+        ));
+    }
+    let mut transaction = Transaction::new();
+    transaction.add_write(&resolved, content.as_bytes());
+    // The Linux transaction pins the parent directory during staging and checks
+    // its identity again at publication. Preserve the editor's typed conflicts.
+    let mut refusal = None;
+    let commit = transaction.commit_checked(|| {
+        before_replace();
+        let validate = || -> Result<Option<DocumentSaveResult>, DocumentError> {
+            document_path(root.as_ref(), path, expected_root)?;
+            let latest = read_document_at(&resolved)?;
+            if latest.as_ref().map(|document| document.hash.as_str()) != Some(expected_hash) {
+                return Ok(Some(DocumentSaveResult::Conflict { document: latest }));
+            }
+            if std::fs::metadata(&resolved).map_err(DocumentError::io)?.permissions() != permissions {
+                return Err(DocumentError::new(
+                    "document_permissions_changed",
+                    "The file permissions changed during the save. Review them before saving again.",
+                ));
+            }
+            Ok(None)
+        };
+        refusal = Some(match validate() {
+            Ok(None) => return Ok(()),
+            Ok(Some(conflict)) => Ok(conflict),
+            Err(error) => Err(error),
+        });
+        Err(TransactionError {
+            path: resolved.clone(),
+            source: std::io::Error::other("The document changed during the save."),
+        })
+    });
+    if let Some(result) = refusal {
+        return result;
+    }
+    commit.map_err(DocumentError::io)?;
+    Ok(DocumentSaveResult::Saved {
+        document: WorkspaceDocument {
+            path: resolved.to_string_lossy().into_owned(),
+            content: content.into(),
+            hash: document_hash(content.as_bytes()),
+        },
+    })
+}
+
+#[tauri::command]
+pub fn workspace_read_document(
+    workspace: tauri::State<'_, Arc<WorkspaceState>>,
+    path: String,
+    expected_workspace_root: String,
+) -> Result<WorkspaceDocument, DocumentError> {
+    read_document(&workspace, &path, &expected_workspace_root)
+}
+
+#[tauri::command]
+pub fn workspace_save_document(
+    workspace: tauri::State<'_, Arc<WorkspaceState>>,
+    path: String,
+    content: String,
+    expected_hash: String,
+    expected_workspace_root: String,
+) -> Result<DocumentSaveResult, DocumentError> {
+    save_document(
+        &workspace,
+        &path,
+        &content,
+        &expected_hash,
+        &expected_workspace_root,
+        || {},
+    )
+}
 
 #[derive(Default)]
 pub struct WatcherState {
@@ -46,6 +294,14 @@ const IGNORED: &[&str] = &[
 
 fn ignored(name: &str) -> bool {
     IGNORED.contains(&name)
+}
+
+/// The same prune rule, for the Agent_Runtime's own bounded listing (`runtime_bridge::walk_bounded`).
+///
+/// Exported rather than duplicated: the agent and the file tree must agree about what is not worth
+/// walking, or a model is told a directory is empty that the user can plainly see is not.
+pub(crate) fn is_ignored_name(name: &str) -> bool {
+    ignored(name)
 }
 
 fn list(root: &Path, depth: usize) -> std::io::Result<Vec<FileNode>> {
@@ -409,6 +665,312 @@ mod tests {
         let ws = WorkspaceState::default();
         ws.set(Some(base.clone()));
         (base, ws)
+    }
+
+    fn document_fixture() -> (tempfile::TempDir, WorkspaceState, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = WorkspaceState::default();
+        ws.set(Some(dir.path().to_path_buf()));
+        let path = dir.path().join("main.ts");
+        fs::write(&path, "const value = 1;\r\n").unwrap();
+        (dir, ws, path)
+    }
+
+    #[test]
+    fn document_read_returns_exact_utf8_and_content_hash() {
+        let (dir, ws, path) = document_fixture();
+        let original = "\u{feff}const value = '日本語';\r\n";
+        fs::write(&path, original).unwrap();
+        let document = read_document(&ws, "main.ts", dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(document.content, original);
+        assert_eq!(document.hash, document_hash(original.as_bytes()));
+        assert_eq!(Path::new(&document.path), path);
+    }
+
+    #[test]
+    fn document_save_replaces_atomically_with_the_next_hash() {
+        let (dir, ws, path) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        let original = read_document(&ws, "main.ts", root).unwrap();
+        let next = "const value = 2;\n";
+        let result = save_document(&ws, "main.ts", next, &original.hash, root, || {
+            assert_eq!(fs::read_to_string(&path).unwrap(), original.content);
+        })
+        .unwrap();
+        let DocumentSaveResult::Saved { document } = result else {
+            panic!("save conflicted");
+        };
+        assert_eq!(document.content, next);
+        assert_eq!(document.hash, document_hash(next.as_bytes()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), next);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "temporary files leaked"
+        );
+    }
+
+    #[test]
+    fn document_save_reports_external_changes_without_overwriting_them() {
+        let (dir, ws, path) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        let original = read_document(&ws, "main.ts", root).unwrap();
+        fs::write(&path, "external update").unwrap();
+        let result =
+            save_document(&ws, "main.ts", "my draft", &original.hash, root, || {}).unwrap();
+        let DocumentSaveResult::Conflict {
+            document: Some(document),
+        } = result
+        else {
+            panic!("expected conflict");
+        };
+        assert_eq!(document.content, "external update");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external update");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn document_save_detects_a_change_during_staging_and_cleans_the_temporary() {
+        let (dir, ws, path) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        let original = read_document(&ws, "main.ts", root).unwrap();
+        let result = save_document(&ws, "main.ts", "my draft", &original.hash, root, || {
+            fs::write(&path, "changed during staging").unwrap();
+        })
+        .unwrap();
+        assert!(matches!(
+            result,
+            DocumentSaveResult::Conflict { document: Some(_) }
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed during staging");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn document_save_never_recreates_a_deleted_file() {
+        let (dir, ws, path) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        let original = read_document(&ws, "main.ts", root).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            save_document(&ws, "main.ts", "draft", &original.hash, root, || {}).unwrap(),
+            DocumentSaveResult::Conflict { document: None }
+        ));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn document_access_refuses_a_stale_workspace_even_for_a_nested_file() {
+        let (dir, ws, _) = document_fixture();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("main.ts"), "nested").unwrap();
+        ws.set(Some(nested.clone()));
+        let stale = dir.path().to_str().unwrap();
+        assert_eq!(
+            read_document(&ws, nested.join("main.ts").to_str().unwrap(), stale)
+                .unwrap_err()
+                .code,
+            "workspace_changed"
+        );
+        assert_eq!(
+            save_document(
+                &ws,
+                "main.ts",
+                "draft",
+                &document_hash(b"nested"),
+                stale,
+                || {}
+            )
+            .unwrap_err()
+            .code,
+            "workspace_changed"
+        );
+        assert_eq!(
+            fs::read_to_string(nested.join("main.ts")).unwrap(),
+            "nested"
+        );
+    }
+
+    #[test]
+    fn document_access_is_confined_to_the_current_workspace() {
+        let (dir, ws, _) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        assert_eq!(
+            read_document(&ws, "../escape.txt", root).unwrap_err().code,
+            "outside_workspace"
+        );
+        assert_eq!(
+            save_document(&ws, "../escape.txt", "draft", "", root, || {})
+                .unwrap_err()
+                .code,
+            "outside_workspace"
+        );
+    }
+
+    #[test]
+    fn document_read_refuses_binary_invalid_utf8_and_oversized_files() {
+        let (dir, ws, path) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        for bytes in [b"binary\0data".as_slice(), &[0xff, 0xfe]] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                read_document(&ws, "main.ts", root).unwrap_err().code,
+                "not_text"
+            );
+        }
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            read_document(&ws, "main.ts", root).unwrap_err().code,
+            "document_too_large"
+        );
+    }
+
+    #[test]
+    fn simultaneous_editor_saves_cannot_both_use_the_same_base_hash() {
+        let (dir, ws, path) = document_fixture();
+        let ws = Arc::new(ws);
+        let root = dir.path().to_string_lossy().into_owned();
+        let original = read_document(&ws, "main.ts", &root).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|text| {
+                let ws = ws.clone();
+                let root = root.clone();
+                let hash = original.hash.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    save_document(&ws, "main.ts", text, &hash, &root, || {}).unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, DocumentSaveResult::Saved { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, DocumentSaveResult::Conflict { .. }))
+                .count(),
+            1
+        );
+        assert!(["first", "second"].contains(&fs::read_to_string(&path).unwrap().as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_save_preserves_executable_permissions_and_respects_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, ws, path) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let original = read_document(&ws, "main.ts", root).unwrap();
+        save_document(&ws, "main.ts", "next", &original.hash, root, || {}).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(
+            save_document(
+                &ws,
+                "main.ts",
+                "draft",
+                &document_hash(b"next"),
+                root,
+                || {}
+            )
+            .unwrap_err()
+            .code,
+            "document_read_only"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "next");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_save_preserves_permission_changes_made_during_staging() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, ws, path) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        let document = read_document(&ws, "main.ts", root).unwrap();
+        let result = save_document(&ws, "main.ts", "draft", &document.hash, root, || {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        });
+        assert_eq!(result.unwrap_err().code, "document_permissions_changed");
+        assert_eq!(fs::read_to_string(&path).unwrap(), document.content);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn document_save_does_not_publish_into_a_replaced_parent_directory() {
+        let (dir, ws, _) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        let folder = dir.path().join("src");
+        let original_folder = dir.path().join("old-src");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("index.ts"), "first").unwrap();
+        let result = save_document(
+            &ws,
+            "src/index.ts",
+            "draft",
+            &document_hash(b"first"),
+            root,
+            || {
+                fs::rename(&folder, &original_folder).unwrap();
+                fs::create_dir(&folder).unwrap();
+                fs::write(folder.join("index.ts"), "first").unwrap();
+            },
+        );
+        assert!(result.is_err());
+        for directory in [folder, original_folder] {
+            assert_eq!(
+                fs::read_to_string(directory.join("index.ts")).unwrap(),
+                "first"
+            );
+            assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_access_refuses_symlinks_and_a_link_swapped_during_staging() {
+        use std::os::unix::fs::symlink;
+        let (dir, ws, path) = document_fixture();
+        let root = dir.path().to_str().unwrap();
+        let link = dir.path().join("link.ts");
+        symlink(&path, &link).unwrap();
+        assert_eq!(
+            read_document(&ws, "link.ts", root).unwrap_err().code,
+            "outside_workspace"
+        );
+        let original = read_document(&ws, "main.ts", root).unwrap();
+        let alternate = dir.path().join("alternate.ts");
+        fs::write(&alternate, "must survive").unwrap();
+        let result = save_document(&ws, "main.ts", "draft", &original.hash, root, || {
+            fs::remove_file(&path).unwrap();
+            symlink(&alternate, &path).unwrap();
+        });
+        assert_eq!(result.unwrap_err().code, "outside_workspace");
+        assert_eq!(fs::read_to_string(&alternate).unwrap(), "must survive");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]

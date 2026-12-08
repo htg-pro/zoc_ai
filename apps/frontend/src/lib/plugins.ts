@@ -11,9 +11,11 @@
  * owned by the worker runtime; manifest commands are published only while that
  * worker has registered a matching handler.
  */
-import { setContributedCommands, type Command } from "./commands";
+import { isReservedCommand, setContributedCommands } from "@/keyboard/command-registry";
+import type { Command } from "./commands";
 import { parsePluginManifest, type ContributedView, type PluginManifest } from "./plugin-manifest";
-import { checkAction } from "./trust";
+import { checkAction, getTrustConfig } from "./trust";
+import { evaluatePermission } from "./permissions-engine";
 
 export type PluginSource = "folder" | "zip" | "builtin";
 
@@ -39,13 +41,27 @@ export interface PluginLogEntry {
 
 const STORAGE_KEY = "zoc.plugins";
 const MAX_LOGS = 200;
+const MAX_STORE_CHARS = 32 * 1024 * 1024;
 
 let plugins: InstalledPlugin[] = [];
 let logs: PluginLogEntry[] = [];
 let loaded = false;
+let nextWorkerRevision = 0;
 let commandInvoker: ((pluginId: string, commandId: string) => void) | null = null;
 /** Runtime registrations are intentionally session-only and disappear with the worker. */
 const registeredCommands = new Map<string, Set<string>>();
+
+export interface PluginPersistenceState {
+  phase: "ready" | "load_failed" | "save_failed" | "conflict";
+  reason: string | null;
+  unsaved: boolean;
+}
+
+let persistence: PluginPersistenceState = { phase: "ready", reason: null, unsaved: false };
+/** The exact value read by this host; refuse observed changes or unreadable records. */
+let savedValue: string | null | undefined;
+/** Retain inert manifest metadata from supported stored records when changing preferences. */
+let storedManifests = new Map<string, unknown>();
 
 // ── persistence ───────────────────────────────────────────────────────────
 function storage(): Storage | null {
@@ -63,51 +79,135 @@ interface StoredPlugin {
   code?: string;
 }
 
-function persist(): void {
-  const s = storage();
-  if (!s) return;
+function persistenceFailure(
+  phase: Exclude<PluginPersistenceState["phase"], "ready">,
+  reason: string,
+  unsaved: boolean,
+): void {
+  persistence = { phase, reason, unsaved };
+  log("error", null, reason);
+}
+
+function persist(): boolean {
+  if (savedValue === undefined) return false;
   try {
+    const s = storage();
+    if (!s) throw new Error("Storage unavailable");
+    if (s.getItem(STORAGE_KEY) !== savedValue) {
+      persistenceFailure(
+        "conflict",
+        "Saved extensions changed in another window. Reload saved extensions before making further changes.",
+        true,
+      );
+      return false;
+    }
     const data: StoredPlugin[] = plugins.map((p) => ({
-      manifest: p.manifest,
+      manifest: storedManifests.get(p.manifest.id) ?? p.manifest,
       enabled: p.enabled,
       source: p.source,
       code: p.code,
     }));
-    s.setItem(STORAGE_KEY, JSON.stringify(data));
+    const serialized = JSON.stringify(data);
+    if (serialized.length > MAX_STORE_CHARS) throw new Error("Extension store too large");
+    s.setItem(STORAGE_KEY, serialized);
+    savedValue = serialized;
+    persistence = { phase: "ready", reason: null, unsaved: false };
+    return true;
   } catch {
-    /* ignore */
+    persistenceFailure(
+      "save_failed",
+      "Extension changes could not be saved. They apply in this window, but restarting may restore the previous settings. Free storage or restore access, then retry saving.",
+      true,
+    );
+    return false;
   }
 }
 
 function hydrate(): void {
   if (loaded) return;
   loaded = true;
-  const s = storage();
-  if (!s) return;
   try {
+    const s = storage();
+    if (!s) throw new Error("Storage unavailable");
     const raw = s.getItem(STORAGE_KEY);
-    if (!raw) return;
-    const data = JSON.parse(raw) as StoredPlugin[];
-    if (!Array.isArray(data)) return;
-    for (const entry of data) {
-      const { manifest, errors } = parsePluginManifest(entry.manifest as object);
-      if (manifest) {
-        plugins.push({
-          manifest,
-          enabled: entry.enabled !== false,
-          source: entry.source,
-          revision: 1,
-          errored: false,
-          code: entry.code,
-        });
-      } else {
-        log("error", null, `Skipped a stored plugin: ${errors.join(" ")}`);
-      }
+    if ((raw?.length ?? 0) > MAX_STORE_CHARS) throw new Error("Extension store too large");
+    const data: unknown = raw === null ? [] : JSON.parse(raw);
+    if (!Array.isArray(data) || data.length > 256) {
+      throw new Error("Invalid extension store");
     }
+    const restored: InstalledPlugin[] = [];
+    const manifests = new Map<string, unknown>();
+    const ids = new Set<string>();
+    for (const value of data as unknown[]) {
+      const entry = value as Record<string, unknown> | null;
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        Array.isArray(entry) ||
+        Object.keys(entry).some(
+          (key) => !["manifest", "enabled", "source", "code"].includes(key),
+        ) ||
+        typeof entry.source !== "string" ||
+        !["folder", "zip", "builtin"].includes(entry.source) ||
+        (entry.enabled !== undefined && typeof entry.enabled !== "boolean") ||
+        (entry.code !== undefined && typeof entry.code !== "string")
+      ) {
+        throw new Error("Invalid stored extension");
+      }
+      const { manifest, errors } = parsePluginManifest(entry.manifest as object);
+      if (!manifest || errors.length > 0 || ids.has(manifest.id))
+        throw new Error("Invalid stored extension manifest");
+      ids.add(manifest.id);
+      manifests.set(manifest.id, entry.manifest);
+      restored.push({
+        manifest,
+        enabled: entry.enabled !== false,
+        source: entry.source as PluginSource,
+        revision: ++nextWorkerRevision,
+        errored: false,
+        code: entry.code as string | undefined,
+      });
+    }
+    plugins = restored;
+    storedManifests = manifests;
+    savedValue = raw;
+    persistence = { phase: "ready", reason: null, unsaved: false };
   } catch {
-    /* ignore corrupt store */
+    savedValue = undefined;
+    persistenceFailure(
+      "load_failed",
+      "Saved extensions could not be read. No stored extension was activated and the original records were preserved. Restore storage access or repair the saved records, then retry loading.",
+      false,
+    );
   }
   syncContributions();
+}
+
+export function getPluginPersistenceState(): PluginPersistenceState {
+  hydrate();
+  return persistence;
+}
+
+/** Retry a failed write; conflicts require explicitly reloading the saved value. */
+export function retryPluginPersistence(): void {
+  hydrate();
+  if (persistence.phase === "load_failed") {
+    reloadSavedPlugins();
+    return;
+  }
+  if (persistence.phase !== "save_failed") return;
+  persist();
+  emit();
+}
+
+/** Explicitly discard this window's unsaved extension changes and load durable records. */
+export function reloadSavedPlugins(): void {
+  plugins = [];
+  storedManifests.clear();
+  registeredCommands.clear();
+  loaded = false;
+  savedValue = undefined;
+  hydrate();
 }
 
 // ── logs ────────────────────────────────────────────────────────────────
@@ -147,20 +247,31 @@ export function installPlugin(
   code?: string,
 ): string[] {
   hydrate();
+  if (savedValue === undefined || persistence.phase === "conflict") {
+    return [persistence.reason ?? "Saved extensions must be loaded before installation."];
+  }
   const { manifest, errors } = parsePluginManifest(manifestInput);
-  if (!manifest) {
+  if (!manifest || errors.length > 0) {
     log("error", null, `Install failed: ${errors.join(" ")}`);
     emit();
     return errors;
   }
   const existingIndex = plugins.findIndex((p) => p.manifest.id === manifest.id);
+  if (existingIndex < 0 && plugins.length >= 256) {
+    const error =
+      "At most 256 extensions can be installed. Remove an extension before installing another.";
+    log("error", manifest.id, error);
+    emit();
+    return [error];
+  }
   const existing = existingIndex >= 0 ? plugins[existingIndex] : undefined;
+  storedManifests.set(manifest.id, manifest);
   registeredCommands.delete(manifest.id);
   const record: InstalledPlugin = {
     manifest,
     enabled: true,
     source,
-    revision: (existing?.revision ?? 0) + 1,
+    revision: ++nextWorkerRevision,
     errored: false,
     code: code ?? (source === "zip" ? undefined : existing?.code),
   };
@@ -172,16 +283,18 @@ export function installPlugin(
     plugins.push(record);
     log("info", manifest.id, `Installed v${manifest.version} from ${source}.`);
   }
-  persist();
+  const saved = persist();
   syncContributions();
-  return [];
+  return saved ? [] : [persistence.reason ?? "The extension could not be saved."];
 }
 
 export function uninstallPlugin(id: string): void {
   hydrate();
+  if (savedValue === undefined || persistence.phase === "conflict") return;
   const before = plugins.length;
   plugins = plugins.filter((p) => p.manifest.id !== id);
   if (plugins.length !== before) {
+    storedManifests.delete(id);
     registeredCommands.delete(id);
     log("info", id, "Uninstalled.");
     persist();
@@ -191,6 +304,7 @@ export function uninstallPlugin(id: string): void {
 
 export function setPluginEnabled(id: string, enabled: boolean): void {
   hydrate();
+  if (savedValue === undefined || persistence.phase === "conflict") return;
   const p = plugins.find((x) => x.manifest.id === id);
   if (!p || p.enabled === enabled) return;
   p.enabled = enabled;
@@ -243,7 +357,14 @@ function commandBlocker(plugin: InstalledPlugin | undefined, commandId: string):
 export function registerPluginCommand(pluginId: string, commandId: string): boolean {
   hydrate();
   const plugin = plugins.find((candidate) => candidate.manifest.id === pluginId);
-  const blocked = commandBlocker(plugin, commandId);
+  const otherOwner = [...registeredCommands].find(
+    ([owner, commands]) => owner !== pluginId && commands.has(commandId),
+  )?.[0];
+  const blocked = isReservedCommand(commandId)
+    ? "built-in commands cannot be replaced by an extension"
+    : otherOwner
+      ? `the command is already registered by extension ${otherOwner}`
+      : commandBlocker(plugin, commandId);
   if (blocked) {
     log(
       "error",
@@ -342,6 +463,17 @@ export function activeContributedCommands(): Command[] {
         category: "Extension",
         icon: "Puzzle",
         aliases: [p.manifest.name],
+        unavailable: () => {
+          const reason = commandBlocker(
+            plugins.find((plugin) => plugin.manifest.id === p.manifest.id),
+            c.id,
+          );
+          if (reason) return reason;
+          if (!registeredCommands.get(p.manifest.id)?.has(c.id) || !commandInvoker)
+            return "The extension worker is unavailable.";
+          const decision = evaluatePermission(getTrustConfig(), { kind: "plugin", name: c.id });
+          return decision.effect === "allow" ? null : decision.reason;
+        },
         run: () => {
           if (!registeredCommands.get(p.manifest.id)?.has(c.id) || !commandInvoker) {
             log(
@@ -350,7 +482,7 @@ export function activeContributedCommands(): Command[] {
               `Command unavailable because its worker is not running: ${c.id}`,
             );
             syncContributions();
-            return;
+            throw new Error("The extension worker is no longer running.");
           }
           // Workspace Trust gate (Phase 13): a restricted workspace blocks
           // plugin actions. The decision is recorded in the audit log.
@@ -362,7 +494,7 @@ export function activeContributedCommands(): Command[] {
               `Command blocked (${decision.effect}): ${c.id} — ${decision.reason}`,
             );
             emit();
-            return;
+            throw new Error(decision.reason);
           }
           // Route only to the live worker that registered this declared handler.
           commandInvoker(p.manifest.id, c.id);
@@ -410,6 +542,10 @@ export function __resetPluginHostForTests(): void {
   plugins = [];
   logs = [];
   loaded = false;
+  savedValue = undefined;
+  persistence = { phase: "ready", reason: null, unsaved: false };
+  nextWorkerRevision = 0;
+  storedManifests.clear();
   commandInvoker = null;
   registeredCommands.clear();
   setContributedCommands([]);

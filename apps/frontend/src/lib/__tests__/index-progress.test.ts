@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const resolveWorkspaceServicesEndpoint = vi.hoisted(() => vi.fn());
 
@@ -25,6 +25,7 @@ beforeEach(() => {
     baseUrl: "http://127.0.0.1:9999",
   });
 });
+afterEach(() => vi.useRealTimers());
 
 describe("workspace index progress websocket", () => {
   it("connects to the canonical route, validates frames, and closes cleanly", async () => {
@@ -70,4 +71,44 @@ describe("workspace index progress websocket", () => {
       ),
     ).toBeNull();
   });
+
+  it("ignores an old socket after reconnect and every event after disposal", async () => {
+    vi.useFakeTimers();
+    const old = new FakeSocket();
+    const next = new FakeSocket();
+    const onProgress = vi.fn();
+    const onStatus = vi.fn();
+    const stop = await subscribeWorkspaceIndexProgress(
+      onProgress,
+      vi.fn().mockReturnValueOnce(old).mockReturnValueOnce(next),
+      onStatus,
+    );
+    old.onclose?.();
+    await vi.advanceTimersByTimeAsync(500);
+    const frame = {
+      data: JSON.stringify({
+        type: "index.completed",
+        sessionId: "s1",
+        processedFiles: 1,
+        totalFiles: 1,
+        indexedFiles: 1,
+        tokenCount: 10,
+      }),
+    };
+    old.onmessage?.(frame);
+    old.onopen?.();
+    expect(onProgress).not.toHaveBeenCalled();
+    next.onopen?.();
+    next.onmessage?.(frame);
+    expect(onProgress).toHaveBeenCalledTimes(1);
+    expect(onStatus).toHaveBeenLastCalledWith("connected");
+    stop();
+    next.onmessage?.(frame);
+    next.onopen?.();
+    next.onclose?.();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onProgress).toHaveBeenCalledTimes(1);
+    expect(next.close).toHaveBeenCalledTimes(1);
+  });
 });
+// Feature: ui-rebuild UR12 — index progress rejects stale and disposed transports.

@@ -16,6 +16,8 @@ Exits non-zero (via AssertionError) on any violation.
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -41,21 +43,78 @@ def doctor_section() -> str:
 
 
 def doctor_missing_pairs() -> dict[str, str]:
-    """(binary -> install command) parsed from the doctor MISSING fallbacks."""
-    return {binary: cmd.strip() for binary, cmd in _DOCTOR_LINE.findall(doctor_section())}
+    """(binary -> install command) parsed from the doctor MISSING fallbacks, *rendered*.
+
+    Rendered rather than compared as source text (P3 item 20): both sides now read their pinned versions
+    from ``scripts/prebuilts.json``, and they spell that read differently — ``$$(…)`` in a Makefile,
+    a shell variable in the install table. Comparing the spellings would fail on two commands that
+    produce identical output, and comparing nothing would let them drift. So each side is expanded and
+    the *commands a user would run* are compared.
+    """
+    pairs: dict[str, str] = {}
+    for binary, cmd in _DOCTOR_LINE.findall(doctor_section()):
+        # `$$` is make's escape for a literal `$`; the shell that finally runs this sees one.
+        pairs[binary] = expand(cmd.strip().replace("$$", "$"))
+    return pairs
+
+
+def expand(command: str) -> str:
+    """Run a command through the shell's expansion only, so ``$(…)`` becomes its output."""
+    result = subprocess.run(
+        ["sh", "-c", f'printf "%s" "{command}"'],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"could not expand {command!r}: {result.stderr.strip()}"
+    return result.stdout.strip()
 
 
 def install_table_pairs() -> dict[str, str]:
-    """(binary -> install command) parsed from install-language-servers.sh."""
-    text = INSTALL_SCRIPT.read_text(encoding="utf-8")
-    match = re.search(r"lsp_server_table\(\)\s*\{\s*cat <<'TABLE'\n(.*?)\nTABLE", text, re.S)
-    assert match, "could not find the lsp_server_table heredoc in install-language-servers.sh"
+    """(binary -> install command) from install-language-servers.sh, as the script itself renders it.
+
+    Sourced rather than pattern-matched, because the table interpolates the manifest's pinned versions
+    and a regex over the source would capture the variable names instead of the commands.
+    ``LSP_SOURCED`` is what makes this read free of side effects — without it, sourcing the script
+    *installs* the language servers.
+    """
+    result = subprocess.run(
+        # Quoted: this repository's own path contains a space, and an unquoted `.` argument split on it.
+        ["sh", "-c", f'. "{INSTALL_SCRIPT.as_posix()}"; lsp_server_table'],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "LSP_SOURCED": "1"},
+    )
+    assert result.returncode == 0, f"could not render the install table: {result.stderr.strip()}"
     pairs: dict[str, str] = {}
-    for line in match.group(1).splitlines():
+    for line in result.stdout.splitlines():
         if "|" in line:
             binary, cmd = line.split("|", 1)
             pairs[binary.strip()] = cmd.strip()
     return pairs
+
+
+def pinned_versions_reach_both_sides(table: dict[str, str]) -> None:
+    """Every version in the manifest that a table row names must appear in that row (P3 item 20).
+
+    The check that makes the manifest load-bearing rather than decorative: a row that stopped
+    interpolating it — a stray quoted heredoc, a hand-edited spec — would still *look* right and would
+    install whatever is current today.
+    """
+    manifest = json.loads((REPO / "scripts" / "prebuilts.json").read_text(encoding="utf-8"))
+    versions = {name: row["version"] for name, row in manifest["tools"].items()}
+    assert versions["pyright"] in table["pyright-langserver"], (
+        f"the pyright row does not carry the pinned {versions['pyright']}: "
+        f"{table['pyright-langserver']!r}"
+    )
+    for package in ("typescript-language-server", "typescript"):
+        assert versions[package] in table["typescript-language-server"], (
+            f"the typescript row does not carry the pinned {package} {versions[package]}: "
+            f"{table['typescript-language-server']!r}"
+        )
 
 
 def main() -> int:
@@ -74,6 +133,9 @@ def main() -> int:
             cmd == table[binary]
         ), f"{binary}: doctor command {cmd!r} != install-table command {table[binary]!r}"
 
+    # (4) And both sides really do carry the manifest's pinned versions (P3 item 20).
+    pinned_versions_reach_both_sides(table)
+
     # (1) `make doctor` actually names all three binaries (best-effort: needs make).
     if shutil.which("make"):
         result = subprocess.run(
@@ -89,7 +151,8 @@ def main() -> int:
 
     print("OK: `make doctor` names all three language servers;")
     print("    the checked-binary set equals the install-table keys;")
-    print("    every reported-missing binary carries its known install command.")
+    print("    every reported-missing binary carries its known install command;")
+    print("    and both sides carry the versions pinned in scripts/prebuilts.json.")
     return 0
 
 

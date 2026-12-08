@@ -41,12 +41,18 @@ const MONACO_SPECIFIERS = [
  * Every module allowed to import the editor stack, and why.
  *
  * A file joins this list only with a reason, because each entry is a place the bundle can grow.
+ *
+ * The rebuild deleted two of the five: `MonacoView.tsx`, the mount itself, and `InlineEditOverlay.tsx`,
+ * the ⌘K diff editor over it. What is left is the headless half — the LSP bootstrap, the language-client
+ * adapter and the transcript's colorizer — which is why the "mounts the peek" test that used to sit here
+ * is gone rather than adjusted: it asserted that `OverlayEditor.tsx` hosts `MonacoView` instead of
+ * growing its own editor, and neither file exists to assert anything about. It comes back with the
+ * rebuilt editor screen (02-main-screens.md), and the upper bound below is what holds the requirement
+ * in the meantime — a new mount cannot appear without failing the set.
  */
 const ALLOWED = [
-  // The editor itself: the single `@monaco-editor/react` mount in the app.
-  "features/editor/MonacoView.tsx",
-  // ⌘K inline edit, which is Monaco's own `DiffEditor` over the same loaded instance.
-  "features/editor/InlineEditOverlay.tsx",
+  // The single mounted workbench, sharing the initialized namespace and per-document models.
+  "features/editor/document-buffers/MonacoWorkbench.tsx",
   // The LSP bootstrap: `@codingame/monaco-vscode-api` services, initialised before the first editor.
   "features/editor/lsp/monaco-services.ts",
   // The language-client adapter, which loads `monaco-languageclient` dynamically behind a factory.
@@ -92,18 +98,11 @@ describe("the editor is mounted once (UR5.2)", () => {
     expect(importersOfMonaco()).toEqual([...ALLOWED].sort());
   });
 
-  it("mounts the peek through the existing editor component", () => {
-    // The positive half of the same requirement: the Overlay_Editor is a host, so it must import
-    // `MonacoView` and must not import the editor stack itself. A host that grew its own editor
-    // would satisfy the set above only by being added to it — and would fail here.
-    const overlay = readFileSync(join(SRC, "features/editor/OverlayEditor.tsx"), "utf8");
-    expect(overlay).toContain('from "./MonacoView"');
-    expect(importersOfMonaco()).not.toContain("features/editor/OverlayEditor.tsx");
-  });
-
   it("scans a tree it can actually see", () => {
-    // The floor. A walker that matched nothing would make both assertions above vacuous.
-    expect(sourceFiles(SRC).length).toBeGreaterThan(200);
+    // The floor. A walker that matched nothing would make the assertion above vacuous. Set below the
+    // real count (168 after the rebuild deleted the old surfaces) so it fires on a broken walker
+    // rather than on every deletion.
+    expect(sourceFiles(SRC).length).toBeGreaterThan(120);
     expect(importersOfMonaco().length).toBeGreaterThan(0);
   });
 

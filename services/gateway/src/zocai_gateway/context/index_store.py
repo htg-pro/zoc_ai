@@ -38,10 +38,27 @@ __all__ = [
     "IndexManifest",
     "IndexPersistence",
     "LoadedIndex",
+    "default_indices_root",
     "workspace_hash",
 ]
 
 INDICES_ROOT = Path.home() / ".zoc-studio" / "indices"
+
+
+def default_indices_root() -> Path:
+    """Where the index cache lives, honouring ``ZOC_STUDIO_HOME``.
+
+    Resolved per call rather than frozen into :data:`INDICES_ROOT` at import time, for the reason
+    ``security.py`` and ``memory/project_memory.py`` already resolve their own paths this way: a
+    module-level constant cannot be redirected, and everything that needs to redirect it — a test that
+    must not write into the developer's real state, a packaged run under a read-only or relocated home —
+    arrives after the import.
+
+    :data:`INDICES_ROOT` is kept as the documented default for the unoverridden case and is still
+    exported, but nothing should read it to *decide* a path.
+    """
+    home = Path(os.environ.get("ZOC_STUDIO_HOME", Path.home()))
+    return home / ".zoc-studio" / "indices"
 INDEX_SCHEMA_VERSION = 1
 EMBEDDINGS_FILE = "embeddings.npy"
 BM25_FILE = "bm25.pkl"
@@ -116,8 +133,12 @@ class LoadedIndex:
 class IndexPersistence:
     """Atomically save and defensively load one cache directory per workspace."""
 
-    def __init__(self, indices_root: Path | str = INDICES_ROOT) -> None:
-        self.indices_root = Path(indices_root).expanduser().resolve(strict=False)
+    def __init__(self, indices_root: Path | str | None = None) -> None:
+        # `None`, not `INDICES_ROOT`: a default argument is evaluated once when the function is defined,
+        # so a constant here would pin the path at import time and make `default_indices_root`'s
+        # override unreachable for the app's own `IndexPersistence()` call.
+        root = default_indices_root() if indices_root is None else indices_root
+        self.indices_root = Path(root).expanduser().resolve(strict=False)
 
     def dir_for(self, workspace_root: Path | str) -> Path:
         """Return the lexical cache directory derived only from ``workspace_hash``."""

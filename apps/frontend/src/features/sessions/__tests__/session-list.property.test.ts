@@ -115,6 +115,7 @@ describe("Feature: zoc-agent-chat-rebuild, Property 38: session search is sound 
       id: "s1",
       title: "Refactor auth",
       status: "idle",
+      pinned: false,
       workspace_root: "/work/proj",
       provider: null,
       model: null,

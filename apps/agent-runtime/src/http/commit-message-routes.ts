@@ -55,6 +55,7 @@ const commitMessageBodySchema = z.strictObject({
   branch: z.string().max(256).nullish(),
   provider: z.string().min(1).max(128),
   model: z.string().min(1).max(256),
+  baseUrl: z.string().max(2048).nullish(),
   /**
    * The Session's pin for this class, if it has one — ui-rebuild UR10.4.
    *
@@ -71,8 +72,9 @@ export interface CommitMessageRequest {
   /** The Session's selected model — the routing *input*, not the model to ask. */
   readonly provider: string;
   readonly modelId: string;
+  readonly baseUrl?: string | null;
   /** The Session's pin for this class (UR10.4), or absent to let the policy decide. */
-  readonly pin?: { readonly provider: string; readonly modelId: string };
+  readonly pin?: { readonly provider: string; readonly modelId: string; readonly baseUrl?: string | null };
   readonly signal: AbortSignal;
 }
 
@@ -121,9 +123,8 @@ export function registerCommitMessageRoutes(router: Router, deps: CommitMessageR
         branch: body.branch ?? null,
         provider: body.provider,
         modelId: body.model,
-        ...(body.pin === undefined
-          ? {}
-          : { pin: { provider: body.pin.provider, modelId: body.pin.modelId } }),
+        ...(body.baseUrl == null ? {} : { baseUrl: body.baseUrl }),
+        ...(body.pin === undefined ? {} : { pin: body.pin }),
         signal: controller.signal,
       });
     } catch (cause) {

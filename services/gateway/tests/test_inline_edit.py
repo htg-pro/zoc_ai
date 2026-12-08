@@ -94,7 +94,7 @@ _BODY = {"instruction": "rename x to y", "code": "x = 1", "language": "python", 
 
 def test_loopback_request_is_admitted_and_streams(monkeypatch) -> None:
     _patch_fake(monkeypatch, ["y = 1"])
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(drive=False)) as client:
         resp = client.post("/v1/agent/inline-edit", json=_BODY)
     assert resp.status_code == 200
     assert "event: done" in resp.text
@@ -103,7 +103,7 @@ def test_loopback_request_is_admitted_and_streams(monkeypatch) -> None:
 def test_non_loopback_tokenless_request_is_rejected(monkeypatch) -> None:
     _patch_fake(monkeypatch, ["y = 1"])
     settings = GatewaySettings(host="0.0.0.0", port=0, auth_token="secret")
-    with TestClient(create_app(settings=settings)) as client:
+    with TestClient(create_app(settings=settings, drive=False)) as client:
         resp = client.post("/v1/agent/inline-edit", json=_BODY)
     assert resp.status_code == 401
 

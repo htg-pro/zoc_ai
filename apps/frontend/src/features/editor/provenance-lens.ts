@@ -11,7 +11,7 @@
  * selection and nothing else.
  */
 import { provenanceQuery, type ProvenanceRecord } from "@/lib/tauri-bridge";
-import { toast } from "@/components/ui/toast";
+import { notify as toast } from "@/lib/notify";
 
 /** What a caller shows. `records` empty is a real answer, not an error. */
 export interface ProvenanceAnswer {

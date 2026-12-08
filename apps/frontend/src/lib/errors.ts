@@ -125,7 +125,8 @@ export function isAuthError(error: { status?: number; code?: string } | null | u
 
 /** User-readable fallbacks for codes the UI can produce on its own. */
 const MESSAGES: Record<string, string> = {
-  [ErrorCodes.noWorkspace]: "No workspace is open. Open a project folder before using Agent mode.",
+  [ErrorCodes.noWorkspace]:
+    "No workspace is open. Open a workspace folder before using Agent mode.",
   [ErrorCodes.workspaceInvalid]:
     "The selected workspace folder is missing or is not a directory. Open the folder again.",
   [ErrorCodes.pathOutsideWorkspace]:

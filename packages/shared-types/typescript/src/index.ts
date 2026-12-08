@@ -423,6 +423,7 @@ export interface Session {
   id: string;
   title: string;
   status: SessionStatus;
+  pinned: boolean;
   workspace_root: string;
   provider?: string | null;
   model?: string | null;
@@ -546,6 +547,7 @@ export interface UpdateSessionRequest {
   provider?: string | null;
   model?: string | null;
   status?: SessionStatus | null;
+  pinned?: boolean | null;
 }
 
 export interface UpdateSettingsRequest {
@@ -601,9 +603,13 @@ export type {
   ConversationMode,
   DiffPart,
   ErrorPart,
+  HookProgress,
   Hunk,
   HunkAction,
+  InferenceError,
+  InferenceReceipt,
   MessagePart,
+  NativeInferenceTimings,
   PartBase,
   PartType,
   PermissionDecision,
@@ -611,10 +617,13 @@ export type {
   PlanFile,
   PlanPart,
   ReasoningPart,
+  RunActivityPart,
   RunLifecyclePart,
   RunState,
   SourceKind,
   SourcePart,
+  SteeringPart,
+  SubagentProgress,
   TextPart,
   ToolErrorPart,
   ToolInputPart,
@@ -629,3 +638,8 @@ export type {
 // ── Model_Catalog (llama.cpp search + download, R1-R6) ─────────────────
 
 export * from "./model-catalog";
+export * from "./runtime-contracts";
+export * from "./persistence-contracts";
+export * from "./knowledge-contracts";
+export * from "./task-contracts";
+export * from "./search-contracts";

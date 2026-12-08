@@ -95,6 +95,17 @@ describe("trust config + audit", () => {
     expect(log[1]).toMatchObject({ effect: "allow" });
   });
 
+  it("checks the explicitly requested workspace rather than the active workspace", () => {
+    setTrustWorkspace("/trusted");
+    setTrust("trusted");
+    setRunMode("all");
+    expect(checkAction({ kind: "task", name: "node check.js" }, "/restricted").effect).toBe("deny");
+    expect(checkAction({ kind: "task", name: "node check.js" }).effect).toBe("allow");
+    setTrustWorkspace("/restricted");
+    expect(checkAction({ kind: "task", name: "node check.js" }, "/trusted").effect).toBe("allow");
+    expect(checkAction({ kind: "task", name: "node check.js" }, null).effect).toBe("deny");
+  });
+
   it("clearAuditLog empties the log", () => {
     checkAction({ kind: "task", name: "x" });
     expect(getAuditLog().length).toBeGreaterThan(0);

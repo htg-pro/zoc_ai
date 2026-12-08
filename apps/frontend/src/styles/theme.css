@@ -1,0 +1,323 @@
+/* ZOC AI design tokens — new_disgn/prompts/00-foundation.md §"Design tokens".
+ *
+ * The token block is verbatim from the brief. The brief asks for Tailwind v4's
+ * `@theme`; this workspace is pinned to tailwindcss 3.4.19 and the v4 Vite
+ * plugin is not installed, so the same names are declared as custom properties
+ * here and mapped in `tailwind.config.ts`. Utility names come out identical
+ * (`bg-bg-2`, `text-text-1`, `border-border-2`), so a v4 migration later is a
+ * config move, not a rewrite of the screens.
+ *
+ * Rules this file encodes, so no component re-decides them:
+ *   - Text on an accent fill is --color-on-accent (#07130F), never white.
+ *   - Tone fills use the `-soft` variant; diff rows use --color-diff-*.
+ *   - Chrome geometry is a token, not a literal, because the QA checklist
+ *     (06-polish.md §6.5) measures those numbers.
+ */
+
+:root {
+  /* ── Surfaces ─────────────────────────────────────────────────── */
+  --color-bg-0: #0b0c0e; /* window background            */
+  --color-bg-1: #101114; /* page / popup body            */
+  --color-bg-2: #16181c; /* card                         */
+  --color-bg-3: #1e2126; /* control / input / chip       */
+  --color-border: #24262b;
+  --color-border-2: #34373e;
+
+  /* ── Text ─────────────────────────────────────────────────────── */
+  --color-text-0: #f5f7f8; /* headings                     */
+  --color-text-1: #e9eaec; /* body                         */
+  --color-text-2: #9aa0a8; /* secondary                    */
+  --color-text-3: #868c96; /* normal-size meta / placeholder: AA on bg-0 through bg-3 */
+
+  /* ── Brand + status ──────────────────────────────────────────── */
+  --color-accent: #35d0a5; /* brand, primary action        */
+  --color-accent-soft: #35d0a522;
+  --color-on-accent: #07130f; /* label on any accent fill     */
+  --color-add: #3fb950;
+  --color-del: #f0616d;
+  --color-warn: #e3b341;
+  --color-info: #58a6ff;
+  --color-violet: #a277ff;
+
+  /* Tone fills, 10% — callouts, result strips, selected feedback thumbs. */
+  --color-add-soft: #3fb9501a;
+  --color-del-soft: #f0616d1a;
+  --color-warn-soft: #e3b3411a;
+  --color-info-soft: #58a6ff1a;
+  --color-violet-soft: #a277ff1a;
+
+  /* Diff row tints, 12% — 02-main-screens.md §2.6 names these two exactly. */
+  --color-diff-add: #3fb9501f;
+  --color-diff-del: #f0616d1f;
+
+  /* Popup backdrop: bg-0 at 70% (04-settings-shell.md, 02-main-screens.md). */
+  --color-backdrop: #0b0c0eb3;
+
+  /* ── Type ─────────────────────────────────────────────────────── */
+  --font-ui: Inter, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  /* ── Radii ────────────────────────────────────────────────────── */
+  --radius-card: 10px;
+  --radius-control: 7px;
+  --radius-chip: 6px;
+  --radius-popover: 11px;
+
+  /* ── Chrome geometry (00-foundation, 01-shell, 04-settings-shell) ── */
+  --h-titlebar: 40px;
+  --h-statusbar: 26px;
+  --h-terminal-dock: 238px;
+  --h-onboarding-bar: 43px;
+  --w-sidebar: 252px;
+  --w-right-panel: 330px;
+
+  /* Content measures the screens are drawn at (1600 × 1000 canvas). */
+  --w-overview: 1260px;
+  --w-transcript: 930px;
+  --w-composer: 820px;
+  --w-activity: 1348px;
+  /* The diff popup, 02-main-screens.md §2.4: "Diff popup (1260×801, portal overlay)". */
+  --w-diff-popup: 1260px;
+  --h-diff-popup: 801px;
+  /* The file preview, §2.7: "a 1200×687 CodePopup" — same frame, one size smaller. */
+  --w-code-popup: 1200px;
+  --h-code-popup: 687px;
+  /* The settings popup, 04-settings-shell.md §"Frame": rail 250 + main 1050, header 58 + body 822. */
+  --w-settings-popup: 1300px;
+  --h-settings-popup: 880px;
+
+  /* ── Motion ───────────────────────────────────────────────────── */
+  --dur-instant: 80ms;
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    /* 00-foundation: "Nothing scrolls the whole window; each region scrolls
+     * independently." */
+    overflow: hidden;
+  }
+
+  body {
+    background: var(--color-bg-0);
+    color: var(--color-text-1);
+    font-family: var(--font-ui);
+    font-feature-settings:
+      "cv05" 1,
+      "calt" 1;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Mono numerals must not jitter while a token counter or a meter value
+   * updates at 1Hz. */
+  code,
+  kbd,
+  pre,
+  samp,
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+
+  /* 06-polish §6.2: "2px accent-soft outline on every interactive element,
+   * never removed — only replaced." */
+  :focus-visible {
+    outline: 2px solid var(--color-accent-soft);
+    outline-offset: 1px;
+  }
+
+  ::selection {
+    background: var(--color-accent-soft);
+  }
+
+  ::placeholder {
+    color: var(--color-text-3);
+  }
+}
+
+/* 06-polish §6.1: the skeleton sweep, "a 1.2s bg-3 → border-2 sweep".
+ *
+ * A moving background-position on a 200%-wide gradient rather than an absolutely
+ * positioned overlay child per bar: one class, no extra DOM, and it works on a
+ * bar, a tile and a table row without any of them knowing the geometry. */
+@keyframes zoc-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+@keyframes zoc-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@layer utilities {
+  .zoc-shimmer {
+    background-color: var(--color-bg-3);
+    background-image: linear-gradient(
+      90deg,
+      var(--color-bg-3) 0%,
+      var(--color-border-2) 50%,
+      var(--color-bg-3) 100%
+    );
+    background-size: 200% 100%;
+    animation: zoc-shimmer 1.2s linear infinite;
+  }
+
+  /* 03-onboarding §3.4: "an accent fill with a subtle animated sheen".
+   *
+   * The same keyframe as the skeleton sweep, over a translucent-white gradient
+   * instead of a bg-3 one — the element under it is the accent fill, which has to
+   * stay accent-coloured. The fill's own `background-color` shows through, so
+   * this is one extra class on the bar rather than an overlay child. */
+  .zoc-sheen {
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgb(255 255 255 / 22%) 50%,
+      transparent 100%
+    );
+    background-size: 200% 100%;
+    animation: zoc-shimmer 1.6s linear infinite;
+  }
+
+  /* The terminal dock's cursor block. Needs no reduce-motion rule of its own:
+   * the global opt-out below flattens this to one 1ms iteration, which ends on
+   * the 100% keyframe — a solid, visible cursor. That is the correct static
+   * state, unlike the shimmer, whose one flattened pass parks a gradient
+   * mid-bar and so needs an explicit override. */
+  .zoc-cursor {
+    animation: zoc-blink 1.1s steps(1, end) infinite;
+  }
+
+  /* Scrollbars are chrome, so they belong to the token layer rather than to
+   * whichever region happens to overflow first. */
+  .zoc-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-border-2) transparent;
+  }
+  .zoc-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .zoc-scroll::-webkit-scrollbar-thumb {
+    background: var(--color-border-2);
+    border-radius: 4px;
+  }
+  .zoc-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  /* Titlebar drag region. Every control inside it must stop propagation —
+   * 01-shell.md §1.1. */
+  .zoc-drag {
+    -webkit-app-region: drag;
+    app-region: drag;
+  }
+  .zoc-no-drag {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
+
+  /* Range track/thumb. Unreachable from a utility class, so the geometry lives
+   * here and Slider.tsx only supplies the fill gradient as an inline style. */
+  .zoc-range {
+    -webkit-appearance: none;
+    appearance: none;
+    border-radius: 999px;
+    background: var(--color-bg-3);
+  }
+  .zoc-range::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: transparent;
+  }
+  .zoc-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    border-radius: 999px;
+    background: var(--color-text-0);
+    border: 2px solid var(--color-bg-1);
+    cursor: grab;
+  }
+  .zoc-range::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: transparent;
+  }
+  .zoc-range::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    background: var(--color-text-0);
+    border: 2px solid var(--color-bg-1);
+    cursor: grab;
+  }
+  .zoc-range:disabled {
+    cursor: not-allowed;
+    opacity: 0.4;
+  }
+}
+
+/* 06-polish §6.3: honour the OS setting and the Appearance "Reduce motion"
+ * toggle, which sets data-reduce-motion on <html>. Meter fills jump instead of
+ * easing, the live dot stops pulsing, popups open instantly. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* Flattening the duration is not enough for the skeleton sweep: the animation
+   * would still run once and leave the gradient parked mid-bar. 6.1 wants the
+   * shimmer *disabled*, which is a flat bg-3 block. */
+  .zoc-shimmer {
+    background-image: none !important;
+  }
+  /* Same reasoning for the download bar's sheen: a single parked pass would leave
+   * a bright band across the fill. */
+  .zoc-sheen {
+    background-image: none !important;
+  }
+}
+
+html[data-reduce-motion="true"] *,
+html[data-reduce-motion="true"] *::before,
+html[data-reduce-motion="true"] *::after {
+  animation-duration: 1ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 1ms !important;
+  scroll-behavior: auto !important;
+}
+
+html[data-reduce-motion="true"] .zoc-shimmer {
+  background-image: none !important;
+}
+
+html[data-reduce-motion="true"] .zoc-sheen {
+  background-image: none !important;
+}

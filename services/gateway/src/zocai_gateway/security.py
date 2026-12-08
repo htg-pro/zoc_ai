@@ -6,7 +6,9 @@ Two responsibilities:
   ``~/.zoc-studio/security.log`` for every prompt-injection detection, blocked
   path traversal, and permission denial. Append-only JSONL is deliberate: it is
   cheap to write from any thread, survives a crash mid-write (a truncated final
-  line is the only damage), and is trivially greppable.
+  line is the only damage), and is trivially greppable. Bounded by
+  :mod:`zocai_gateway.log_rotation` — append-only is not the same as unbounded,
+  and a machine under sustained injection attempts wrote this file forever.
 
 * **Input validation.** :func:`validate_user_text` and :class:`RateLimiter`
   enforce the §15.1 limits on anything a user (or a compromised renderer) can
@@ -29,6 +31,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
+
+from zocai_gateway.log_rotation import rotate_if_full
 
 __all__ = [
     "MAX_USER_TEXT_LENGTH",
@@ -90,8 +94,12 @@ def log_security_event(
         path = security_log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(record, default=str)
-        with _log_lock, path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        with _log_lock:
+            # Inside the lock: two threads that both saw a full file would otherwise both rename it, and
+            # the second rename would discard the first one's generation (P3 item 21).
+            rotate_if_full(path)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
     except Exception:  # pragma: no cover - auditing must never break a run
         logger.debug("could not append security event %r", kind, exc_info=True)
 

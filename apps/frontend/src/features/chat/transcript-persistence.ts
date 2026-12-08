@@ -42,16 +42,160 @@ import type { WorkspaceServicesClient } from "@/lib/workspace-services-client";
 
 /** The four roles a stored message may carry, matching the store's own set. */
 const ROLES: ReadonlySet<string> = new Set(["user", "assistant", "system", "tool"]);
+const DATA_TYPES: Readonly<Record<string, string>> = {
+  "data-zoc-plan": "plan",
+  "data-zoc-diff": "diff",
+  "data-zoc-permission": "permission-request",
+  "data-zoc-run": "run-lifecycle",
+  "data-zoc-usage": "usage",
+  "data-zoc-error": "error",
+  "data-zoc-source": "source",
+  "data-zoc-compaction": "compaction",
+  "data-zoc-steering": "steering",
+  "data-zoc-activity": "run-activity",
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasStrings(record: Record<string, unknown>, fields: readonly string[]): boolean {
+  return fields.every((field) => typeof record[field] === "string");
+}
+
+function hasNumbers(record: Record<string, unknown>, fields: readonly string[]): boolean {
+  return fields.every(
+    (field) => typeof record[field] === "number" && Number.isFinite(record[field]),
+  );
+}
+
+function stringArray(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function recordArray(value: unknown, check: (item: Record<string, unknown>) => boolean): boolean {
+  return Array.isArray(value) && value.every((item) => isRecord(item) && check(item));
+}
+
+function isRunProgress(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.state !== "string") return false;
+  const common = ["running", "completed", "failed", "cancelled"].includes(value.state);
+  if (value.kind === "subagent")
+    return (
+      (common || value.state === "queued" || value.state === "interrupted") &&
+      hasStrings(value, ["childRunId", "label"])
+    );
+  return (
+    value.kind === "hook" &&
+    (common || value.state === "blocked") &&
+    (value.event === "PreToolUse" || value.event === "PostToolUse") &&
+    hasStrings(value, ["command", "toolName"]) &&
+    typeof value.timedOut === "boolean" &&
+    (value.exitCode == null || Number.isInteger(value.exitCode))
+  );
+}
+
+/** Validate the shapes that transcript derivations dereference, without rewriting stored parts. */
+function isRestorablePart(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.type !== "string" || value.type.length === 0) return false;
+  if (value.type === "text" || value.type === "reasoning") return typeof value.text === "string";
+
+  const expectedType = DATA_TYPES[value.type];
+  // Future discriminants must survive to the unknown-event placeholder.
+  if (expectedType === undefined) return true;
+  const data = value.data;
+  if (
+    !isRecord(data) ||
+    data.type !== expectedType ||
+    !hasStrings(data, ["runId", "messageId", "ts"]) ||
+    typeof data.seq !== "number" ||
+    !Number.isSafeInteger(data.seq) ||
+    data.seq < 1
+  )
+    return false;
+
+  switch (value.type) {
+    case "data-zoc-activity":
+      return typeof data.activityId === "string" && isRunProgress(data.progress);
+    case "data-zoc-steering": return hasStrings(data, ["steeringId", "text"]) && (data.status === "queued" || data.status === "applied");
+    case "data-zoc-run":
+      return typeof data.state === "string";
+    case "data-zoc-error":
+      return hasStrings(data, ["code", "message"]) && typeof data.retryable === "boolean";
+    case "data-zoc-usage":
+      return (
+        hasNumbers(data, [
+          "inputTokens",
+          "outputTokens",
+          "reasoningTokens",
+          "cachedInputTokens",
+          "contextLimit",
+          "messagesInContext",
+          "sessionMessageCount",
+          "messagesOutOfWindow",
+        ]) && typeof data.summaryActive === "boolean"
+      );
+    case "data-zoc-plan":
+      return (
+        hasStrings(data, ["planId", "title"]) &&
+        recordArray(
+          data.files,
+          (file) =>
+            hasStrings(file, ["path", "action", "rationale"]) &&
+            hasNumbers(file, ["addedLines", "removedLines", "hunkCount"]),
+        )
+      );
+    case "data-zoc-diff":
+      return (
+        hasStrings(data, ["planId", "path", "action", "baseDigest"]) &&
+        typeof data.stale === "boolean" &&
+        recordArray(
+          data.hunks,
+          (hunk) =>
+            hasStrings(hunk, ["hunkId", "patch"]) &&
+            hasNumbers(hunk, ["oldStart", "oldLines", "newStart", "newLines"]),
+        )
+      );
+    case "data-zoc-permission":
+      return (
+        hasStrings(data, [
+          "requestId",
+          "toolCallId",
+          "toolName",
+          "kind",
+          "prompt",
+          "reason",
+          "expiresAt",
+        ]) &&
+        stringArray(data.paths) &&
+        stringArray(data.offeredScopes)
+      );
+    case "data-zoc-source":
+      return (
+        recordArray(data.sources, (source) => hasStrings(source, ["sourceId", "kind"])) &&
+        recordArray(
+          data.citations,
+          (citation) =>
+            hasStrings(citation, ["sourceId", "partId", "quote"]) &&
+            hasNumbers(citation, ["start", "end"]),
+        )
+      );
+    case "data-zoc-compaction":
+      return (
+        hasStrings(data, ["compactionId", "summary"]) &&
+        stringArray(data.foldedMessageIds) &&
+        hasNumbers(data, ["foldedTurnCount", "contextTokensBefore", "contextTokensAfter"])
+      );
+    default:
+      return true;
+  }
 }
 
 /**
  * Is this record renderable as a transcript message?
  *
- * Three fields, and no more than three: an id (the reconciliation key `useChat`
- * and every row `key` depend on), a known role, and a parts array. Metadata is
+ * An id (the reconciliation key `useChat` and every row `key` depend on), a known role,
+ * and a parts array whose entries can be read by transcript derivations. Metadata is
  * *not* required — a message from a Session that predates a metadata field still
  * renders, it just renders without that figure, and demanding it would turn a
  * cosmetic gap into a lost turn.
@@ -63,7 +207,8 @@ export function isRestorableMessage(value: unknown): value is ZocUIMessage {
     value.id.length > 0 &&
     typeof value.role === "string" &&
     ROLES.has(value.role) &&
-    Array.isArray(value.parts)
+    Array.isArray(value.parts) &&
+    value.parts.every(isRestorablePart)
   );
 }
 

@@ -33,8 +33,7 @@ import type {
 
 import type { AgentClient, CodeReviewRequest, TestGenRequest } from "./agent-client";
 import { getAgentClient } from "./agent-client";
-import { getProvider } from "./providers";
-import { secureStore } from "./secure-store";
+import { getProvider, providerHasKey } from "./providers";
 import { fsWriteText } from "./tauri-bridge";
 import {
   fsCreateDir,
@@ -65,13 +64,16 @@ import {
   renamedPath,
 } from "./paths";
 import { recordRecentFile } from "./recents";
-import { toast } from "@/components/ui/toast";
+import { notify as toast } from "@/lib/notify";
 // Type-only imports (erased at build) so the store carries the LSP status
 // slice types without a runtime cycle: `lsp-registry.ts` imports `useApp`, but
 // these `import type`s add no runtime edge back into the LSP modules.
 import type { ServerName } from "@/features/editor/lsp/lsp-registry";
-import type { LanguageServerState } from "@/features/editor/lsp/lsp-connection";
-import { parseByKind, sourceForKind, type CheckKind, type Diagnostic } from "./problem-matchers";
+import type {
+  LanguageServerState,
+  LanguageServerStatus,
+} from "@/features/editor/lsp/lsp-connection";
+import type { CheckKind, Diagnostic } from "./problem-matchers";
 import { runCheck, runTaskCommand } from "./tauri-bridge";
 import {
   dedupeTasks,
@@ -160,7 +162,11 @@ import { buildInlineEditPatch, spliceText, stripCodeFence } from "./inline-edit"
 // 25.5: this file imports nothing from the tree 26.1 deletes.
 import { postAgentCancel, postAgentRun, type ContextFileRef } from "@/lib/gateway-client";
 import { validateMessage } from "@/lib/composer-validate";
-import { evaluateRunGate, selectionAvailabilityMap } from "@/lib/model-availability";
+import {
+  evaluateRunGate,
+  selectedModelAvailability,
+  selectionAvailabilityMap,
+} from "@/lib/model-availability";
 import { sessionOrigin } from "@/lib/session-origin";
 import { buildReasoningEffortField, modelSupportsReasoningEffort } from "@/lib/composer-controls";
 import { resolveSessionIntent } from "./session-lifecycle";
@@ -580,9 +586,9 @@ export interface AppState {
    *  Server_Name. Written synchronously (no debounce) by the LSP connection's
    *  `onState`/`onServerRemoved` callbacks so the status indicators reflect
    *  every Language_Server_State change immediately. */
-  serverStates: Map<ServerName, LanguageServerState>;
+  serverStates: Map<ServerName, LanguageServerStatus>;
   /** Set (or replace) the Language_Server_State for a Server_Name. */
-  setServerState: (server: ServerName, state: LanguageServerState) => void;
+  setServerState: (server: ServerName, state: LanguageServerState, detail?: string) => void;
   /** Drop a Server_Name's state entry when its server shuts down (R5.6). */
   removeServer: (server: ServerName) => void;
   /** Persist the buffer at `path` to disk. Clears its dirty flag on success.
@@ -815,7 +821,14 @@ export interface AppState {
   updateRunBudget: (budget: AgentEvents.BudgetEvent) => void;
   /** Persist the completed Ask stream before the transient SSE buffer is cleared. */
   commitAskStreamMessage: (runId: string, content: string, createdAt?: string) => void;
-  setSelectedModel: (m: { provider: string; model: string }) => void;
+  /**
+   * Select a model, and for a local one load it.
+   *
+   * `nGpuLayers` overrides the model's configured offload count for this load only (UR10.1: the picker's
+   * RAM/VRAM choice, `0` or `DEFAULT_N_GPU_LAYERS`). Deliberately not written back to the `LocalModel`
+   * record — a user who set a partial offload in Settings → Models would lose it to a single RAM click.
+   */
+  setSelectedModel: (m: { provider: string; model: string }, nGpuLayers?: number) => void;
   /** Set the agent autonomy level (R9.4, R9.7). */
   setAutonomy: (level: AutonomyLevel) => void;
   /** Set the conversation mode (Ask = read-only, Agent = full autonomy). */
@@ -2136,22 +2149,27 @@ export const useApp = create<AppState>((set, get) => ({
       return { diagnostics: next };
     }),
   runDiagnostics: async (kind, cwd) => {
-    const source = sourceForKind(kind);
     if (!isTauri()) {
       toast.message("Validation requires the desktop app");
       return;
     }
     get().appendLog("info", `Running ${kind} check…`);
+    const root = get().workspaceRoot;
     try {
-      const result = await runCheck(kind, cwd);
+      const result = await runCheck(kind, cwd, root);
+      if (get().workspaceRoot !== root) return;
       if (!result) {
         get().appendLog("error", `${kind}: checker unavailable`);
         return;
       }
       const combined = `${result.stdout}\n${result.stderr}`;
       get().appendOutput("Tasks", `$ ${kind}\n${combined.trim()}\n(exit ${result.code})`);
+      const { checkFailure, parseByKind, sourceForKind } = await import("./problem-matchers");
+      if (get().workspaceRoot !== root) return;
       const items = parseByKind(kind, combined);
-      get().setDiagnostics(source, items);
+      const failure = checkFailure(kind, result, items);
+      if (failure) throw new Error(failure);
+      get().setDiagnostics(sourceForKind(kind), items);
       get().appendLog(
         items.length ? "warning" : "info",
         `${kind}: ${items.length} problem${items.length === 1 ? "" : "s"} (exit ${result.code})`,
@@ -2162,8 +2180,10 @@ export const useApp = create<AppState>((set, get) => ({
           : `${kind}: no problems`,
       );
     } catch (err) {
-      get().appendLog("error", `${kind}: ${(err as Error).message}`);
-      toast.error(`${kind} check failed`, { description: (err as Error).message });
+      if (get().workspaceRoot !== root) return;
+      const message = err instanceof Error ? err.message : String(err);
+      get().appendLog("error", `${kind}: ${message}`);
+      toast.error(`${kind} check failed`, { description: message });
     }
   },
 
@@ -2253,6 +2273,7 @@ export const useApp = create<AppState>((set, get) => ({
       // Feed a problem matcher into the diagnostics store when the task declares one.
       if (task.problemMatcher) {
         const kind = task.problemMatcher as CheckKind;
+        const { parseByKind, sourceForKind } = await import("./problem-matchers");
         get().setDiagnostics(sourceForKind(kind), parseByKind(kind, combined));
       }
       const ok = result.code === 0;
@@ -2675,6 +2696,7 @@ export const useApp = create<AppState>((set, get) => ({
         id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         title,
         status: "active",
+        pinned: false,
         workspace_root: root,
         provider: provider || null,
         model: model || null,
@@ -3881,7 +3903,7 @@ export const useApp = create<AppState>((set, get) => ({
   setAutonomy: (level) => set({ autonomy: level }),
 
   setAgentMode: (mode) => set({ agentMode: mode }),
-  setSelectedModel: (m) => {
+  setSelectedModel: (m, nGpuLayers) => {
     const request = ++llamaLoadRequest;
     // Re-selecting a provider's model is a deliberate "use this again" — clear
     // any prior credential-invalid flag so the picker stops naming it (R4.5).
@@ -3894,36 +3916,39 @@ export const useApp = create<AppState>((set, get) => ({
     if (m.provider === "llamacpp" && m.model) {
       const local = loadLocalModels().find((lm) => lm.id === m.model);
       if (local) {
-        const ngl = local.n_gpu_layers ?? DEFAULT_N_GPU_LAYERS;
-        // Optimistic UI: clear stale error, mark as loading.
-        set(() => ({
-          llamaCppStatus: {
-            running: false,
-            state: "starting",
-            // Not carried over from the model being replaced (ui-rebuild UR10.1):
-            // the supervisor allocates a port per resident model, so the outgoing
-            // model's endpoint names a port the incoming one will never bind, and
-            // anything resolving `base_url` in this window — `active-model-context`
-            // does, with no state check — would send its request there. Desktop_Core
-            // publishes the real port on the `starting` event a moment later.
-            host: null,
-            port: null,
-            base_url: null,
-            loaded_model_id: local.id,
-            loaded_model_path: local.path,
-            n_gpu_layers: ngl,
-            n_ctx: local.n_ctx ?? null,
-            n_threads: local.n_threads ?? null,
-            n_batch: local.n_batch ?? null,
-            temperature: local.temperature ?? DEFAULT_TEMPERATURE,
-            top_p: local.top_p ?? DEFAULT_TOP_P,
-            top_k: local.top_k ?? DEFAULT_TOP_K,
-            repeat_penalty: local.repeat_penalty ?? DEFAULT_REPEAT_PENALTY,
-            max_tokens: local.max_tokens ?? DEFAULT_MAX_TOKENS,
-            flash_attn: local.flash_attn ?? null,
-            last_error: null,
-          },
-        }));
+        const ngl = nGpuLayers ?? local.n_gpu_layers ?? DEFAULT_N_GPU_LAYERS;
+        const hasEndpoint = () =>
+          selectedModelAvailability(m, get().llamaCppStatus)?.kind === "ready";
+        // Keep a qualified endpoint visible while native code verifies its replacement.
+        if (!hasEndpoint())
+          set(() => ({
+            llamaCppStatus: {
+              running: false,
+              state: "starting",
+              // Not carried over from the model being replaced (ui-rebuild UR10.1):
+              // the supervisor allocates a port per resident model, so the outgoing
+              // model's endpoint names a port the incoming one will never bind, and
+              // anything resolving `base_url` in this window — `active-model-context`
+              // does, with no state check — would send its request there. Desktop_Core
+              // publishes the real port on the `starting` event a moment later.
+              host: null,
+              port: null,
+              base_url: null,
+              loaded_model_id: local.id,
+              loaded_model_path: local.path,
+              n_gpu_layers: null,
+              n_ctx: local.n_ctx ?? null,
+              n_threads: local.n_threads ?? null,
+              n_batch: local.n_batch ?? null,
+              temperature: local.temperature ?? DEFAULT_TEMPERATURE,
+              top_p: local.top_p ?? DEFAULT_TOP_P,
+              top_k: local.top_k ?? DEFAULT_TOP_K,
+              repeat_penalty: local.repeat_penalty ?? DEFAULT_REPEAT_PENALTY,
+              max_tokens: local.max_tokens ?? DEFAULT_MAX_TOKENS,
+              flash_attn: local.flash_attn ?? null,
+              last_error: null,
+            },
+          }));
         void llamacppLoad(
           local.id,
           local.path,
@@ -3942,6 +3967,17 @@ export const useApp = create<AppState>((set, get) => ({
           // R3.10 — forward the per-model Readiness_Deadline override so the
           // Desktop_Shell waits the configured window for this model to load.
           readinessDeadlineSecs(local),
+          // Which cards to offload to. Absent means every device llama.cpp
+          // finds, which is wrong on a machine with an iGPU beside a dGPU.
+          local.devices,
+          // Keep the KV cache on the card. Absent means llama.cpp's default of on.
+          local.kv_offload,
+          // MoE experts to system RAM, first N layers. Absent/0 = every expert on the card.
+          local.n_cpu_moe,
+          // Cheapest context available: q8_0 halves the KV cache. Absent = f16.
+          local.kv_cache_type,
+          // The model's own chat template. Absent = on, unlike llama.cpp.
+          local.jinja,
         )
           .then((status) => {
             if (request === llamaLoadRequest) set({ llamaCppStatus: status });
@@ -3949,6 +3985,10 @@ export const useApp = create<AppState>((set, get) => ({
           .catch((err: unknown) => {
             if (request !== llamaLoadRequest) return;
             const msg = err instanceof Error ? err.message : String(err);
+            if (hasEndpoint()) {
+              toast.error("Model reload failed", { description: msg });
+              return;
+            }
             set(() => ({
               llamaCppStatus: {
                 running: false,
@@ -3979,25 +4019,20 @@ export const useApp = create<AppState>((set, get) => ({
   },
   disconnectLocalModel: async () => {
     llamaLoadRequest += 1;
-    const status = await llamacppUnload();
-    if (status) {
-      set({ llamaCppStatus: status });
-      return;
+    try {
+      set({ llamaCppStatus: await llamacppUnload() });
+    } catch (cause) {
+      /* A failed unload used to be indistinguishable from a successful one: the bridge answered `null`
+       * and this branch invented a `stopped` status, so the UI reported the model gone while
+       * `llama-server` kept its VRAM. The status now carries the reason instead, and `running` stays
+       * true, because it is. */
+      const message = cause instanceof Error ? cause.message : String(cause);
+      set((s) => {
+        if (!s.llamaCppStatus) return {};
+        return { llamaCppStatus: { ...s.llamaCppStatus, last_error: message } };
+      });
+      throw cause;
     }
-    set((s) => {
-      if (!s.llamaCppStatus) return {};
-      return {
-        llamaCppStatus: {
-          ...s.llamaCppStatus,
-          running: false,
-          state: "stopped",
-          base_url: null,
-          loaded_model_id: null,
-          loaded_model_path: null,
-          last_error: null,
-        },
-      };
-    });
   },
   initLlamaCppStatus: async () => {
     if (!isTauri()) return;
@@ -4415,12 +4450,12 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
 
-  setServerState: (server, state) =>
+  setServerState: (server, state, detail) =>
     set((s) => {
       // A fresh Map (reference change) so selectors re-render; written
       // synchronously with no timer/debounce (R5.7).
       const next = new Map(s.serverStates);
-      next.set(server, state);
+      next.set(server, { state, detail });
       return { serverStates: next };
     }),
   removeServer: (server) =>
@@ -5064,7 +5099,7 @@ async function ensureBackendSession(
     // Fail loudly rather than scoping a backend session to a scratch path the
     // user never chose. Callers surface this sentence in the chat / inline-edit
     // error slot.
-    throw new Error("Open a project folder before starting a session.");
+    throw new Error("Open a workspace folder before starting a session.");
   }
   const { provider, model } = get().selectedModel;
   const session = await client.createSession({
@@ -5125,7 +5160,7 @@ async function resolveProviderCreds(state: AppState): Promise<ProviderCreds> {
   }
   const cfg = getProvider(providerId);
   if (!cfg) return { provider: providerId, hasKey: false, baseUrl: null };
-  const hasKey = await secureStore.has(`provider.${providerId}.api_key`);
+  const hasKey = await providerHasKey(providerId, cfg.baseUrl);
   return { provider: providerId, hasKey, baseUrl: cfg.baseUrl };
 }
 

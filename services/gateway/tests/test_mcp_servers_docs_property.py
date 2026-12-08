@@ -8,12 +8,23 @@ from __future__ import annotations
 import re
 from typing import Any
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from mcp_servers import docs as docs_module
 from mcp_servers.docs import fetch_docs, search_npm, search_pypi
+from zocai_gateway.net_guard import UrlCheck
 
 _TAG_RE = re.compile(r"<[^>]+>")
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: Any) -> None:
+    monkeypatch.setattr(
+        docs_module,
+        "check_url",
+        lambda *_args, **_kwargs: UrlCheck(allowed=True, resolved=("8.8.8.8",)),
+    )
 
 
 class _FakeResponse:
@@ -57,7 +68,7 @@ _page = st.text(
 def test_fetch_docs_removes_html_markup(page: str) -> None:
     """Validates: Requirements 15.2."""
     client = _FakeClient(text=page)
-    result = fetch_docs("https://docs.example/page", client)
+    result = fetch_docs("https://docs.python.org/page", client)
 
     assert result["isError"] is False
     cleaned = result["text"]
@@ -130,7 +141,7 @@ def test_fetch_docs_passthrough_when_regex_step_raises(monkeypatch: Any) -> None
         raise RuntimeError("catastrophic backtracking")
 
     monkeypatch.setattr(docs_module, "_strip_html", boom)
-    result = fetch_docs("https://x/y", _FakeClient(text=raw))
+    result = fetch_docs("https://docs.python.org/y", _FakeClient(text=raw))
 
     assert result["isError"] is False
     assert result["text"] == raw  # R15.3: raw page text returned unchanged

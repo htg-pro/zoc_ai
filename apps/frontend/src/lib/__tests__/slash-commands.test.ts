@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  SLASH_COMMANDS,
-  matchSlash,
-  resolveSlashCommand,
-} from "../slash-commands";
+import { SLASH_COMMANDS, matchSlash, resolveSlashCommand } from "../slash-commands";
 
 function command(name: (typeof SLASH_COMMANDS)[number]["name"]) {
   return SLASH_COMMANDS.find((item) => item.name === name)!;

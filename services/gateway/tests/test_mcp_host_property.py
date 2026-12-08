@@ -411,7 +411,12 @@ def test_candidate_test_isolation() -> None:
         created.append(candidate)
         return candidate
 
-    host = MCPHost(default_config=tuple(defs), registry=reg, session_factory=factory)
+    host = MCPHost(
+        default_config=tuple(defs),
+        registry=reg,
+        session_factory=factory,
+        workspace_trusted=lambda: True,
+    )
     asyncio.run(host.load())
     before_servers = host.servers()
     before_tools = {r.namespaced_name for r in reg.list()}

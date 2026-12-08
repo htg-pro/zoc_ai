@@ -13,7 +13,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { WorkspaceClient } from "../workspace-client.ts";
+import { taskCommandRunner, WorkspaceClient } from "../workspace-client.ts";
 import { discoverRulesVia, type RulesDiscoveryClient } from "../../agent/system-instructions.ts";
 
 function clientWith(fetchImpl: typeof fetch): WorkspaceClient {
@@ -31,6 +31,184 @@ function json(body: unknown, status = 200): Response {
     headers: { "content-type": "application/json" },
   });
 }
+
+it("makes a bounded, authenticated readiness query to the desktop bridge", async () => {
+  const fetchImpl = vi.fn(async () => json({ resident_models: [] }));
+  const client = clientWith(fetchImpl);
+  await expect(client.readyLocalModels()).resolves.toEqual({
+    ok: true,
+    value: { resident_models: [] },
+  });
+  expect(fetchImpl).toHaveBeenCalledWith(
+    "http://127.0.0.1:9/bridge/models/ready",
+    expect.objectContaining({
+      method: "POST",
+      body: "{}",
+      headers: expect.objectContaining({ authorization: "Bearer token-0123456789" }),
+      signal: expect.any(AbortSignal),
+    }),
+  );
+  const cancelled = new AbortController();
+  cancelled.abort();
+  await expect(client.readyLocalModels(cancelled.signal)).resolves.toMatchObject({
+    ok: false,
+    code: "run_cancelled",
+  });
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+});
+
+it("serializes bounded commands and never sends another command after kernel refusal", async () => {
+  const blocked = {
+    ok: false,
+    code: "task_command_resource_limit",
+    message: "The command reached the task's memory limit.",
+  };
+  let finish!: (response: Response) => void;
+  const fetchImpl = vi.fn(
+    (_url: string, _init?: RequestInit) =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const budget = { taskId: "task-1", limits: { cpuPercent: 50, memoryMiB: 128, maxProcesses: 16 } };
+  const controller = new AbortController();
+  const run = taskCommandRunner(
+    clientWith(fetchImpl as typeof fetch),
+    budget,
+    "/repo",
+    controller.signal,
+  );
+  const first = run({ command: "make", runId: "run-1" });
+  const next = run({ command: "pytest", runId: "run-1" });
+  await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+  expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toMatchObject({
+    command: "make",
+    run_id: "run-1",
+    require_isolation: true,
+    expected_workspace_root: "/repo",
+    task_resources: budget,
+  });
+  finish(json(blocked, 409));
+  await expect(first).resolves.toMatchObject(blocked);
+  await expect(next).resolves.toMatchObject(blocked);
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+  controller.abort();
+  await expect(run({ command: "make" })).rejects.toMatchObject({ name: "AbortError" });
+});
+
+it("discovers due schedules using the scoped paginated Workspace Services route", async () => {
+  const first = "00000000-0000-0000-0000-000000000001";
+  const next = "00000000-0000-0000-0000-000000000002";
+  const fetchImpl = vi.fn(async (_url: string, _init?: RequestInit) =>
+    json({ sessions: [next], next }),
+  );
+  const client = clientWith(fetchImpl as typeof fetch);
+  const signal = new AbortController().signal;
+  await expect(client.dueTaskSessions("/a b", first, signal)).resolves.toMatchObject({
+    ok: true,
+    value: { sessions: [next], next },
+  });
+  expect(fetchImpl).toHaveBeenCalledWith(
+    `http://127.0.0.1:9/v1/tasks/due-sessions?expectedWorkspaceRoot=%2Fa+b&after=${first}`,
+    expect.objectContaining({ method: "GET", signal }),
+  );
+  fetchImpl.mockResolvedValueOnce(json({ sessions: [first], next: first }));
+  await expect(client.dueTaskSessions("/a b", first, signal)).resolves.toMatchObject({ ok: false });
+  fetchImpl.mockResolvedValueOnce(
+    json({ detail: { code: "task_scope_mismatch", message: "The workspace changed." } }, 409),
+  );
+  await expect(client.dueTaskSessions("/a b", null, signal)).resolves.toEqual({
+    ok: false,
+    code: "task_scope_mismatch",
+    message: "The workspace changed.",
+    retryable: false,
+  });
+});
+
+it("captures a retained workspace and restores it under a fresh native run identity", async () => {
+  const workspace = {
+    ownerRunId: "old",
+    root: "/workspace/.zoc/worktrees/old",
+    branch: "zoc/run/old",
+    base: "a".repeat(40),
+    device: "1",
+    inode: "2",
+    commonGitDir: "/workspace/.git",
+    headCommit: "a".repeat(40),
+  };
+  const fetchImpl = vi.fn(async (url: string, _init?: RequestInit) =>
+    json(
+      url.endsWith("capture-isolation")
+        ? workspace
+        : { isolated: true, runId: "new", root: workspace.root, workspace },
+    ),
+  );
+  const client = clientWith(fetchImpl as typeof fetch);
+  await client.captureIsolation("old", "/workspace", workspace);
+  await client.restoreIsolation({
+    runId: "new",
+    ownerRunId: "old",
+    previousRunId: "previous",
+    checkpointRunId: "source",
+    readOnly: false,
+    expectedWorkspaceRoot: "/workspace",
+    expectedWorkspace: workspace,
+  });
+  expect(JSON.parse(fetchImpl.mock.calls[0]![1]!.body as string)).toEqual({
+    run_id: "old",
+    expected_workspace_root: "/workspace",
+    expected_workspace: workspace,
+  });
+  expect(JSON.parse(fetchImpl.mock.calls[1]![1]!.body as string)).toEqual({
+    run_id: "new",
+    owner_run_id: "old",
+    previous_run_id: "previous",
+    checkpoint_run_id: "source",
+    read_only: false,
+    expected_workspace_root: "/workspace",
+    expected_workspace: workspace,
+  });
+  await client.isolateRun("first", "/workspace");
+  expect(JSON.parse(fetchImpl.mock.calls[2]![1]!.body as string)).toEqual({
+    run_id: "first",
+    expected_workspace_root: "/workspace",
+  });
+});
+
+describe("command cancellation", () => {
+  it("aborts the native HTTP request and reports cancellation as terminal", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(
+      (_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Stopped", "AbortError")),
+            { once: true },
+          );
+        }),
+    );
+    const pending = clientWith(fetchImpl as typeof fetch).runCommand({
+      command: "sleep",
+      args: ["20"],
+      signal: controller.signal,
+    });
+    expect(fetchImpl.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    controller.abort();
+    expect(await pending).toMatchObject({ ok: false, code: "run_cancelled", retryable: false });
+  });
+
+  it("does not start a command after its run was stopped", async () => {
+    const fetchImpl = vi.fn(async () => json({}));
+    const signal = AbortSignal.abort();
+    const result = await clientWith(fetchImpl as typeof fetch).runCommand({
+      command: "touch",
+      signal,
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, code: "run_cancelled", retryable: false });
+  });
+});
 
 describe("WorkspaceClient.discoverRules", () => {
   it("GETs the session rules route with no body", async () => {

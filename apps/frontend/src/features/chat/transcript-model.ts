@@ -62,7 +62,9 @@ import type {
   PermissionRequestPart,
   PlanPart,
   RunLifecyclePart,
+  RunActivityPart,
   SourcePart,
+  SteeringPart,
   UsagePart,
 } from "@zoc-studio/shared-types";
 
@@ -79,6 +81,13 @@ interface AttributedRow {
 }
 
 export type TranscriptRow = (
+  | { readonly kind: "steering"; readonly id: string; readonly steering: SteeringPart }
+  | {
+      readonly kind: "activity";
+      readonly id: string;
+      readonly progress: RunActivityPart["progress"];
+      readonly terminal: boolean;
+    }
   | {
       readonly kind: "user";
       readonly id: string;
@@ -128,7 +137,12 @@ export type TranscriptRow = (
        */
       readonly diffs: readonly DiffPart[];
     }
-  | { readonly kind: "diff"; readonly id: string; readonly diff: DiffPart }
+  | {
+      readonly kind: "diff";
+      readonly id: string;
+      readonly diff: DiffPart;
+      readonly diffs?: readonly DiffPart[];
+    }
   | {
       readonly kind: "permission";
       readonly id: string;
@@ -583,6 +597,13 @@ export function rowsOfMessage(
         return;
       case "data-zoc-source":
         push(attributed({ kind: "sources", id, source: part.data }));
+        return;
+      case "data-zoc-steering":
+        push(attributed({ kind: "steering", id, steering: part.data }));
+        return;
+      case "data-zoc-activity":
+        if (part.data?.progress)
+          push(attributed({ kind: "activity", id, progress: part.data.progress, terminal }));
         return;
 
       case "data-zoc-run":

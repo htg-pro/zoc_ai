@@ -39,10 +39,12 @@
  */
 
 import type { ChatTransport, UIMessageChunk } from "ai";
-import type { ConversationMode, RunLifecyclePart } from "@zoc-studio/shared-types";
+import type { ConversationMode, RunLifecyclePart, RuntimeRunOptions } from "@zoc-studio/shared-types";
 
 import type { ZocUIMessage } from "./ui-message";
 import { wireProviderId } from "@/lib/providers";
+import { getTrustConfig } from "@/lib/trust";
+import { hooksForRun } from "@/lib/hooks-config";
 
 /** R16.3's ceiling: at most five re-attach attempts. */
 export const MAX_REATTACH_ATTEMPTS = 5;
@@ -102,6 +104,13 @@ export interface SubmissionContext {
   readonly permissionMode: "ask" | "auto" | "deny";
   readonly modelRef: ModelRef;
   readonly mentions: readonly MentionRef[];
+  readonly workspaceRoot?: string | null;
+  readonly workspaceGeneration?: string;
+  readonly idempotencyKey?: string;
+  readonly knowledge?: RuntimeRunOptions["knowledge"];
+  readonly contextManifest?: RuntimeRunOptions["contextManifest"];
+  readonly sampling?: { temperature?: number; topP?: number; topK?: number; repeatPenalty?: number; maxTokens?: number };
+  readonly reasoningEffort?: "low" | "medium" | "high";
   readonly attachments?: readonly RunAttachmentRef[];
   /** Per-source inclusion for the next Run. Missing paths default to enabled (R30.3). */
   readonly rulesSelection?: Readonly<Record<string, boolean>>;
@@ -134,6 +143,8 @@ export interface ActiveRun {
 }
 
 export interface ZocTransportOptions {
+  /** Commit the SSE sequence into the assembled message after each source chunk. */
+  readonly sequenceMetadata?: boolean;
   readonly endpoint: (signal?: AbortSignal) => Promise<RuntimeEndpoint>;
   readonly submission: () => SubmissionContext;
   /**
@@ -225,18 +236,26 @@ interface Frame {
  */
 function parseFrame(raw: string): Frame | null {
   let seq: number | null = null;
-  let data: string | null = null;
-  for (const line of raw.split("\n")) {
+  const dataLines: string[] = [];
+  for (const line of raw.split(/\r?\n/u)) {
     if (line.startsWith("id:")) {
       const parsed = Number(line.slice(3).trim());
       if (Number.isInteger(parsed)) seq = parsed;
     } else if (line.startsWith("data:")) {
-      data = line.slice(5).trim();
+      dataLines.push(line.slice(5).replace(/^ /u, ""));
     }
   }
-  if (data === null || data.length === 0) return null;
+  if (dataLines.length === 0) return null;
   try {
-    return { seq, chunk: JSON.parse(data) as UIMessageChunk };
+    const chunk: unknown = JSON.parse(dataLines.join("\n"));
+    if (
+      typeof chunk !== "object" ||
+      chunk === null ||
+      typeof (chunk as { type?: unknown }).type !== "string"
+    ) {
+      return null;
+    }
+    return { seq, chunk: chunk as UIMessageChunk };
   } catch {
     return null;
   }
@@ -287,6 +306,7 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
   }): Promise<ReadableStream<UIMessageChunk>> {
     const endpoint = await this.options.endpoint(opts.abortSignal);
     const submission = this.options.submission();
+    const hooks = hooksForRun();
 
     // Built key by key from a fixed set, which is where R7.8 is enforced rather than
     // intended: there is no spread of caller-supplied options into this object, so no
@@ -295,6 +315,13 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
       // `chatId` is `useChat`'s vocabulary; Zoc names it `sessionId` everywhere (R35.5).
       sessionId: opts.chatId,
       ...(opts.messageId === undefined ? {} : { userMessageId: opts.messageId }),
+      ...(submission.idempotencyKey === undefined ? {} : { idempotencyKey: submission.idempotencyKey }),
+      ...(submission.workspaceRoot === undefined ? {} : { workspaceRoot: submission.workspaceRoot }),
+      ...(submission.workspaceGeneration === undefined ? {} : { workspaceGeneration: submission.workspaceGeneration }),
+      ...(submission.sampling === undefined ? {} : { sampling: submission.sampling }),
+      ...(submission.reasoningEffort === undefined ? {} : { reasoningEffort: submission.reasoningEffort }),
+      ...(submission.knowledge === undefined ? {} : { knowledge: submission.knowledge }),
+      ...(submission.contextManifest === undefined ? {} : { contextManifest: submission.contextManifest }),
       prompt: lastUserText(opts.messages),
       mentions: submission.mentions.map((mention) => ({
         kind: mention.kind,
@@ -321,6 +348,19 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
         : { rulesSelection: submission.rulesSelection }),
       mode: submission.mode,
       permissionMode: submission.permissionMode,
+      // Settings → Permissions, carried to the process that actually gates tool calls.
+      //
+      // Read at submit time rather than held on the transport, for the reason `SubmissionContext`
+      // gives about the other five: the user may change trust or add an allowlist entry between turns,
+      // and a policy captured once per Session would pin the first turn's answer forever.
+      //
+      // The runtime treats an absent field as `DEFAULT_PERMISSION_CONFIG`, so nothing here has to
+      // decide a default — the page is the source of truth and this is only the wire.
+      policy: getTrustConfig(submission.workspaceRoot ?? null),
+      // Settings → Hooks, read at submit time for the same reason `policy` is: a hook added between
+      // turns applies to the next one. Omitted when there are none, because the runtime defaults the
+      // field to empty and an empty array on the wire says nothing the absence does not.
+      ...(hooks.length === 0 ? {} : { hooks }),
       // Omitted when it is off, because the runtime's schema already defaults it to false and a
       // `false` on the wire would claim the surface asked about isolation when it never did.
       ...(submission.isolation === true ? { isolation: true } : {}),
@@ -385,15 +425,12 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
    * place to render an error — the Run's own terminal row is.
    */
   async cancel(runId: string): Promise<void> {
-    try {
       const endpoint = await this.options.endpoint();
-      await this.fetchImpl(`${endpoint.baseUrl}/v1/runs/${encodeURIComponent(runId)}/cancel`, {
+      const response = await this.fetchImpl(`${endpoint.baseUrl}/v1/runs/${encodeURIComponent(runId)}/cancel`, {
         method: "POST",
         headers: authHeaders(endpoint),
       });
-    } catch {
-      /* the Run's terminal row is the report, not this call */
-    }
+      if (!response.ok) throw await runtimeError(response);
   }
 
   /**
@@ -479,6 +516,10 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
   ): ReadableStream<UIMessageChunk> {
     let lastRenderedSeq = fromSeq;
     let settled = false;
+    let disposed = false;
+    // Disposing a reader closes only its connection. Execution cancellation still goes through
+    // `cancel(runId)`, so a Session switch cannot abandon a run on the server.
+    const connection = new AbortController();
     // Bound rather than aliased through `this`: the `start` callback below is invoked by
     // the stream, so it needs the two methods it calls captured explicitly.
     const pump = this.pump.bind(this);
@@ -489,15 +530,17 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
     return new ReadableStream<UIMessageChunk>({
       async start(controller) {
         for (let attempt = 0; attempt <= MAX_REATTACH_ATTEMPTS; attempt += 1) {
+          if (disposed) return;
           if (attempt > 0) {
             const base = REATTACH_BASE_DELAYS_MS[attempt - 1] ?? 0;
             // Full jitter: `random(0, base)`, not `base`.
             await sleep(Math.floor(random() * base));
           }
+          if (disposed) return;
 
           let outcome: "done" | "gap" | "dropped" | "unrecoverable";
           try {
-            outcome = await pump(streamUrl, lastRenderedSeq, {
+            outcome = await pump(streamUrl, lastRenderedSeq, connection.signal, {
               emit: (chunk) => controller.enqueue(chunk),
               advance: (seq) => {
                 lastRenderedSeq = seq;
@@ -511,6 +554,7 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
             // A thrown fetch is a dropped socket, which is exactly what the budget is for.
             outcome = "dropped";
           }
+          if (disposed) return;
 
           if (outcome === "done" || settled) {
             controller.close();
@@ -525,6 +569,10 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
         controller.enqueue(interruptedChunk(runId, `msg_${runId}`, lastRenderedSeq + 1));
         controller.close();
       },
+      cancel() {
+        disposed = true;
+        connection.abort();
+      },
     });
   }
 
@@ -537,6 +585,7 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
   private async pump(
     streamUrl: string,
     fromSeq: number,
+    signal: AbortSignal,
     sink: {
       emit: (chunk: UIMessageChunk) => void;
       advance: (seq: number) => void;
@@ -546,7 +595,7 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
     const endpoint = await this.options.endpoint();
     const response = await this.fetchImpl(
       `${endpoint.baseUrl}${streamUrl}?fromSeq=${String(fromSeq)}`,
-      { headers: { accept: "text/event-stream", ...authHeaders(endpoint) } },
+      { signal, headers: { accept: "text/event-stream", ...authHeaders(endpoint) } },
     );
 
     // 409 `resume_window_expired` and 404 `run_not_found` are both "this gap can never be
@@ -564,45 +613,61 @@ export class ZocChatTransport implements ChatTransport<ZocUIMessage> {
     const decoder = new TextDecoder();
     let buffered = "";
     let expected = fromSeq;
+    const cancelReader = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal.addEventListener("abort", cancelReader, { once: true });
+    if (signal.aborted) cancelReader();
 
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffered += decoder.decode(value, { stream: true });
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffered += decoder.decode(value, { stream: true });
 
-      // Frames are separated by a blank line; an incomplete tail stays buffered.
-      let boundary = buffered.indexOf("\n\n");
-      while (boundary !== -1) {
-        const raw = buffered.slice(0, boundary);
-        buffered = buffered.slice(boundary + 2);
-        boundary = buffered.indexOf("\n\n");
+        // Frames are separated by a blank line; an incomplete tail stays buffered.
+        let boundary = /\r\n\r\n|\n\n/u.exec(buffered);
+        while (boundary !== null) {
+          const raw = buffered.slice(0, boundary.index);
+          buffered = buffered.slice(boundary.index + boundary[0].length);
+          boundary = /\r\n\r\n|\n\n/u.exec(buffered);
 
-        const frame = parseFrame(raw);
-        if (frame === null) continue;
+          const frame = parseFrame(raw);
+          if (frame === null) continue;
 
-        if (frame.seq === null) {
+          if (frame.seq === null) {
+            sink.emit(frame.chunk);
+            if (isTerminalLifecycle(frame.chunk)) {
+              sink.terminal();
+              return "done";
+            }
+            continue;
+          }
+          if (frame.seq <= expected) continue;
+          if (frame.seq > expected + 1) {
+            await reader.cancel().catch(() => undefined);
+            return "gap";
+          }
+
+          expected = frame.seq;
           sink.emit(frame.chunk);
-          continue;
-        }
-        if (frame.seq <= expected) continue;
-        if (frame.seq > expected + 1) {
-          await reader.cancel().catch(() => undefined);
-          return "gap";
-        }
-
-        expected = frame.seq;
-        sink.emit(frame.chunk);
-        sink.advance(frame.seq);
-        if (isTerminalLifecycle(frame.chunk)) {
-          sink.terminal();
-          await reader.cancel().catch(() => undefined);
-          return "done";
+          if (this.options.sequenceMetadata) sink.emit({ type: "message-metadata", messageMetadata: { lastSeq: frame.seq } });
+          sink.advance(frame.seq);
+          if (isTerminalLifecycle(frame.chunk)) {
+            sink.terminal();
+            await reader.cancel().catch(() => undefined);
+            return "done";
+          }
         }
       }
-    }
 
-    // The socket closed with no terminal part. Recoverable: the Run may still be running.
-    return "dropped";
+      // The socket closed with no terminal part. Recoverable: the Run may still be running.
+      return "dropped";
+    } finally {
+      signal.removeEventListener("abort", cancelReader);
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
   }
 }
 

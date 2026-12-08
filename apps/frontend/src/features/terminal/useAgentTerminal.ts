@@ -1,5 +1,6 @@
 /**
  * useAgentTerminal (Part 6.3) — the thin React glue between the verified
+ * Feature: zoc-agent-chat-rebuild.
  * {@link reduceAgentTerminal} core and the live xterm panes.
  *
  * It folds the gateway's cumulative `CommandEvent` frames into the pure model
@@ -24,6 +25,7 @@ import {
   type AgentTerminalState,
   type CommandBookkeeping,
 } from "./agent-terminal";
+import type { CommandReceipt } from "./command-receipts";
 
 export interface UseAgentTerminalOptions {
   /** Cumulative, append-only command frames from the agent stream. */
@@ -36,6 +38,10 @@ export interface UseAgentTerminalOptions {
   onFocusChange?: (paneId: string) => void;
   /** Injectable xterm writer (defaults to the terminal manager); eases testing. */
   writeToPane?: (sessionId: string, data: string) => void;
+  canonicalReceipts?: readonly CommandReceipt[];
+  feedIdentity?: string;
+  enabled?: boolean;
+  workspaceRoot?: string | null;
 }
 
 export interface UseAgentTerminalResult {
@@ -64,7 +70,7 @@ export function useAgentTerminal(options: UseAgentTerminalOptions): UseAgentTerm
     focusedPaneId,
     sessionIdOf,
     onFocusChange,
-    writeToPane = writeToTerminal,
+    writeToPane = (id, data) => writeToTerminal(id, data, options.workspaceRoot),
   } = options;
 
   const [state, dispatch] = useReducer(
@@ -82,13 +88,21 @@ export function useAgentTerminal(options: UseAgentTerminalOptions): UseAgentTerm
   const writeRef = useRef(writeToPane);
   writeRef.current = writeToPane;
 
-  const processedSeqRef = useRef<Set<number>>(new Set());
+  const processedSeqRef = useRef<Set<string>>(new Set());
+  const receiptKeysRef = useRef(new Set<string>());
   const bookRef = useRef<CommandBookkeeping>({
     started: new Set<string>(),
     ended: new Set<string>(),
   });
   const agentPaneRef = useRef<string | null>(null);
   const feedRunRef = useRef<string | null>(null);
+  useEffect(() => {
+    processedSeqRef.current.clear();
+    receiptKeysRef.current.clear();
+    bookRef.current = { started: new Set<string>(), ended: new Set<string>() };
+    agentPaneRef.current = null;
+    feedRunRef.current = null;
+  }, [options.feedIdentity]);
 
   // Mirror the store's focus into the model.
   useEffect(() => {
@@ -99,9 +113,10 @@ export function useAgentTerminal(options: UseAgentTerminalOptions): UseAgentTerm
 
   // Fold only the newly-arrived cumulative CommandEvent frames.
   useEffect(() => {
+    if (options.enabled === false || focusRef.current === null) return;
     const firstRunId = commandEvents[0]?.runId ?? null;
     if (firstRunId !== feedRunRef.current) {
-      processedSeqRef.current = new Set<number>();
+      processedSeqRef.current = new Set<string>();
       bookRef.current = { started: new Set<string>(), ended: new Set<string>() };
       agentPaneRef.current = null;
     }
@@ -113,8 +128,9 @@ export function useAgentTerminal(options: UseAgentTerminalOptions): UseAgentTerm
       if (sessionId !== null) writeRef.current(sessionId, renderSegment(event));
     };
     for (const commandEvent of commandEvents) {
-      if (processedSeqRef.current.has(commandEvent.seq)) continue;
-      processedSeqRef.current.add(commandEvent.seq);
+      const key = `${commandEvent.runId}:${String(commandEvent.seq)}`;
+      if (processedSeqRef.current.has(key)) continue;
+      processedSeqRef.current.add(key);
       const derived = deriveEventsFromCommand(commandEvent, bookRef.current);
       bookRef.current = derived.book;
       for (const event of derived.events) {
@@ -124,14 +140,29 @@ export function useAgentTerminal(options: UseAgentTerminalOptions): UseAgentTerm
         dispatch(event);
       }
     }
-  }, [commandEvents]);
+  }, [commandEvents, options.enabled, options.feedIdentity]);
+
+  useEffect(() => {
+    if (options.enabled === false || focusedPaneId === null) return;
+    const session = sessionIdOfRef.current(focusedPaneId);
+    if (session === null) return;
+    for (const receipt of options.canonicalReceipts ?? []) {
+      if (receiptKeysRef.current.has(receipt.id)) continue;
+      writeRef.current(session, receipt.text);
+      receiptKeysRef.current.add(receipt.id);
+    }
+  }, [options.canonicalReceipts, options.enabled, options.feedIdentity, focusedPaneId]);
 
   // Follow-agent: propagate the model's effective focus back to the store.
   useEffect(() => {
-    if (state.focusedPaneId !== null && state.focusedPaneId !== focusedPaneId) {
+    if (
+      state.followAgent &&
+      state.focusedPaneId !== null &&
+      state.focusedPaneId !== focusedPaneId
+    ) {
       onFocusChange?.(state.focusedPaneId);
     }
-  }, [state.focusedPaneId, focusedPaneId, onFocusChange]);
+  }, [state.followAgent, state.focusedPaneId, focusedPaneId, onFocusChange]);
 
   const setFollowAgent = useCallback(
     (value: boolean) => dispatch({ kind: "set-follow-agent", value }),

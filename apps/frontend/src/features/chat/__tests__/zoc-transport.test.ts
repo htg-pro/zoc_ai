@@ -170,7 +170,7 @@ async function send(harnessed: Harness): Promise<UIMessageChunk[]> {
 }
 
 describe("the run request (R7.8)", () => {
-  it("sends only the six declared fields", async () => {
+  it("sends only the seven declared fields", async () => {
     const harnessed = harness({
       streamResponses: [() => sse([frame(1, lifecycle(1, "completed"))])],
       submissionContext: submission({
@@ -189,12 +189,26 @@ describe("the run request (R7.8)", () => {
       "mode",
       "modelRef",
       "permissionMode",
+      // Settings → Permissions, carried to the process that gates tool calls. Until it was sent, the
+      // page governed only the in-process `checkAction` surfaces and not the agent's own gate.
+      "policy",
       "prompt",
       "sessionId",
     ]);
     expect(body.sessionId).toBe("s1");
     expect(body.prompt).toBe("explain this file");
     expect(body.mode).toBe("plan");
+    // The policy is the workspace's own, not a default this transport invented. The runtime reads an
+    // absent field as `DEFAULT_PERMISSION_CONFIG`, so sending a wrong shape here would be worse than
+    // sending nothing — it would look configured while gating the wrong things.
+    expect(body.policy).toMatchObject({
+      trust: expect.any(String),
+      runMode: expect.any(String),
+      commandAllowlist: expect.any(Array),
+      protectDeletions: expect.any(Boolean),
+      protectDotfiles: expect.any(Boolean),
+      protectExternal: expect.any(Boolean),
+    });
     expect(body.permissionMode).toBe("auto");
     expect(body.mentions).toEqual([{ kind: "file", ref: "src/a.ts", label: "a.ts" }]);
   });
@@ -218,6 +232,7 @@ describe("the run request (R7.8)", () => {
       "mode",
       "modelRef",
       "permissionMode",
+      "policy",
       "prompt",
       "sessionId",
     ]);
@@ -355,6 +370,34 @@ describe("the sequence contract (R7.7, R16.4)", () => {
       ],
     });
     expect(await send(harnessed)).toHaveLength(2);
+  });
+
+  it("decodes CRLF frames and multiline data across arbitrary network chunks", async () => {
+    const raw =
+      'id: 1\r\ndata: {"type":"text-delta",\r\ndata: "id":"text-1","delta":"hello"}\r\n\r\n' +
+      frame(2, lifecycle(2, "completed")).replaceAll("\n", "\r\n");
+    const harnessed = harness({
+      streamResponses: [() => sse([...raw])],
+    });
+
+    const chunks = await send(harnessed);
+
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]).toMatchObject({ type: "text-delta", delta: "hello" });
+    expect((chunks[1] as { data?: RunLifecyclePart }).data?.state).toBe("completed");
+    expect(harnessed.calls.filter((call) => call.url.includes("/stream"))).toHaveLength(1);
+  });
+
+  it("honors an unsequenced terminal lifecycle without adding an interrupted row", async () => {
+    const harnessed = harness({
+      streamResponses: [() => sse([`data: ${JSON.stringify(lifecycle(1, "completed"))}\n\n`])],
+    });
+
+    const chunks = await send(harnessed);
+
+    expect(chunks).toHaveLength(1);
+    expect((chunks[0] as { data?: RunLifecyclePart }).data?.state).toBe("completed");
+    expect(harnessed.calls.filter((call) => call.url.includes("/stream"))).toHaveLength(1);
   });
 
   it("re-attaches on a gap rather than rendering out of order", async () => {
@@ -539,7 +582,7 @@ describe("cancel (R16.1)", () => {
     expect(harnessed.calls[0]?.init?.method).toBe("POST");
   });
 
-  it("swallows a failed cancel, because the Run's own row is the report", async () => {
+  it("reports failed cancellation so the control can be retried", async () => {
     const options: ZocTransportOptions = {
       endpoint: async () => ({ baseUrl: BASE, token: TOKEN }),
       submission,
@@ -547,7 +590,41 @@ describe("cancel (R16.1)", () => {
         throw new Error("socket closed");
       }) as unknown as typeof fetch,
     };
-    await expect(new ZocChatTransport(options).cancel("run_1")).resolves.toBeUndefined();
+    await expect(new ZocChatTransport(options).cancel("run_1")).rejects.toThrow("socket closed");
+  });
+
+  it("releases the socket when a transcript reader is disposed without cancelling the run", async () => {
+    const socketCancelled = vi.fn();
+    let socketSignal: AbortSignal | null | undefined;
+    const socket = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frame(1, lifecycle(1, "running"))));
+      },
+      cancel: socketCancelled,
+    });
+    const calls: string[] = [];
+    const transport = new ZocChatTransport({
+      endpoint: async () => ({ baseUrl: BASE, token: TOKEN }),
+      submission,
+      activeRun: () => ({ runId: "run_1", streamUrl: "/v1/runs/run_1/stream", lastRenderedSeq: 0 }),
+      fetchImpl: (async (input, init) => {
+        calls.push(String(input));
+        socketSignal = init?.signal;
+        return new Response(socket);
+      }) as typeof fetch,
+      sleep: async () => undefined,
+    });
+    const stream = await transport.reconnectToStream({ chatId: "s1" });
+    const reader = stream!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(socketCancelled).toHaveBeenCalledTimes(1);
+    expect(socketSignal?.aborted).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toContain("/cancel");
+    expect(socket.locked).toBe(false);
   });
 });
 

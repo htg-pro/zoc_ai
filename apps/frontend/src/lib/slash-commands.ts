@@ -1,11 +1,6 @@
 import { basename } from "./paths";
 
-export type ComposerSlashCommandName =
-  | "explain"
-  | "test"
-  | "fix"
-  | "document"
-  | "refactor";
+export type ComposerSlashCommandName = "explain" | "test" | "fix" | "document" | "refactor";
 
 export type ComposerMode = "ask" | "agent";
 export type SlashCommandTarget = "selection" | "file";
@@ -42,8 +37,7 @@ export function matchSlash(prefix: string): SlashCommand[] {
   const q = prefix.replace(/^\//, "").trim().toLowerCase();
   if (!q) return SLASH_COMMANDS;
   return SLASH_COMMANDS.filter(
-    (command) =>
-      command.name.startsWith(q) || command.summary.toLowerCase().includes(q),
+    (command) => command.name.startsWith(q) || command.summary.toLowerCase().includes(q),
   );
 }
 

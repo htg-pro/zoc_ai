@@ -10,6 +10,13 @@
  * failure isolation are unit-/property-testable with a fake worker — no real
  * Web Worker required.
  */
+import {
+  parsePluginCommand,
+  MAX_PLUGIN_COMMAND_LIFETIME_MS,
+  type PluginCommandInput,
+  type PluginCommandOwner,
+  type PluginCommandResult,
+} from "./plugin-command";
 import type { Decision } from "./permissions-engine";
 
 // ── message protocol ────────────────────────────────────────────────────
@@ -26,6 +33,7 @@ export type WorkerMessage =
   | { type: "ready"; pluginId: string }
   | { type: "register-command"; pluginId: string; commandId: string }
   | ApiRequestMessage
+  | { type: "api-cancel"; reqId: number }
   | { type: "invoke-result"; callId: number; ok: boolean; error?: string }
   | { type: "error"; pluginId: string; message: string };
 
@@ -44,8 +52,13 @@ export interface SandboxWorker {
 
 export interface SandboxDeps {
   workerFactory: (pluginId: string) => SandboxWorker;
-  checkTerminalPermission: (command: string) => Decision;
-  runTerminal: (command: string) => Promise<string>;
+  checkTerminalPermission: (command: PluginCommandInput) => Decision;
+  /** Prompt decisions can reach only an adapter backed by canonical exact approval. */
+  terminalApproval?: "canonical";
+  runTerminal: (
+    command: PluginCommandInput,
+    owner: PluginCommandOwner,
+  ) => Promise<PluginCommandResult>;
   editor: { getText(): string; setText(text: string): void; getSelection(): string };
   storage: {
     get(pluginId: string, key: string): unknown;
@@ -84,16 +97,31 @@ export async function resolveApiRequest(
   message: ApiRequestMessage,
   deps: SandboxDeps,
   owningPluginId = message.pluginId,
+  owner?: PluginCommandOwner,
 ): Promise<ApiResult> {
   const { api, method, args } = message;
   try {
     if (api === "terminal" && method === "run") {
-      const command = asString(args[0]);
+      if (args.length !== 1) throw new Error("terminal.run requires one command object.");
+      const command = parsePluginCommand(args[0]);
       const decision = deps.checkTerminalPermission(command);
-      if (decision.effect !== "allow") {
+      if (
+        decision.effect === "deny" ||
+        (decision.effect === "prompt" && deps.terminalApproval !== "canonical")
+      ) {
         return { ok: false, error: "permission denied" };
       }
-      return { ok: true, value: await deps.runTerminal(command) };
+      return {
+        ok: true,
+        value: await deps.runTerminal(
+          command,
+          owner ?? {
+            pluginId: owningPluginId,
+            invocationId: `${owningPluginId}:${message.reqId}`,
+            signal: new AbortController().signal,
+          },
+        ),
+      };
     }
     if (api === "editor") {
       if (method === "getText") return { ok: true, value: deps.editor.getText() };
@@ -129,7 +157,17 @@ export function createPluginSandbox(deps: SandboxDeps): PluginSandbox {
     number,
     { pluginId: string; timer: ReturnType<typeof setTimeout> }
   >();
+  const pendingApi = new Map<
+    string,
+    Map<
+      number,
+      { controller: AbortController; timer: ReturnType<typeof setTimeout>; terminal: boolean }
+    >
+  >();
+  const requestIds = new Map<string, Set<number>>();
+  const workerEpoch = new Map<string, string>();
   let callSeq = 0;
+  let workerSeq = 0;
 
   const clearLoadTimer = (pluginId: string): void => {
     const timer = loadTimers.get(pluginId);
@@ -141,6 +179,13 @@ export function createPluginSandbox(deps: SandboxDeps): PluginSandbox {
     const worker = workers.get(pluginId);
     workers.delete(pluginId);
     clearLoadTimer(pluginId);
+    for (const pending of pendingApi.get(pluginId)?.values() ?? []) {
+      clearTimeout(pending.timer);
+      pending.controller.abort(new Error("The extension worker stopped."));
+    }
+    pendingApi.delete(pluginId);
+    requestIds.delete(pluginId);
+    workerEpoch.delete(pluginId);
     for (const [callId, pending] of pendingCalls) {
       if (pending.pluginId !== pluginId) continue;
       clearTimeout(pending.timer);
@@ -175,6 +220,7 @@ export function createPluginSandbox(deps: SandboxDeps): PluginSandbox {
     origin: SandboxWorker,
     incoming: WorkerMessage,
   ): void => {
+    if (workers.get(pluginId) !== origin) return;
     if (!incoming || typeof incoming !== "object" || typeof incoming.type !== "string") {
       fail(pluginId, "invalid worker message");
       return;
@@ -204,6 +250,7 @@ export function createPluginSandbox(deps: SandboxDeps): PluginSandbox {
       case "api-request": {
         if (
           !Number.isSafeInteger(incoming.reqId) ||
+          incoming.reqId < 1 ||
           typeof incoming.api !== "string" ||
           typeof incoming.method !== "string" ||
           !Array.isArray(incoming.args)
@@ -211,8 +258,32 @@ export function createPluginSandbox(deps: SandboxDeps): PluginSandbox {
           fail(pluginId, "invalid API request");
           return;
         }
-        void resolveApiRequest(incoming, deps, pluginId).then((result) => {
-          if (workers.get(pluginId) !== origin) return;
+        const seen = requestIds.get(pluginId)!;
+        const pending = pendingApi.get(pluginId)!;
+        if (seen.has(incoming.reqId) || seen.size >= 4096 || pending.size >= 16) {
+          fail(pluginId, "duplicate or excessive extension API requests");
+          return;
+        }
+        seen.add(incoming.reqId);
+        const controller = new AbortController();
+        const terminal = incoming.api === "terminal" && incoming.method === "run";
+        const timer = setTimeout(
+          () => {
+            controller.abort(new Error("Extension API lifetime exceeded."));
+            fail(pluginId, "extension API request timed out");
+          },
+          terminal ? MAX_PLUGIN_COMMAND_LIFETIME_MS : 30_000,
+        );
+        pending.set(incoming.reqId, { controller, timer, terminal });
+        const owner = {
+          pluginId,
+          invocationId: `${workerEpoch.get(pluginId)}:${incoming.reqId}`,
+          signal: controller.signal,
+        };
+        void resolveApiRequest(incoming, deps, pluginId, owner).then((result) => {
+          clearTimeout(timer);
+          pending.delete(incoming.reqId);
+          if (workers.get(pluginId) !== origin || controller.signal.aborted) return;
           try {
             origin.postMessage({ type: "api-response", reqId: incoming.reqId, ...result });
           } catch (error) {
@@ -222,6 +293,15 @@ export function createPluginSandbox(deps: SandboxDeps): PluginSandbox {
             );
           }
         });
+        break;
+      }
+      case "api-cancel": {
+        const pending = pendingApi.get(pluginId)?.get(incoming.reqId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pending.controller.abort(new Error("The extension API request was cancelled."));
+          pendingApi.get(pluginId)?.delete(incoming.reqId);
+        }
         break;
       }
       case "invoke-result": {
@@ -262,6 +342,12 @@ export function createPluginSandbox(deps: SandboxDeps): PluginSandbox {
           throw new Error("worker factory returned an invalid worker");
         }
         workers.set(pluginId, worker);
+        pendingApi.set(pluginId, new Map());
+        requestIds.set(pluginId, new Set());
+        workerEpoch.set(
+          pluginId,
+          `${globalThis.crypto?.randomUUID?.() ?? `worker_${++workerSeq}`}`,
+        );
         worker.onmessage = (event) => {
           try {
             handleMessage(pluginId, worker, event.data);
@@ -287,10 +373,24 @@ export function createPluginSandbox(deps: SandboxDeps): PluginSandbox {
       if (!worker) return; // an unloaded plugin's command is not invocable
       callSeq += 1;
       const callId = callSeq;
-      const timer = setTimeout(() => {
+      const startedAt = Date.now();
+      const expired = (): void => {
+        const hasCommand = [...(pendingApi.get(pluginId)?.values() ?? [])].some(
+          (request) => request.terminal,
+        );
+        if (hasCommand && Date.now() - startedAt < MAX_PLUGIN_COMMAND_LIFETIME_MS) {
+          const pending = pendingCalls.get(callId);
+          if (pending)
+            pending.timer = setTimeout(
+              expired,
+              Math.min(30_000, MAX_PLUGIN_COMMAND_LIFETIME_MS - (Date.now() - startedAt)),
+            );
+          return;
+        }
         pendingCalls.delete(callId);
         fail(pluginId, `command timed out: ${commandId}`);
-      }, 30_000);
+      };
+      const timer = setTimeout(expired, 30_000);
       pendingCalls.set(callId, { pluginId, timer });
       try {
         worker.postMessage({ type: "invoke", callId, commandId });

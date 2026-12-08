@@ -23,6 +23,7 @@ use crate::sidecar::{AgentRuntimeSupervisor, AgentSupervisor};
 #[derive(Default)]
 pub struct WorkspaceState {
     pub root: Mutex<Option<PathBuf>>,
+    pub(crate) language_servers: Mutex<crate::language_servers::Sessions>,
 }
 
 impl WorkspaceState {
@@ -31,7 +32,11 @@ impl WorkspaceState {
     }
 
     pub fn set(&self, p: Option<PathBuf>) {
-        *self.root.lock() = p;
+        let mut selected = self.root.lock();
+        if *selected != p {
+            self.language_servers.lock().revoke();
+        }
+        *selected = p;
     }
 }
 
@@ -112,7 +117,7 @@ pub fn ensure_within_root(root: &Path, target: &Path) -> Result<PathBuf, String>
     let mut walk = root_canon.clone();
     let relative = if target.is_absolute() {
         target
-            .strip_prefix(&root)
+            .strip_prefix(root)
             .or_else(|_| joined.strip_prefix(&root_canon))
             .or_else(|_| resolved.strip_prefix(&root_canon))
     } else {
@@ -209,6 +214,17 @@ pub struct DesktopConfig {
     /// `net_guard` resolves it above this value and reports the effective state.
     #[serde(default)]
     pub offline_enabled: bool,
+    /// Which downloaded `llama.cpp` build the next model load should spawn, by
+    /// [`crate::engine_install::InstalledEngine`] id — `None` for the bundled
+    /// sidecar, which is the default and the only option until someone installs
+    /// one.
+    ///
+    /// Owned by `engine_select`, and carried across by [`desktop_config_set`] for
+    /// the same reason as the model list: the renderer's config writers send a
+    /// whole object built from an earlier read, so honouring their copy would let
+    /// a stale Settings page deselect an engine chosen since it loaded.
+    #[serde(default)]
+    pub engine_selected: Option<String>,
 }
 
 fn config_path() -> PathBuf {
@@ -233,8 +249,17 @@ fn read_config_at(path: &Path) -> DesktopConfig {
 }
 
 fn write_config_at(path: &Path, config: &DesktopConfig) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())
+    let parent = path
+        .parent()
+        .ok_or_else(|| "The desktop configuration path has no parent.".to_string())?;
+    let temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    serde_json::to_writer_pretty(temporary.as_file(), config).map_err(|error| error.to_string())?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    temporary.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// Persist the complete Desktop_Core configuration.
@@ -320,28 +345,17 @@ pub fn load_config() -> DesktopConfig {
 fn persist_workspace_root(next: Option<&Path>) -> Result<(), String> {
     let mut cfg = load_config();
     cfg.workspace_root = next.map(|p| p.to_string_lossy().into_owned());
-    let path = config_path();
-    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())
+    write_config(&cfg)
 }
 
-/// Whether a workspace transition is the onboarding *first selection* (no
-/// workspace was open before). Only that transition restarts the sidecar; a
-/// later *switch* between two workspaces rebinds via `desktop.json` with no
-/// restart (R1.2). Clearing the workspace also never restarts.
+/// Whether the workspace changed from unset to selected during onboarding.
 fn is_onboarding_selection(previous: &Option<PathBuf>, next: &Option<PathBuf>) -> bool {
     previous.is_none() && next.is_some()
 }
 
-/// Restart **both** supervisors on the one transition that needs it.
-///
-/// Agent_Runtime was missing from this: only the Python sidecar was restarted, so
-/// the runtime was left to discover the new root through its own crash-backoff
-/// loop — up to `MAX_BACKOFF` (30s) with no agent after the user picked a folder,
-/// on top of the crash reports that loop was writing. One helper rather than a
-/// pair of calls at each writer, so a supervisor cannot be added to one and
-/// forgotten at the other (ui-rebuild 12.2).
-fn restart_on_onboarding_selection(
+/// Python reads desktop.json on each request. The Node launch captures one
+/// workspace for the task coordinator, tool scope and run admission.
+fn rebind_workspace_services(
     previous: &Option<PathBuf>,
     next: &Option<PathBuf>,
     python: &AgentSupervisor,
@@ -349,16 +363,18 @@ fn restart_on_onboarding_selection(
 ) {
     if is_onboarding_selection(previous, next) {
         python.restart();
+    }
+    if previous != next {
         runtime.restart();
     }
 }
 
 #[tauri::command]
 pub fn desktop_config_get(state: tauri::State<'_, Arc<WorkspaceState>>) -> DesktopConfig {
-    let cfg = load_config();
-    // Keep the in-memory workspace state in sync with persisted config.
-    state.set(cfg.workspace_root.as_ref().map(PathBuf::from));
-    cfg
+    DesktopConfig {
+        workspace_root: state.get().map(|root| root.to_string_lossy().into_owned()),
+        ..load_config()
+    }
 }
 
 #[tauri::command]
@@ -375,7 +391,8 @@ pub fn desktop_config_set(
         Some(raw) => Some(canonical_workspace_root(raw)?),
         None => None,
     };
-    let stored = read_config_at(&config_path());
+    let mut selected = state.root.lock();
+    let stored = load_config();
     let config = DesktopConfig {
         workspace_root: next.as_ref().map(|p| p.to_string_lossy().into_owned()),
         // The model list and the user settings are owned by their own command
@@ -385,18 +402,17 @@ pub fn desktop_config_set(
         // added since it loaded — or every setting changed since it loaded.
         local_models: stored.local_models,
         settings_user: stored.settings_user,
+        // Same argument, one page later: `engine_select` owns this, and a Settings page that loaded
+        // before an engine was chosen would otherwise send `null` and unselect it.
+        engine_selected: stored.engine_selected,
         ..config
     };
-    let path = config_path();
-    let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
-    let previous = state.get();
-    state.set(next.clone());
-    // R1.2: the gateway re-reads desktop.json on every request, so a workspace
-    // *switch* rebinds without a restart. Only the onboarding first-selection
-    // restarts the sidecars (permitted); the env fallback the respawn passes is
-    // no longer required for a rebind.
-    restart_on_onboarding_selection(&previous, &next, &supervisor, &runtime);
+    write_config(&config)?;
+    let previous = std::mem::replace(&mut *selected, next.clone());
+    if previous != next {
+        state.language_servers.lock().revoke();
+    }
+    rebind_workspace_services(&previous, &next, &supervisor, &runtime);
     Ok(config)
 }
 
@@ -469,6 +485,52 @@ pub fn settings_scope_set(
     }
 }
 
+/// Directories that are never a workspace, resolved against `$HOME` — the plan's §5 hardening.
+///
+/// A workspace root is the jail every path check is measured against, so rooting at one of these would
+/// put its whole contents inside the agent's reach: `workspace_list` would enumerate it, `workspace_grep`
+/// would read it, and a prompt-injected model asking for `id_rsa` would be asking for a file that is
+/// legitimately inside the workspace. That is the reference's bug
+/// (`builtin-tools.ts:589` — a model set `workingDirectory` to `.ssh` and enumerated it) with the
+/// renderer rather than the model choosing the root.
+///
+/// `$HOME` itself is on the list for the same reason and is the likeliest mistake: it is a directory the
+/// file picker opens in, it is not a project, and accepting it turns every credential the user owns into
+/// a workspace file.
+///
+/// Deliberately a short, explicit list rather than "refuse any dot-directory": `~/.dotfiles` is a real
+/// repository people work in, and a rule that refused it would be worked around rather than obeyed.
+const NEVER_A_WORKSPACE: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".zoc-studio"];
+
+/// Reject a root that is a filesystem root, the home directory, or one of [`NEVER_A_WORKSPACE`].
+///
+/// Takes `home` as an argument so the refusals are testable without touching the developer's own home.
+fn refuse_sensitive_root(canonical: &Path, home: Option<&Path>) -> Result<(), String> {
+    if canonical.parent().is_none() {
+        return Err(
+            "the filesystem root is not a workspace: pick the project folder you want the agent to work in"
+                .to_string(),
+        );
+    }
+    let Some(home) = home else { return Ok(()) };
+    if canonical == home {
+        return Err(
+            "your home directory is not a workspace: every file in it — keys, credentials, other \
+             projects — would be inside the agent's reach. Pick a project folder."
+                .to_string(),
+        );
+    }
+    for name in NEVER_A_WORKSPACE {
+        if canonical == home.join(name) {
+            return Err(format!(
+                "{} is not a workspace: the agent may read anything inside its root.",
+                home.join(name).display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve a user-supplied workspace root to an absolute, canonical directory.
 ///
 /// Canonicalizing here — at the one place a root enters the shell — is what
@@ -481,6 +543,10 @@ pub fn settings_scope_set(
 /// A path that is not an existing directory is rejected rather than stored: a
 /// file or a deleted folder is not a workspace, and accepting one only defers
 /// the failure to the first operation that tries to use it.
+///
+/// And a *sensitive* directory is rejected outright — see [`refuse_sensitive_root`]. Canonicalising
+/// first is what makes that check meaningful: `~/projects/../.ssh` and a symlink to `.ssh` both resolve
+/// to the same path before it is compared.
 fn canonical_workspace_root(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -492,7 +558,29 @@ fn canonical_workspace_root(raw: &str) -> Result<PathBuf, String> {
     if !canonical.is_dir() {
         return Err(format!("workspace is not a directory: {trimmed}"));
     }
+    refuse_sensitive_root(&canonical, dirs::home_dir().as_deref())?;
     Ok(canonical)
+}
+
+/// The persisted root, validated — every seed site's single entry point.
+///
+/// `desktop.json` is a file on disk: it survives a folder being deleted or renamed, it can be edited by
+/// hand, and it is written by an older build that validated less. Three call sites used to install its
+/// string with a bare `PathBuf::from`, so a stale or hand-edited config became the live jail root with no
+/// check at all — which is the boundary the plan's §5 says the Rust side, not its caller, must enforce.
+///
+/// An invalid persisted root is dropped rather than repaired: "no workspace" is a state the whole shell
+/// already handles (the runtime waits for one), and guessing a replacement would be the app choosing a
+/// directory for the agent to work in.
+pub fn validated_config_root(raw: Option<&String>) -> Option<PathBuf> {
+    let raw = raw?;
+    match canonical_workspace_root(raw) {
+        Ok(root) => Some(root),
+        Err(reason) => {
+            tracing::warn!(%reason, "ignoring the persisted workspace root");
+            None
+        }
+    }
 }
 
 #[tauri::command]
@@ -506,14 +594,15 @@ pub fn set_workspace_root(
         Some(ref r) => Some(canonical_workspace_root(r)?),
         None => None,
     };
-    let previous = state.get();
-    state.set(next.clone());
+    let mut selected = state.root.lock();
     // Persist the switch so the gateway rebinds via desktop.json without a
-    // restart (R1.2) — this command no longer depends on a respawn to hand the
-    // new root to the sidecar through the environment.
+    // restart. A failed save leaves the previous native workspace active.
     persist_workspace_root(next.as_deref())?;
-    // Only the onboarding first-selection restarts; a later switch rebinds live.
-    restart_on_onboarding_selection(&previous, &next, &supervisor, &runtime);
+    let previous = std::mem::replace(&mut *selected, next.clone());
+    if previous != next {
+        state.language_servers.lock().revoke();
+    }
+    rebind_workspace_services(&previous, &next, &supervisor, &runtime);
     Ok(())
 }
 
@@ -582,7 +671,11 @@ pub fn legacy_import(
             imported_settings: false,
         });
     }
+    let selected = state.root.lock();
     let mut cfg = load_config();
+    cfg.workspace_root = selected
+        .as_ref()
+        .map(|root| root.to_string_lossy().into_owned());
     let mut imported_settings = false;
     if let Some(p) = detection.path.as_ref() {
         let settings = Path::new(p).join("settings.json");
@@ -597,10 +690,7 @@ pub fn legacy_import(
         }
     }
     cfg.legacy_imported = true;
-    let path = config_path();
-    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
-    state.set(cfg.workspace_root.as_ref().map(PathBuf::from));
+    write_config(&cfg)?;
     Ok(LegacyImportResult {
         imported_sessions: detection.session_count,
         imported_settings,
@@ -761,6 +851,123 @@ pub fn telemetry_clear() -> Result<(), String> {
     Ok(())
 }
 
+/// One rating of one agent response — 02-main-screens.md §2.6.
+///
+/// `sessionId` is absent, and its absence is the honest answer rather than an omission: nothing in
+/// this app produces one. `postAgentRun` returns `{ runId }` and nothing else, the agent-chat store
+/// has no such field, and the only `sessionId` in the tree belongs to the ACP transport, which is a
+/// different protocol carrying a different identifier. A field filled with a fabricated id would
+/// make every stored rating unjoinable to anything.
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackEntry {
+    pub run_id: String,
+    /// The model that produced the response, when the run recorded one.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// `"up"` or `"down"`. Anything else is refused rather than stored as an unknown verdict.
+    pub verdict: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Caps on what one rating may carry.
+///
+/// Not a guess at what the UI sends — a bound on what this file can be made to hold. The UI offers
+/// four reason chips and a textarea, so these are far above any real rating and far below anything
+/// that could fill a disk. Exceeded means refused, never truncated: silently storing half of what
+/// somebody typed is worse than telling them it did not fit.
+const FEEDBACK_MAX_REASONS: usize = 12;
+const FEEDBACK_MAX_REASON_LEN: usize = 64;
+const FEEDBACK_MAX_NOTE_LEN: usize = 4000;
+const FEEDBACK_MAX_ID_LEN: usize = 128;
+
+/// Validate one rating at the trust boundary. Pure, so the caps are testable without a home dir.
+fn checked_feedback(entry: &FeedbackEntry) -> Result<(), String> {
+    if entry.run_id.trim().is_empty() || entry.run_id.len() > FEEDBACK_MAX_ID_LEN {
+        return Err("feedback needs the run it belongs to".to_string());
+    }
+    if entry.verdict != "up" && entry.verdict != "down" {
+        return Err(format!("unknown verdict: {}", entry.verdict));
+    }
+    if entry.reasons.len() > FEEDBACK_MAX_REASONS {
+        return Err("too many reasons for one rating".to_string());
+    }
+    if let Some(reason) = entry
+        .reasons
+        .iter()
+        .find(|r| r.len() > FEEDBACK_MAX_REASON_LEN)
+    {
+        return Err(format!("reason is too long: {reason}"));
+    }
+    if entry
+        .note
+        .as_ref()
+        .is_some_and(|n| n.len() > FEEDBACK_MAX_NOTE_LEN)
+    {
+        return Err(format!(
+            "note is longer than {FEEDBACK_MAX_NOTE_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Append one rating to `~/.zoc-studio/feedback.jsonl` and return the path written.
+///
+/// §2.6 requires this to be a command and never a network call — "Nothing leaves this machine" is
+/// printed under the composer, so the write has to be somewhere that promise is enforceable rather
+/// than merely intended. Three things make it so:
+///
+/// **The path is fixed here, not passed in.** A caller cannot name a file, so there is no path to
+/// traverse out of.
+///
+/// **The line is built by `serde_json`, not by formatting.** A note containing a newline — or a
+/// `}` and a fresh `{` — is escaped into one string, so no rating can forge a second record in an
+/// append-only file that other code reads back a line at a time.
+///
+/// **It is not gated on `telemetry_opt_in`.** The two telemetry appenders above are, because they
+/// exist to be uploaded. This is a local note the user deliberately wrote about their own run, and
+/// making it disappear silently when telemetry is off would lose their words while showing them a
+/// confirmation that it was saved.
+///
+/// §2.6 writes `~/.zoc/feedback.jsonl`. `~/.zoc-studio` is this app's home — `desktop.json`,
+/// `telemetry.jsonl`, the checkpoints and the llama logs all live there — while `.zoc/` in this
+/// codebase is workspace-relative (`provenance.rs`, `worktree.rs`). Writing `~/.zoc/` would create
+/// a second app home one directory over from the real one.
+///
+/// ponytail: no rotation. Telemetry rotates at 10 MB because a program writes it; this is one line
+/// per response a human rated. Add `rotate_if_needed` if a rating ever becomes automatic.
+#[tauri::command]
+pub fn agent_feedback_append(entry: FeedbackEntry) -> Result<String, String> {
+    checked_feedback(&entry)?;
+    let dir = dirs::home_dir()
+        .map(|h| h.join(".zoc-studio"))
+        .ok_or_else(|| "no home dir".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("feedback.jsonl");
+
+    // Stamped here rather than accepted from the caller: one clock for the file, and a rating's
+    // time is a fact about when it was stored.
+    let line = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "runId": entry.run_id,
+        "model": entry.model,
+        "verdict": entry.verdict,
+        "reasons": entry.reasons,
+        "note": entry.note,
+    });
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    use std::io::Write;
+    writeln!(f, "{line}").map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,6 +995,54 @@ mod tests {
         assert!(!is_onboarding_selection(&a, &b)); // switch → no restart
         assert!(!is_onboarding_selection(&a, &None)); // clear → no restart
         assert!(!is_onboarding_selection(&None, &None)); // nothing → no restart
+    }
+
+    fn feedback(verdict: &str) -> FeedbackEntry {
+        FeedbackEntry {
+            run_id: "4e7c1a02-9f3b-4c1e-a1b2-c3d4e5f60718".to_string(),
+            model: Some("qwen3-coder-30b".to_string()),
+            verdict: verdict.to_string(),
+            reasons: vec!["Wrong fix".to_string()],
+            note: None,
+        }
+    }
+
+    #[test]
+    fn feedback_refuses_what_it_cannot_store_honestly() {
+        assert!(checked_feedback(&feedback("up")).is_ok());
+        assert!(checked_feedback(&feedback("down")).is_ok());
+        // Any other verdict would sit in the file as a rating nobody can read back.
+        assert!(checked_feedback(&feedback("maybe")).is_err());
+        assert!(checked_feedback(&feedback("")).is_err());
+
+        // A rating with no run is unjoinable to the thing it rates.
+        let mut orphan = feedback("up");
+        orphan.run_id = "   ".to_string();
+        assert!(checked_feedback(&orphan).is_err());
+
+        let mut long = feedback("up");
+        long.note = Some("x".repeat(FEEDBACK_MAX_NOTE_LEN + 1));
+        assert!(checked_feedback(&long).is_err());
+
+        let mut many = feedback("down");
+        many.reasons = vec!["r".to_string(); FEEDBACK_MAX_REASONS + 1];
+        assert!(checked_feedback(&many).is_err());
+
+        let mut wordy = feedback("down");
+        wordy.reasons = vec!["r".repeat(FEEDBACK_MAX_REASON_LEN + 1)];
+        assert!(checked_feedback(&wordy).is_err());
+    }
+
+    #[test]
+    fn a_note_cannot_forge_a_second_record() {
+        // Why the line is serialized rather than formatted: `feedback.jsonl` is read back one line
+        // at a time, so a note containing a newline has to stay one record.
+        let line = serde_json::json!({
+            "note": "looks fine\n{\"verdict\": \"up\", \"runId\": \"forged\"}",
+        })
+        .to_string();
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.contains("\\n"));
     }
 
     /// Two supervisors that both look healthy, so a helper that restarts nothing
@@ -818,7 +1073,7 @@ mod tests {
     fn the_first_selection_restarts_both_supervisors() {
         let (python, runtime) = healthy_pair();
 
-        restart_on_onboarding_selection(&None, &Some(PathBuf::from("/a")), &python, &runtime);
+        rebind_workspace_services(&None, &Some(PathBuf::from("/a")), &python, &runtime);
 
         assert_eq!(python.current().status, AgentPhase::Starting);
         assert_eq!(
@@ -829,20 +1084,17 @@ mod tests {
         assert!(!runtime.current().running);
     }
 
-    /// `[Guard]` the other half: a *switch* restarts neither (R1.2). Without this,
-    /// the test above is satisfied by restarting unconditionally, which would drop
-    /// the live rebind and take the chat surface down on every project change.
     #[test]
-    fn a_workspace_switch_restarts_neither_supervisor() {
+    fn a_workspace_switch_or_clear_restarts_only_the_workspace_bound_runtime() {
+        for next in [Some(PathBuf::from("/b")), None] {
+            let (python, runtime) = healthy_pair();
+            rebind_workspace_services(&Some(PathBuf::from("/a")), &next, &python, &runtime);
+            assert!(python.current().running);
+            assert!(!runtime.current().running);
+        }
         let (python, runtime) = healthy_pair();
-
-        restart_on_onboarding_selection(
-            &Some(PathBuf::from("/a")),
-            &Some(PathBuf::from("/b")),
-            &python,
-            &runtime,
-        );
-
+        let unchanged = Some(PathBuf::from("/a"));
+        rebind_workspace_services(&unchanged, &unchanged, &python, &runtime);
         assert!(python.current().running);
         assert!(runtime.current().running);
     }
@@ -850,6 +1102,35 @@ mod tests {
     /// A config file in a temp directory, so nothing here reads or writes `$HOME`.
     fn temp_config(label: &str) -> PathBuf {
         temp_workspace(label).join("desktop.json")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_write_leaves_preexisting_readers_on_the_previous_document() {
+        use std::io::Read;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("desktop.json");
+        let config = |workspace_root: &str| DesktopConfig {
+            workspace_root: Some(workspace_root.into()),
+            ..DesktopConfig::default()
+        };
+        write_config_at(&path, &config("/previous")).unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        write_config_at(&path, &config("/next")).unwrap();
+        let mut previous = String::new();
+        reader.read_to_string(&mut previous).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DesktopConfig>(&previous)
+                .unwrap()
+                .workspace_root
+                .as_deref(),
+            Some("/previous")
+        );
+        assert_eq!(
+            read_config_at(&path).workspace_root.as_deref(),
+            Some("/next")
+        );
     }
 
     #[test]
@@ -891,6 +1172,7 @@ mod tests {
                 settings_user: SettingsMap::new(),
                 catalog_enabled: true,
                 offline_enabled: false,
+                engine_selected: None,
             },
         )
         .unwrap();
@@ -950,6 +1232,7 @@ mod tests {
                 settings_user: SettingsMap::new(),
                 catalog_enabled: true,
                 offline_enabled: false,
+                engine_selected: None,
             },
         )
         .unwrap();
@@ -1134,5 +1417,110 @@ mod tests {
 
         assert!(ensure_within_workspace(&state, Path::new("link/file.txt")).is_err());
         std::fs::remove_dir_all(root).ok();
+    }
+}
+
+/// The workspace root as a trust boundary — the plan's §5.
+///
+/// The reference's bug was a *model* choosing the jail root and enumerating `~/.ssh`. ZOC's renderer
+/// chooses it instead, which is better and not sufficient: the root is what every path check is measured
+/// against, so the check that matters is the one that refuses a root no project lives at. These assert
+/// the refusals against a fabricated home rather than the developer's own.
+#[cfg(test)]
+mod root_validation_tests {
+    use super::*;
+
+    #[test]
+    fn the_filesystem_root_is_refused() {
+        let error = refuse_sensitive_root(Path::new("/"), Some(Path::new("/home/u")))
+            .expect_err("the filesystem root is not a workspace");
+        assert!(error.contains("filesystem root"), "{error}");
+    }
+
+    #[test]
+    fn the_home_directory_is_refused_and_the_reason_says_why() {
+        let home = Path::new("/home/u");
+        let error = refuse_sensitive_root(home, Some(home)).expect_err("home is not a workspace");
+        // The message has to be actionable: a user who picked their home in the folder dialog needs to
+        // be told what to pick instead, not that the path was "invalid".
+        assert!(error.contains("Pick a project folder"), "{error}");
+    }
+
+    #[test]
+    fn the_sensitive_directories_are_refused() {
+        let home = Path::new("/home/u");
+        for name in NEVER_A_WORKSPACE {
+            let candidate = home.join(name);
+            assert!(
+                refuse_sensitive_root(&candidate, Some(home)).is_err(),
+                "{} was accepted as a workspace",
+                candidate.display()
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_project_is_accepted() {
+        let home = Path::new("/home/u");
+        // Including a dot-directory that is not on the list: `~/.dotfiles` is a real repository, and a
+        // blanket "no dot-directories" rule would be worked around rather than obeyed.
+        for path in ["/home/u/projects/zoc", "/home/u/.dotfiles", "/srv/checkout"] {
+            refuse_sensitive_root(Path::new(path), Some(home))
+                .unwrap_or_else(|error| panic!("{path} should be a workspace: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_machine_with_no_home_directory_still_refuses_the_filesystem_root() {
+        assert!(refuse_sensitive_root(Path::new("/"), None).is_err());
+        // And accepts an ordinary path: a container with no `$HOME` is not a reason to refuse everything.
+        assert!(refuse_sensitive_root(Path::new("/work/repo"), None).is_ok());
+    }
+
+    #[test]
+    fn a_relative_or_traversing_path_is_canonicalised_before_it_is_judged() {
+        let dir = tempfile::tempdir().expect("temp");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let traversing = format!("{}/other/../project", dir.path().display());
+        std::fs::create_dir_all(dir.path().join("other")).expect("mkdir");
+
+        let resolved = canonical_workspace_root(&traversing).expect("a real directory");
+        // Canonical, so the sensitive-root comparison above cannot be walked around with `..` — and so
+        // every later confinement check is a prefix match on one spelling of the path.
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&project).expect("canonicalize")
+        );
+    }
+
+    #[test]
+    fn a_missing_directory_and_a_file_are_both_refused() {
+        let dir = tempfile::tempdir().expect("temp");
+        let file = dir.path().join("not-a-dir.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        assert!(canonical_workspace_root(&file.display().to_string()).is_err());
+        assert!(
+            canonical_workspace_root(&dir.path().join("absent").display().to_string()).is_err()
+        );
+        assert!(canonical_workspace_root("   ").is_err());
+    }
+
+    #[test]
+    fn a_persisted_root_that_no_longer_exists_is_dropped_rather_than_installed() {
+        let dir = tempfile::tempdir().expect("temp");
+        let gone = dir.path().join("deleted-project").display().to_string();
+        // The boot seed's case: `desktop.json` outlives the folder it names. Dropping it leaves the shell
+        // in "no workspace", which every surface already handles; installing it would make the jail root
+        // a path that cannot be canonicalised.
+        assert_eq!(validated_config_root(Some(&gone)), None);
+        assert_eq!(validated_config_root(None), None);
+
+        let real = dir.path().display().to_string();
+        assert_eq!(
+            validated_config_root(Some(&real)),
+            Some(std::fs::canonicalize(dir.path()).expect("canonicalize"))
+        );
     }
 }

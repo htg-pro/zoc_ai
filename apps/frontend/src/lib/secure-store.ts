@@ -155,15 +155,12 @@ export const secureStore = {
   },
 
   async clear(key: string): Promise<void> {
-    if (isTauri()) {
-      try {
-        await tauriInvoke<void>("secret_clear", { key });
-      } catch {
-        /* ignore: the shadow clear below still runs */
-      }
+    try {
+      if (isTauri()) await tauriInvoke<void>("secret_clear", { key });
+    } finally {
+      shadowClear(key);
+      notifySecretsChanged(key);
     }
-    shadowClear(key);
-    notifySecretsChanged(key);
   },
 
   /** Backend label and degraded reason for the settings notice (R14.8). */

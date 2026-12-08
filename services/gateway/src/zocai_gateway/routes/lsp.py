@@ -42,7 +42,6 @@ __all__ = [
     "LspProcess",
     "LspWebSocket",
     "SpawnProcess",
-    "default_spawn",
     "frame_message",
     "inject_root_uri",
     "proxy_lsp",
@@ -133,21 +132,6 @@ class LspWebSocket(Protocol):
 
 # Injectable process factory: launch ``argv`` with ``cwd`` and return a process.
 SpawnProcess = Callable[[Sequence[str], Path], Awaitable[LspProcess]]
-
-
-async def default_spawn(argv: Sequence[str], cwd: Path) -> LspProcess:
-    """Spawn a stdio language server as an asyncio subprocess (the default seam).
-
-    stderr is discarded so an unread stderr pipe can never dead-lock the
-    server; stdin/stdout carry the JSON-RPC stream the proxy pumps.
-    """
-    return await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=cwd,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
 
 
 # -- JSON-RPC / LSP framing -------------------------------------------------
@@ -260,7 +244,7 @@ async def proxy_lsp(
     server_name: str,
     *,
     workspace_root: Path | str = ".",
-    spawn: SpawnProcess = default_spawn,
+    spawn: SpawnProcess,
 ) -> None:
     """Proxy a WebSocket LSP client to an allowlisted stdio language server.
 

@@ -49,12 +49,15 @@ import { tool, type Tool } from "ai";
 import { z } from "zod";
 import type { Capability, ConversationMode, DiffPart, ToolKind } from "@zoc-studio/shared-types";
 
-import { diffPartsOf, narrowToSelection } from "./diff-parts.ts";
+import { diffPartsOf, narrowToSelection, proposalIdOf } from "./diff-parts.ts";
 import { PLAN_TOOL } from "./plan.ts";
+import { skillDescriptor } from "./skill-descriptor.ts";
+import { subagentDescriptor } from "./subagent.ts";
 import type { WorkspaceClient, WorkspaceOutcome } from "./workspace-client.ts";
 import type { McpToolView } from "../mcp/control.ts";
 import type { ApprovalSelection } from "../permissions/gate.ts";
 import type { PartPayload } from "../agent/writer.ts";
+import { researchDescriptor } from "./research.ts";
 
 export { PLAN_TOOL };
 
@@ -89,6 +92,7 @@ export interface ToolDescriptor {
 /** What the tool implementations need. Passed in, never module state. */
 export interface ToolContext {
   readonly workspace: WorkspaceClient;
+  readonly runCommand?: WorkspaceClient["runCommand"];
   readonly sessionId: string;
   /**
    * The Run these tools belong to, so an apply's checkpoint identifies it (R10.5).
@@ -98,6 +102,8 @@ export interface ToolContext {
    * fabricated id in the one place that has none.
    */
   readonly runId?: string;
+  readonly abortSignal?: AbortSignal;
+  readonly researchGrantKey?: string;
   /** Immutable apply attribution for UR7's local provenance record. */
   readonly modelId?: string;
   readonly promptHash?: string;
@@ -122,6 +128,23 @@ export interface ToolContext {
    */
   readonly writeDiff?: (part: PartPayload<DiffPart>) => void;
   /**
+   * `spawn_subagent`'s implementation, from `tools/subagent.ts` (P2 item 15).
+   *
+   * Injected for the same reason `proposePlan` is: it needs the Run's model, its assembled
+   * instructions and its abort signal, none of which this module knows about. Omitted — as it must be
+   * when *building a child's own registry* — the descriptor is still listed for `GET /v1/tools` but
+   * carries no callable tool, so a subagent cannot spawn one.
+   */
+  readonly subagent?: Tool | null;
+  /**
+   * `use_skill`'s implementation, from `tools/skill.ts` (P4 item 22).
+   *
+   * Injected like the other two: it closes over the Run's discovered skill catalogue, which this module
+   * has no way to read. Omitted, the descriptor is listed for `GET /v1/tools` and carries no callable
+   * tool — a workspace with no `.zoc/skills` offers nothing to load.
+   */
+  readonly skill?: Tool | null;
+  /**
    * Wrap a tool's `execute` in the permission gate. Supplied by task 8.3; the
    * registry takes it as a function so the registry itself stays free of policy.
    */
@@ -136,6 +159,11 @@ export interface ToolContext {
        * write (ui-rebuild UR2.5.8). Returning `null` refuses. Used by the mutation tool alone.
        */
       readonly narrow?: (args: A, selection: ApprovalSelection) => A | null;
+      readonly proposalIdentity?: (args: A) => string;
+      /** Always request explicit call consent, even in auto mode or with stored grants. */
+      readonly requireHumanApproval?: boolean;
+      /** A network URL displayed in the permission request. */
+      readonly approvalTarget?: (args: A) => string;
     },
   ) => (args: A) => Promise<R>;
   /** Connected MCP tools, fetched from Workspace_Services for this Run. */
@@ -231,6 +259,68 @@ export function buildToolDescriptors(ctx: ToolContext): readonly ToolDescriptor[
       }),
     },
     {
+      name: "workspace_list",
+      kind: "read",
+      description:
+        "List the files and directories under one workspace path. Use it to find out " +
+        "what exists before reading or changing anything; semantic search only finds " +
+        "what the index already holds.",
+      tool: tool({
+        description: "List a workspace directory.",
+        inputSchema: z.object({
+          path: z
+            .string()
+            .default("")
+            .describe("Workspace-relative directory. Empty means the workspace root."),
+          depth: z
+            .number()
+            .int()
+            .min(1)
+            .max(6)
+            .default(2)
+            .describe("How many levels to walk. Desktop_Core clamps this."),
+        }),
+        // `read` kind, so never gated (R11.3) and not wrapped — listing mutates nothing, and the path
+        // is confined by `confine_for_run` on the far side rather than trusted from here.
+        execute: async ({ path, depth }) =>
+          asToolResult(await ctx.workspace.list({ path, depth, runId: ctx.runId })),
+      }),
+    },
+    {
+      name: "workspace_grep",
+      kind: "search",
+      description:
+        "Find a literal string in workspace files. This is the tool for 'every call " +
+        "site of X' — it reads the files on disk, so it sees changes the semantic " +
+        "index has not caught up with. Not a regular expression: the query matches " +
+        "verbatim.",
+      tool: tool({
+        description: "Search workspace file contents for a literal string.",
+        inputSchema: z.object({
+          query: z.string().min(1).describe("Literal text to find. Not a regular expression."),
+          includes: z
+            .array(z.string().min(1))
+            .max(50)
+            .default([])
+            .describe("Optional globs to restrict the search, e.g. ['**/*.ts']."),
+          excludes: z.array(z.string().min(1)).max(50).default([]),
+          caseSensitive: z.boolean().default(false),
+          maxResults: z.number().int().min(1).max(200).default(50),
+        }),
+        execute: async ({ query, includes, excludes, caseSensitive, maxResults }) =>
+          asToolResult(
+            await ctx.workspace.grep({
+              query,
+              includes,
+              excludes,
+              caseSensitive,
+              maxResults,
+              runId: ctx.runId,
+            }),
+          ),
+      }),
+    },
+    {
       name: "workspace_search_context",
       kind: "search",
       description:
@@ -250,6 +340,14 @@ export function buildToolDescriptors(ctx: ToolContext): readonly ToolDescriptor[
 
   // Built, not filtered: see the header. `declare_complete` last, so it reads as
   // the terminal entry it is.
+  //
+  // The subagent tool sits before the mode branch because it is `read`-class in every mode: Ask mode
+  // is the mode that most wants a child to read forty files and report back, and the child's own
+  // registry is Ask mode's registry whoever spawned it.
+  descriptors.push(subagentDescriptor(ctx.subagent ?? null));
+  // `read`-class in every mode, for the same reason: a skill is text out of a file this workspace
+  // ships, and Ask mode benefits from a research skill exactly as much as Agent mode does.
+  descriptors.push(skillDescriptor(ctx.skill ?? null));
   if (ctx.mode !== "ask") descriptors.push(...effectfulDescriptors(ctx));
   descriptors.push(...mcpDescriptors(ctx));
   descriptors.push(...(ctx.providerTools ?? []));
@@ -271,6 +369,10 @@ export function mcpDescriptors(ctx: ToolContext): ToolDescriptor[] {
     .filter((entry) => ctx.mode !== "ask" || entry.capability === "read")
     .map((entry) => {
       const capability: Capability = entry.capability === "read" ? "read" : "execute";
+      if (entry.applicationOwned === true && entry.serverId === "browser-research") {
+        const research = researchDescriptor(ctx, entry, capability);
+        if (research !== null) return research;
+      }
       return {
         name: entry.name,
         kind: "mcp" as const,
@@ -301,6 +403,8 @@ export function mcpDescriptors(ctx: ToolContext): ToolDescriptor[] {
  * a tool the model will not see.
  */
 function effectfulDescriptors(ctx: ToolContext): ToolDescriptor[] {
+  const runCommand: WorkspaceClient["runCommand"] =
+    ctx.runCommand ?? ((request) => ctx.workspace.runCommand(request));
   /**
    * The write, gated. Built once so the emission below can run *outside* the gate: `ctx.gated` awaits
    * the decision before it calls what it wraps, and a Diff_Part written after that decision would
@@ -333,6 +437,7 @@ function effectfulDescriptors(ctx: ToolContext): ToolDescriptor[] {
       // applies this after the decision and before the write, so `applyHunks` never sees a hunk the
       // user unticked. `null` refuses — see `narrowToSelection` for why that arm matters.
       narrow: (args, selection) => narrowToSelection(args, selection) as MutationInput | null,
+      proposalIdentity: proposalIdOf,
     },
   );
 
@@ -380,12 +485,13 @@ function effectfulDescriptors(ctx: ToolContext): ToolDescriptor[] {
         }),
         execute: ctx.gated("workspace_run_command", "execute", async (args) =>
           asToolResult(
-            await ctx.workspace.runCommand({
+            await runCommand({
               command: args.command,
               args: args.args,
               cwd: args.cwd ?? null,
               timeoutMs: args.timeoutMs,
               ...(ctx.runId === undefined ? {} : { runId: ctx.runId }),
+              ...(ctx.abortSignal === undefined ? {} : { signal: ctx.abortSignal }),
             }),
           ),
         ),
@@ -402,15 +508,22 @@ function effectfulDescriptors(ctx: ToolContext): ToolDescriptor[] {
         inputSchema: z.object({
           command: z.string().min(1).describe("The full test command, e.g. 'pnpm'."),
           args: z.array(z.string()).default(["test"]),
+          cwd: z
+            .string()
+            .nullable()
+            .optional()
+            .describe("Working directory inside this run's workspace."),
           timeoutMs: z.number().int().min(1_000).max(900_000).default(600_000),
         }),
         execute: ctx.gated("workspace_run_tests", "execute", async (args) =>
           asToolResult(
-            await ctx.workspace.runCommand({
+            await runCommand({
               command: args.command,
               args: args.args,
               timeoutMs: args.timeoutMs,
+              cwd: args.cwd ?? null,
               ...(ctx.runId === undefined ? {} : { runId: ctx.runId }),
+              ...(ctx.abortSignal === undefined ? {} : { signal: ctx.abortSignal }),
             }),
           ),
         ),

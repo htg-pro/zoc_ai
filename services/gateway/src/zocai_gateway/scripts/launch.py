@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import logging
 import os
 import socket
 import sys
@@ -44,6 +45,41 @@ import uvicorn
 
 from zocai_gateway.net_guard import OFFLINE_ERROR, offline_mode_enabled
 from zocai_gateway.settings import GatewaySettings
+
+# Endpoints the desktop shell polls on a timer, whose access-log lines carry no information.
+#
+# The status bar samples `/v1/hardware` at 1 Hz and the supervisor checks `/health` every 5 s, and
+# uvicorn writes an access line for each. Desktop_Core tees this process's stdout into
+# `~/.zoc-studio/logs/agent.log`, so those two timers alone produced **16.8 MB in three minutes** —
+# roughly 100 000 lines a day that say a poll succeeded, each one a synchronous write competing with
+# whatever else the disk is doing, and (before the log grew a size cap) growing without limit.
+#
+# Filtered rather than turning access logging off: a real request failing is worth a line, and that is
+# the thing an `access_log=False` would also have taken away.
+_POLLED_PATHS = frozenset({"/health", "/v1/hardware", "/v1/hardware/stream"})
+
+
+class _DropPolledAccessLogs(logging.Filter):
+    """Drop uvicorn access records for :data:`_POLLED_PATHS`.
+
+    uvicorn formats its access line from five args — client, method, path, HTTP version, status — so the
+    path is ``record.args[2]``. Anything not shaped that way is passed through rather than guessed at: a
+    filter that swallowed records it did not understand would be a silent hole in the access log.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not isinstance(args, tuple) or len(args) < 3:
+            return True
+        path = str(args[2]).split("?", 1)[0]
+        return path not in _POLLED_PATHS
+
+
+def silence_polled_access_logs() -> None:
+    """Install :class:`_DropPolledAccessLogs` on ``uvicorn.access``, at most once."""
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(existing, _DropPolledAccessLogs) for existing in access.filters):
+        access.addFilter(_DropPolledAccessLogs())
 
 __all__ = [
     "LAZY_INDEX_FLAG",
@@ -68,8 +104,8 @@ USER_MCP_CONFIG_ENV_VAR = "ZOC_STUDIO_MCP_USER_CONFIG"
 MCP_SERVER_FLAG = "--mcp-server"
 LAZY_INDEX_FLAG = "--lazy-index"
 LAZY_INDEX_ENV_VAR = "ZOC_STUDIO_LAZY_INDEX"
-_BUNDLED_MCP_SERVERS = frozenset({"web_search", "docs", "git_history"})
-_NETWORK_MCP_SERVERS = frozenset({"web_search", "docs"})
+_BUNDLED_MCP_SERVERS = frozenset({"web_search", "docs", "git_history", "browser_research"})
+_NETWORK_MCP_SERVERS = frozenset({"web_search", "docs", "browser_research"})
 
 HELP_TEXT = """zoc-studio-agent (Zoc AI Gateway sidecar)
 
@@ -174,10 +210,21 @@ def main() -> int:
     free.
     """
     args = sys.argv[1:]
+    if args and args[0] == "--chromium-pipe":
+        # Private subprocess adapter; no shell/evaluate or general command
+        # dispatcher. The adapter validates the trusted system browser path.
+        module = importlib.import_module("mcp_servers._chromium_pipe")
+        chromium_pipe_main = getattr(module, "main", None)
+        if not callable(chromium_pipe_main):
+            return 3
+        result = chromium_pipe_main(args[1:])
+        if not isinstance(result, int) or isinstance(result, bool) or not 0 <= result <= 255:
+            return 3
+        return result
     if args and args[0] == MCP_SERVER_FLAG:
         if len(args) != 2:
             print(
-                "usage: zoc-studio-agent --mcp-server <web_search|docs|git_history>",
+                "usage: zoc-studio-agent --mcp-server <web_search|docs|git_history|browser_research>",
                 file=sys.stderr,
             )
             return 2
@@ -227,6 +274,7 @@ async def _serve(
         mcp_user_config_path=resolve_user_mcp_config_path(),
     )
     config = uvicorn.Config(app, host=settings.host, port=port, log_level="info")
+    silence_polled_access_logs()
     server = uvicorn.Server(config)
     serve_task = asyncio.create_task(server.serve(sockets=[sock]))
 

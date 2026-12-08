@@ -80,7 +80,7 @@ export function validateRunRequest(params: {
     return {
       ok: false,
       code: "no_workspace",
-      message: `No workspace is open. Open a project folder before using ${
+      message: `No workspace is open. Open a workspace folder before using ${
         params.mode === "plan" ? "Plan" : "Agent"
       } mode.`,
     };

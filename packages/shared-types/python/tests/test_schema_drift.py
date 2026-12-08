@@ -38,8 +38,18 @@ TS_DIR = REPO_ROOT / "packages" / "shared-types" / "typescript" / "src"
 
 #: Every file the generator emits. R7.4 covers the whole directory, not just the
 #: module this milestone adds, so the hand-edit case is parameterised across all
-#: three rather than asserted once against `message-parts.ts`.
-GENERATED = ("index.ts", "agent-events.ts", "message-parts.ts", "model-catalog.ts")
+#: generated contracts rather than asserted once against `message-parts.ts`.
+GENERATED = (
+    "index.ts",
+    "agent-events.ts",
+    "message-parts.ts",
+    "model-catalog.ts",
+    "runtime-contracts.ts",
+    "persistence-contracts.ts",
+    "knowledge-contracts.ts",
+    "task-contracts.ts",
+    "search-contracts.ts",
+)
 
 requires_pnpm = pytest.mark.skipif(
     shutil.which("pnpm") is None, reason="pnpm is not on PATH in this environment"
@@ -47,7 +57,10 @@ requires_pnpm = pytest.mark.skipif(
 
 
 def _scripts() -> dict[str, str]:
-    return json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]
+    scripts: dict[str, str] = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))[
+        "scripts"
+    ]
+    return scripts
 
 
 def _argv(script: str) -> list[str]:
@@ -101,7 +114,9 @@ def test_build_gate_wires_the_schema_step() -> None:
 def test_the_registry_covers_every_generated_file() -> None:
     """A registered module that emits no file is a silently missing gate."""
     sys.path.insert(0, str(REPO_ROOT / "packages" / "shared-types" / "scripts"))
-    import generate_ts
+    from importlib import import_module
+
+    generate_ts = import_module("generate_ts")
 
     assert {path.name for path in generate_ts.generated_files()} == set(GENERATED)
 
@@ -135,9 +150,9 @@ def test_hand_edit_is_detected(name: str) -> None:
     try:
         target.write_text(original + "\nexport type HandEditedDrift = true;\n", encoding="utf-8")
         result = _run("schema:check")
-        assert (
-            result.returncode == 1
-        ), f"schema:check accepted a hand-edited {name}; the drift gate is not actually gating"
+        assert result.returncode == 1, (
+            f"schema:check accepted a hand-edited {name}; the drift gate is not actually gating"
+        )
         assert name in result.stderr
     finally:
         target.write_text(original, encoding="utf-8")

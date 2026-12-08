@@ -1,13 +1,14 @@
 {
   "name": "@zoc-studio/agent-runtime",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "type": "module",
-  "description": "Zoc AI Agent_Runtime — loopback Node process owning the AI SDK tool loop.",
+  "description": "Zoc AI Agent_Runtime \u2014 loopback Node process owning the AI SDK tool loop.",
   "main": "./src/main.ts",
   "exports": {
     ".": "./src/main.ts",
     "./policy": "./src/permissions/capability-policy.ts",
+    "./workspace-generation": "./src/http/workspace-generation.ts",
     "./mcp/config": "./src/mcp/config.ts"
   },
   "scripts": {
@@ -16,7 +17,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && node ./scripts/bundle.mjs",
     "test": "pnpm run test:unit && pnpm run test:integration",
-    "test:unit": "vitest run src/agent src/mcp src/permissions src/providers src/tools src/http/__tests__/api.test.ts src/http/__tests__/validate.test.ts src/http/__tests__/validate.property.test.ts",
+    "test:unit": "vitest run src/agent src/hooks src/mcp src/permissions src/providers src/tools src/http/__tests__/api.test.ts src/http/__tests__/command-routes.test.ts src/http/__tests__/validate.test.ts src/http/__tests__/validate.property.test.ts src/http/__tests__/run-routes.policy.test.ts src/http/__tests__/run-contracts.test.ts",
     "test:integration": "vitest run src/__tests__/composition.integration.test.ts src/__tests__/idle-memory.test.ts src/http/__tests__/admission.property.test.ts src/http/__tests__/benchmark-routes.test.ts src/http/__tests__/catalogue-routes.test.ts src/http/__tests__/commit-message-routes.test.ts src/http/__tests__/compaction-routes.test.ts src/http/__tests__/editor-routes.test.ts src/http/__tests__/handshake.integration.test.ts src/http/__tests__/offline-gate.integration.test.ts src/http/__tests__/permission-routes.test.ts src/http/__tests__/run-routes.test.ts src/http/__tests__/slot-admission.integration.test.ts --fileParallelism=false --minWorkers=1 --maxWorkers=1",
     "test:watch": "vitest",
     "format": "prettier --write \"src/**/*.ts\"",

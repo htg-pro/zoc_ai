@@ -20,9 +20,8 @@ import type { Diagnostic, Severity } from "@/lib/problem-matchers";
 import type { ServerName } from "./lsp-registry";
 
 /**
- * The minimal shape of an LSP diagnostic as parsed by `vscode-languageclient`
- * before it reaches the `handleDiagnostics` middleware. Only the fields the
- * bridge maps are modeled; anything else on the wire object is ignored.
+ * The wire fields the diagnostics store consumes. The Monaco middleware restores
+ * the protocol severity after the language client converts it to VS Code severity.
  */
 export interface LspDiagnostic {
   range: { start: { line: number; character: number }; end?: unknown };

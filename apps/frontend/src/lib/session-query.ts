@@ -92,8 +92,19 @@ export function groupSessions(
   return groups;
 }
 
-/** Case-insensitive substring match on title or model metadata (R2.7). */
-export function matchesSearch(session: Session, query: string): boolean {
+/**
+ * Case-insensitive substring match on title or model metadata (R2.7).
+ *
+ * Typed on the two fields it reads rather than on `Session`, so the Activity screen's run rows —
+ * `AgentRunSummary`, which carries a title and a model tier and none of a session's other twenty fields —
+ * can be searched by the same rule. Widening the parameter changes no behaviour and removes the reason
+ * this module had no caller outside its own test: every surface with a list to search had the wrong
+ * record type for it.
+ */
+export function matchesSearch(
+  session: { title: string; model?: string | null },
+  query: string,
+): boolean {
   const q = query.trim().toLowerCase();
   if (q.length === 0) return true;
   const title = session.title.toLowerCase();

@@ -48,12 +48,17 @@ import {
 import { registerEditorRoutes, type EditorRoutesDeps } from "./editor-routes.ts";
 import { registerPermissionRoutes, type PermissionRoutesDeps } from "./permission-routes.ts";
 import { registerMcpRoutes, type McpRouteDeps } from "./mcp-routes.ts";
+import { registerCommandRoutes, type CommandRoutesDeps } from "./command-routes.ts";
 import { registerRunRoutes, type RunRoutesDeps } from "./run-routes.ts";
 import { registerSessionRoutes, type SessionRoutesDeps } from "./session-routes.ts";
+import { registerTaskRoutes } from "./task-routes.ts";
+import type { TaskCoordinator } from "../agent/task-coordinator.ts";
 import type { Router } from "./routes.ts";
 
 export interface ApiDeps {
   readonly runs: RunRoutesDeps;
+  readonly commands?: CommandRoutesDeps;
+  readonly tasks?: TaskCoordinator;
   readonly catalogue: CatalogueRoutesDeps;
   readonly benchmark: BenchmarkRoutesDeps;
   readonly sessions: SessionRoutesDeps;
@@ -66,6 +71,8 @@ export interface ApiDeps {
 
 export function registerApiRoutes(router: Router, deps: ApiDeps): void {
   registerRunRoutes(router, deps.runs);
+  if (deps.commands !== undefined) registerCommandRoutes(router, deps.commands);
+  if (deps.tasks !== undefined) registerTaskRoutes(router, deps.tasks);
   registerPermissionRoutes(router, deps.permissions);
   registerCatalogueRoutes(router, deps.catalogue);
   registerBenchmarkRoutes(router, deps.benchmark);

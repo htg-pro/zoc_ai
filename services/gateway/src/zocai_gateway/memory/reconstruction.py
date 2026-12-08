@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from zocai_gateway.log_rotation import generations
 from zocai_gateway.memory.diary_worker import DiaryEntry
 from zocai_gateway.memory.state_wrapper import Diff, FailureRecord, StateWrapper
 from zocai_gateway.stages import Stage
@@ -89,20 +90,28 @@ def read_diary_entries(diary_path: Path | str) -> list[DiaryEntry]:
     trailing line left by a connection drop or crash mid-append does not abort
     reconstruction (the rest of the log is still replayed). A missing file
     yields an empty list — there is simply nothing to reconstruct yet.
-    """
-    path = Path(diary_path)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
 
+    Reads the rotated generation as well as the live file, in write order
+    (:func:`~zocai_gateway.log_rotation.generations`), so the size cap the diary
+    now has does not shorten what a run can be reconstructed from.
+    """
     entries: list[DiaryEntry] = []
-    for line in text.splitlines():
-        if not line.strip():
+    # Every generation, oldest first (P3 item 21). The diary is capped now, and it is also the only
+    # durable record of a run — so reading just the live file would truncate the beginning of a run that
+    # was in flight when the file rolled, and a resumed run would rebuild from half its events.
+    for path in generations(Path(diary_path)):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            # A generation that vanished between the listing and the read is a rotation racing us; the
+            # entries it held are either in the next file or genuinely gone, and neither is fatal.
             continue
-        entry = _parse_line(line)
-        if entry is not None:
-            entries.append(entry)
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            entry = _parse_line(line)
+            if entry is not None:
+                entries.append(entry)
     return entries
 
 

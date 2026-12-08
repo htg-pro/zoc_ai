@@ -46,7 +46,8 @@
 
 import { contextWindowFor, modelCatalogue } from "./models.ts";
 import { outputPricePerMTok } from "./pricing.ts";
-import { isLocalProvider, type ModelRef } from "./registry.ts";
+import { cloudProviderEndpoint, isLocalProvider, type ModelRef } from "./registry.ts";
+import { builtinProviderEndpoint } from "@zoc-studio/shared-types/provider-endpoints";
 
 /**
  * The classes UR10.2 names as the minimum. Not open-ended on purpose: each member
@@ -80,8 +81,12 @@ export interface TaskRoutingInputs {
 export function routeTask(taskClass: TaskClass, inputs: TaskRoutingInputs): TaskRoute {
   const { selected } = inputs;
   const pinned = inputs.pins?.[taskClass];
-  if (pinned !== undefined && !widensEgress(selected, pinned)) {
-    return { taskClass, model: pinned, reason: "pinned" };
+  if (pinned !== undefined) {
+    const candidate = pinned.provider === selected.provider && pinned.baseUrl == null &&
+      selected.baseUrl != null ? { ...pinned, baseUrl: selected.baseUrl } : pinned;
+    if (!widensEgress(selected, candidate)) {
+      return { taskClass, model: candidate, reason: "pinned" };
+    }
   }
   if (taskClass === "reasoning") return { taskClass, model: selected, reason: "selected" };
 
@@ -93,7 +98,12 @@ export function routeTask(taskClass: TaskClass, inputs: TaskRoutingInputs): Task
 
 /** True when the candidate would send off a machine the selection never leaves. */
 function widensEgress(selected: ModelRef, candidate: ModelRef): boolean {
-  return isLocalProvider(selected.provider) && !isLocalProvider(candidate.provider);
+  if (isLocalProvider(candidate.provider)) return false;
+  return (
+    isLocalProvider(selected.provider) ||
+    (candidate.provider === selected.provider &&
+      cloudProviderEndpoint(candidate) !== cloudProviderEndpoint(selected))
+  );
 }
 
 /**
@@ -109,6 +119,7 @@ function widensEgress(selected: ModelRef, candidate: ModelRef): boolean {
 function cheapestOnProvider(selected: ModelRef): ModelRef | null {
   const selectedPrice = outputPricePerMTok(selected.provider, selected.modelId);
   if (selectedPrice === null) return null;
+  if (cloudProviderEndpoint(selected) !== builtinProviderEndpoint(selected.provider)) return null;
   const floor = contextWindowFor(selected);
 
   let best: { readonly modelId: string; readonly price: number } | null = null;
@@ -119,5 +130,5 @@ function cheapestOnProvider(selected: ModelRef): ModelRef | null {
     if (price === null || price >= selectedPrice) continue;
     if (best === null || price < best.price) best = { modelId: spec.modelId, price };
   }
-  return best === null ? null : { provider: selected.provider, modelId: best.modelId };
+  return best === null ? null : { ...selected, modelId: best.modelId };
 }

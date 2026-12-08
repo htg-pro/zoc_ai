@@ -96,6 +96,13 @@ def compare(baseline: dict[str, object], actual: dict[str, object]) -> list[str]
     """Every way `actual` is worse than `baseline`, as sentences."""
     failures: list[str] = []
 
+    # The mounted frontend now owns an explicit entry ceiling instead of a stale
+    # whole-build snapshot. Retain the legacy shape for existing comparisons.
+    if "entryMaxBytes" in baseline:
+        limit = int(baseline["entryMaxBytes"])  # type: ignore[arg-type]
+        size = int(actual["entryBytes"])  # type: ignore[arg-type]
+        return [f"entry chunk grew beyond its budget: {size:,} > {limit:,} bytes"] if size > limit else []
+
     was_count = int(baseline["chunkCount"])  # type: ignore[arg-type]
     now_count = int(actual["chunkCount"])  # type: ignore[arg-type]
     if now_count > was_count:
@@ -153,6 +160,13 @@ def run(dist: Path, baseline_path: Path, update: bool) -> int:
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
 
     failures = compare(baseline, actual)
+    if "entryMaxBytes" in baseline:
+        stems = {stem_of(path.name) for path in (dist / "assets").glob("*.js")}
+        failures.extend(
+            f"required lazy module has no separate chunk: {name}"
+            for name in baseline.get("lazyChunks", [])  # type: ignore[union-attr]
+            if name not in stems
+        )
     if failures:
         print("❌ bundle shape regressed (UR5.2)", file=sys.stderr)
         print(

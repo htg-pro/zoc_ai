@@ -9,11 +9,12 @@
  *                          event: done   data: {}              (exactly one)
  * POST /v1/inline-edit   → 200 text/event-stream
  *                          event: token  data: {"text": "…"}   (n, in order)
- *                          event: done   data: {"text": "…"}   (exactly one,
- *                                        carrying the fence-stripped replacement)
+ *                          event: done   data: {"text": "…", "complete": true}
+ *                                        (exactly one, carrying the completed replacement)
  * ```
  *
- * **Neither opens a Run.** No `seq` is allocated, no `RunRecord` is created, and the
+ * **Neither opens a Run.** Both share its inference admission queue. No `seq` is
+ * allocated, no `RunRecord` is created, and the
  * permission gate is not consulted — because neither touches the workspace. They
  * live here rather than on Workspace_Services for the one reason R6.2 gives: both
  * are provider inference calls, and provider inference happens in this process.
@@ -23,14 +24,12 @@
  * halfway through — ends with exactly one `done` and no error frame. An editor
  * ghost-text provider has nowhere to put an error: a toast on every keystroke that
  * missed is worse than no completion, and `completions-client.ts` swallows failures
- * for the same reason. Tokens already emitted stay emitted.
+ * for the same reason. Tokens already emitted stay visible, but a failed inline edit
+ * ends with an empty replacement and `complete:false` so partial code cannot be applied.
  *
- * **No `apiKey` or `baseUrl` on either body, unlike the Gateway's shapes.** R7.8
- * puts credential resolution inside the runtime, so the two fields the Python
- * requests carry are absent here and the key comes from the vault through the
- * injected {@link EditorRoutesDeps.generate}. This is the one deliberate divergence
- * from "preserve the existing shape", and it is the direction the requirement
- * forces.
+ * **Credentials are resolved inside the runtime.** The closed schemas reject
+ * `apiKey` and custom cloud endpoints. A selected loopback endpoint may accompany a
+ * local model; its supervised identity is qualified before cache lookup and dispatch.
  */
 
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -52,6 +51,9 @@ import {
 import { SSE_HEADERS } from "../agent/writer.ts";
 import type { Router } from "./routes.ts";
 import { readJsonBody, validate } from "./validate.ts";
+import { assertLoopback } from "../providers/registry.ts";
+import type { ModelQualifier } from "../agent/task-model-qualification.ts";
+import { qualifyEditorSelection } from "../agent/editor-generate.ts";
 
 /** The editor sends at most a screenful of context; 256 kB is generous for it. */
 const EDITOR_BODY_LIMIT = 256 * 1024;
@@ -60,40 +62,54 @@ const EDITOR_BODY_LIMIT = 256 * 1024;
 const modelSelection = {
   provider: z.string().max(128).nullish(),
   model: z.string().max(256).nullish(),
+  baseUrl: z.string().max(2048).nullish(),
 };
 
-/**
- * Both bodies are closed, unlike the Python requests they replace.
- *
- * `completions.py` and `inline.py` both declare `extra="ignore"`, so the Gateway
- * accepts an `apiKey` and a `baseUrl` and uses them. Closing the schema here turns
- * "the runtime ignores your credential" into "the runtime refuses it", which is
- * R7.8 enforced rather than intended. It costs nothing today — nothing calls these
- * routes until 22.11 and 22.12 repoint the editor at them — and it means the
- * clients written then cannot be written wrong.
- */
-const completionBodySchema = z.strictObject({
-  prefix: z.string().max(100_000),
-  suffix: z.string().max(100_000),
-  language: z.string().max(128).default(""),
-  filePath: z.string().max(4096).default(""),
-  ...modelSelection,
-});
+function editorEndpointAllowed(body: {
+  provider?: string | null;
+  baseUrl?: string | null;
+}): boolean {
+  if (body.baseUrl == null) return true;
+  if (body.provider !== "local-llamacpp") return false;
+  try {
+    assertLoopback(body.baseUrl);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-const inlineEditBodySchema = z.strictObject({
-  instruction: z.string().min(1).max(10_000),
-  code: z.string().max(200_000).default(""),
-  prefix: z.string().max(100_000).default(""),
-  suffix: z.string().max(100_000).default(""),
-  language: z.string().max(128).default(""),
-  filePath: z.string().max(4096).default(""),
-  ...modelSelection,
-});
+/**
+ * Closed request schemas reject credentials, unknown fields, and cloud endpoint
+ * overrides. Only a supervised local model may pin its loopback base URL.
+ */
+export const completionBodySchema = z
+  .strictObject({
+    prefix: z.string().max(100_000),
+    suffix: z.string().max(100_000),
+    language: z.string().max(128).default(""),
+    filePath: z.string().max(4096).default(""),
+    ...modelSelection,
+  })
+  .refine(editorEndpointAllowed, "Only a supervised local endpoint may be pinned.");
+
+export const inlineEditBodySchema = z
+  .strictObject({
+    instruction: z.string().min(1).max(10_000),
+    code: z.string().max(200_000).default(""),
+    prefix: z.string().max(100_000).default(""),
+    suffix: z.string().max(100_000).default(""),
+    language: z.string().max(128).default(""),
+    filePath: z.string().max(4096).default(""),
+    ...modelSelection,
+  })
+  .refine(editorEndpointAllowed, "Only a supervised local endpoint may be pinned.");
 
 export interface EditorGenerateRequest {
   readonly prompt: string;
   readonly provider: string | null;
   readonly modelId: string | null;
+  readonly baseUrl?: string | null;
   readonly temperature: number;
   readonly maxOutputTokens: number;
   readonly stopSequences: readonly string[];
@@ -114,6 +130,8 @@ export interface EditorRoutesDeps {
   /** Shared across requests, so a repeated keystroke is not a repeated call. */
   cache?: CompletionCache;
   now?: () => number;
+  /** Runs before cache hits too, so an unloaded local model cannot serve stale suggestions. */
+  qualifyModel?: ModelQualifier;
 }
 
 function tokenFrame(text: string): string {
@@ -127,6 +145,20 @@ function doneFrame(payload: Record<string, unknown>): string {
 export function registerEditorRoutes(router: Router, deps: EditorRoutesDeps): void {
   const cache = deps.cache ?? new CompletionCache();
   const now = deps.now ?? (() => Date.now());
+  const selection = async (body: {
+    provider?: string | null;
+    model?: string | null;
+    baseUrl?: string | null;
+  }) => {
+    const submitted = {
+      provider: body.provider ?? null,
+      modelId: body.model ?? null,
+      baseUrl: body.baseUrl ?? null,
+    };
+    if (deps.qualifyModel === undefined) return submitted;
+    const pinned = await qualifyEditorSelection(submitted, deps.qualifyModel);
+    return { provider: pinned.provider, modelId: pinned.modelId, baseUrl: pinned.baseUrl ?? null };
+  };
 
   router.post("/v1/completions", async ({ req, res }) => {
     const body = validate(
@@ -134,12 +166,26 @@ export function registerEditorRoutes(router: Router, deps: EditorRoutesDeps): vo
       await readJsonBody(req, EDITOR_BODY_LIMIT),
       "completion request",
     );
-    const modelId = (body.model ?? "").trim();
-    const key = { prefix: body.prefix, suffix: body.suffix, modelId };
 
     // Written before anything can fail, so every path below has exactly one
     // terminal to reach and none of them has to remember to open the stream.
     res.writeHead(200, SSE_HEADERS);
+    let selected;
+    try {
+      selected = await selection(body);
+    } catch {
+      res.end(doneFrame({}));
+      return;
+    }
+    const modelId = (selected.modelId ?? "").trim();
+    const key = {
+      prefix: body.prefix,
+      suffix: body.suffix,
+      modelId,
+      provider: selected.provider,
+      baseUrl: selected.baseUrl,
+      language: body.language,
+    };
 
     const cached = cache.get(key, now());
     if (cached !== null) {
@@ -154,8 +200,7 @@ export function registerEditorRoutes(router: Router, deps: EditorRoutesDeps): vo
 
     const collected = await drain(res, req, {
       prompt,
-      provider: body.provider ?? null,
-      modelId: body.model ?? null,
+      ...selected,
       temperature: COMPLETION_TEMPERATURE,
       maxOutputTokens: COMPLETION_MAX_TOKENS,
       stopSequences: completionStopSequences(body.language),
@@ -185,6 +230,13 @@ export function registerEditorRoutes(router: Router, deps: EditorRoutesDeps): vo
     );
 
     res.writeHead(200, SSE_HEADERS);
+    let selected;
+    try {
+      selected = await selection(body);
+    } catch {
+      res.end(doneFrame({ text: "", complete: false }));
+      return;
+    }
 
     const collected = await drain(res, req, {
       prompt: buildInlineEditPrompt({
@@ -194,8 +246,7 @@ export function registerEditorRoutes(router: Router, deps: EditorRoutesDeps): vo
         suffix: body.suffix,
         language: body.language,
       }),
-      provider: body.provider ?? null,
-      modelId: body.model ?? null,
+      ...selected,
       temperature: INLINE_EDIT_TEMPERATURE,
       maxOutputTokens: INLINE_EDIT_MAX_TOKENS,
       // No stop sequence: a replacement may legitimately contain a blank line, and
@@ -209,7 +260,12 @@ export function registerEditorRoutes(router: Router, deps: EditorRoutesDeps): vo
     // for the typing animation, this is the value Monaco applies. Stripping only
     // here is deliberate: a fence's opening line arrives in its own chunk, so a
     // per-chunk strip would have nothing to match against.
-    res.end(doneFrame({ text: stripCodeFences(collected.text) }));
+    res.end(
+      doneFrame({
+        text: collected.complete ? stripCodeFences(collected.text) : "",
+        complete: collected.complete,
+      }),
+    );
   });
 }
 
@@ -218,7 +274,7 @@ export function registerEditorRoutes(router: Router, deps: EditorRoutesDeps): vo
  *
  * Returns the concatenated text and never throws. The `catch` is the fail-quiet
  * rule: whatever went wrong, the caller still writes its single `done`, and the
- * chunks that did arrive are still the caller's to use.
+ * chunks that did arrive are preview text; only a complete result may be applied.
  */
 async function drain(
   res: ServerResponse,
@@ -227,18 +283,20 @@ async function drain(
     readonly generate: EditorRoutesDeps["generate"];
   },
 ): Promise<{ readonly text: string; readonly complete: boolean }> {
+  if (res.destroyed || req.aborted) return { text: "", complete: false };
   const controller = new AbortController();
   // The editor cancels aggressively — every keystroke supersedes the request before
   // it — so a completion whose reader has gone must stop costing tokens.
   const abort = (): void => controller.abort();
-  req.on("close", abort);
+  res.on("close", abort);
+  req.on("aborted", abort);
 
   const chunks: string[] = [];
   let complete = false;
   try {
     const { generate, ...request } = options;
     for await (const chunk of generate({ ...request, signal: controller.signal })) {
-      if (controller.signal.aborted) break;
+      if (controller.signal.aborted) continue;
       if (chunk.length === 0) continue;
       chunks.push(chunk);
       res.write(tokenFrame(chunk));
@@ -248,7 +306,8 @@ async function drain(
     // Fail quiet (R16 on the Gateway side): no error frame, tokens already sent
     // stay sent, and the caller's `done` is still the one terminal.
   } finally {
-    req.off("close", abort);
+    res.off("close", abort);
+    req.off("aborted", abort);
   }
   return { text: chunks.join(""), complete };
 }

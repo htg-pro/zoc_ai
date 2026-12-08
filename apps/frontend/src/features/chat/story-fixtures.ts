@@ -580,7 +580,7 @@ type Part = ZocUIMessage["parts"][number];
  *
  * The Zoc additions ride on `callProviderMetadata`, which is where the SDK routes a chunk's
  * `providerMetadata` for every state except the two output ones; `zocMetaOf` merges both, so one
- * field serves all four states here. The cast is `fixture-entry.tsx`'s: a tool part is eight
+ * field serves all four states here. The cast is needed because a tool part is eight
  * state-shaped variants of one type and no exported member of the union describes a literal.
  */
 function toolPartOf(entry: ToolEntryModel): Part {
@@ -709,6 +709,7 @@ function session(
     id,
     title,
     status,
+    pinned: false,
     workspace_root: workspaceRoot,
     provider: MODEL.provider,
     model: MODEL.modelId,

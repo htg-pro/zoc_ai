@@ -8,20 +8,18 @@
  * is a provider inference call, so it moves off Workspace_Services for the same reason autocomplete does
  * at 22.11 (R6.2).
  *
- * ## What is carried over verbatim, and why that is the point
- *
- * {@link consumeInlineEditStream} is unchanged: ordered `token` frames, a single terminal `done` whose
- * text is the authoritative replacement, and quiet resolution on abort. It is pure — a
+ * {@link consumeInlineEditStream} forwards ordered `token` frames and accepts a single terminal `done`
+ * whose text is the authoritative replacement. It returns no replacement after abort or truncation.
+ * It is pure — a
  * `ReadableStream<Uint8Array>` in, a string out — so it is testable without a runtime, and it is the half
- * of this module that had no reason to change. `lib/inline-edit.ts` keeps the splice, context, and patch
+ * of this module responsible for stream completion. `lib/inline-edit.ts` keeps the splice, context, and patch
  * helpers; nothing here touches them.
  *
  * ## What changed
  *
  * The credential is gone from the request type as well as from the body. R7.8 puts key resolution inside
- * the runtime, and the runtime's body schema is a `z.strictObject` — so `apiKey` and `baseUrl` would not
- * merely be ignored, they would make every ⌘K a 422. Removing them from {@link InlineEditRequest} is what
- * stops a caller reintroducing one: there is no field to set.
+ * the runtime, and the runtime's closed body schema rejects credentials and cloud endpoint overrides.
+ * The selected local endpoint travels with the model so the runtime can check its supervised identity.
  *
  * Unlike the completions client, HTTP failures **reject** rather than resolving quietly. ⌘K is a
  * deliberate gesture with a visible overlay, so there is somewhere to put an error and a user waiting for
@@ -29,6 +27,7 @@
  */
 
 import { resolveActiveModelRequestContext } from "@/lib/active-model-context";
+import { builtinProviderEndpoint, normalizeProviderEndpoint } from "@zoc-studio/shared-types/provider-endpoints";
 import { resolveRuntimeEndpoint, runtimeAuthHeaders } from "@/lib/runtime-endpoint";
 
 /** The runtime's `POST /v1/inline-edit` body, minus the credential it resolves itself. */
@@ -47,7 +46,7 @@ export interface InlineEditRequest {
 export interface StreamInlineEditOptions {
   /** Called once per `token` frame, in order, with the incremental chunk. */
   onToken?: (chunk: string) => void;
-  /** Aborts the request/stream; resolves quietly with what was received. */
+  /** Aborts the request/stream; resolves quietly without a replacement. */
   signal?: AbortSignal;
 }
 
@@ -88,13 +87,22 @@ function extractText(data: string): string {
   }
 }
 
+function extractReplacement(data: string): string {
+  try {
+    const parsed = JSON.parse(data) as { text?: unknown; complete?: unknown };
+    return parsed.complete !== false && typeof parsed.text === "string" ? parsed.text : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * PURE SSE consumer. Reads `stream`, forwarding each `token` frame's text to
  * `onToken` in order, and resolves with the final replacement carried by the
  * single terminal `done` frame. Processing stops at the first `done` frame, so
  * any trailing frames after it are ignored (single-`done` handling). If no
- * `done` arrives (a truncated stream or an abort), the ordered concatenation of
- * the received tokens is returned as a fallback. Mid-stream read errors are
+ * `done` arrives (a truncated stream or an abort), no replacement is returned.
+ * An explicit `complete:false` also refuses the replacement. Mid-stream read errors are
  * swallowed quietly, mirroring the completions client.
  */
 export async function consumeInlineEditStream(
@@ -105,7 +113,6 @@ export async function consumeInlineEditStream(
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
-  let accumulated = "";
   try {
     while (true) {
       if (signal?.aborted) break;
@@ -119,19 +126,18 @@ export async function consumeInlineEditStream(
         const frame = parseFrame(raw);
         if (frame.event === "done") {
           // Single terminal: the `done` text is the authoritative replacement.
-          return extractText(frame.data);
+          return extractReplacement(frame.data);
         }
         if (frame.event === "token") {
           const text = extractText(frame.data);
           if (text) {
-            accumulated += text; // ordered fallback if the stream truncates
             onToken?.(text);
           }
         }
       }
     }
   } catch {
-    // Abort or mid-stream network error → resolve with what we have.
+    // Abort or mid-stream network error leaves no complete replacement to apply.
   } finally {
     try {
       await reader.cancel();
@@ -139,7 +145,9 @@ export async function consumeInlineEditStream(
       /* ignore */
     }
   }
-  return accumulated;
+  // Partial replacement code is animation only. A complete `done` frame must
+  // authorize the value that the editor may apply.
+  return "";
 }
 
 /**
@@ -167,6 +175,12 @@ export async function streamInlineEdit(
     throw err instanceof Error ? err : new Error(String(err));
   }
   if (signal?.aborted) return "";
+  const { provider, baseUrl } = activeModel;
+  if (
+    provider !== null && provider !== "local-llamacpp" && baseUrl !== null &&
+    (req.provider == null || req.provider === provider) &&
+    normalizeProviderEndpoint(baseUrl) !== builtinProviderEndpoint(provider)
+  ) throw new Error("Inline edit is unavailable for this provider endpoint. Use Chat or select an editor model.");
 
   let res: Response;
   try {
@@ -177,9 +191,8 @@ export async function streamInlineEdit(
         Accept: "text/event-stream",
         ...runtimeAuthHeaders(runtime),
       },
-      // Field by field, and the model selection only. `activeModel` also carries `apiKey` and
-      // `baseUrl` — it is shared with the completions client and predates the split — so a spread
-      // here would put a credential on the wire and get the whole request rejected (R7.8).
+      // Credentials stay in the vault; only the selected local resident endpoint
+      // may travel alongside the model identity.
       body: JSON.stringify({
         instruction: req.instruction,
         code: req.code,
@@ -189,6 +202,12 @@ export async function streamInlineEdit(
         filePath: req.filePath,
         provider: req.provider ?? activeModel.provider,
         model: req.model ?? activeModel.model,
+        ...((req.provider ?? activeModel.provider) === "local-llamacpp" &&
+        req.provider == null &&
+        req.model == null &&
+        activeModel.baseUrl
+          ? { baseUrl: activeModel.baseUrl }
+          : {}),
       }),
       signal,
     });

@@ -108,7 +108,11 @@ describe("Feature: zoc-agent-chat-rebuild, task 22.11: the editor generator reso
   it("needs no key for a local model, and resolves it against the loopback default (R13.5)", async () => {
     const secrets = new EmptySecretSource();
     const { impl, calls } = fakeStream(["local"]);
-    const generate = createEditorGenerator({ secrets, streamImpl: impl });
+    const generate = createEditorGenerator({
+      secrets,
+      streamImpl: impl,
+      qualifyModel: (model) => ({ ...model, baseUrl: "http://127.0.0.1:8080/v1" }),
+    });
 
     expect(
       await collect(generate(request({ provider: "local-llamacpp", modelId: "qwen3-coder" }))),

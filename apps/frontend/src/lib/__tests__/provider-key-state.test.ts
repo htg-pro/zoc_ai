@@ -48,7 +48,7 @@ function fireSecretChange(key: string): void {
 const provider = (id: string): ProviderConfig => ({
   id,
   name: id,
-  baseUrl: "https://example.invalid/v1",
+  baseUrl: BUILTIN_PROVIDERS.find((entry) => entry.id === id)?.baseUrl ?? "https://example.invalid/v1",
   requiresKey: true,
   builtin: false,
   models: [{ id: "m", name: "M" }],

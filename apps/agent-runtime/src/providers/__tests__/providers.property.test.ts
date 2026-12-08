@@ -496,6 +496,36 @@ describe("ui-rebuild task 11.7: the resident llama.cpp endpoint is read from Des
     }
   });
 
+  it.each([
+    ["openai", "/chat/completions"],
+    ["anthropic", "/messages"],
+    ["google-ai-studio", "/chat/completions"],
+    ["groq", "/chat/completions"],
+    ["xai", "/chat/completions"],
+  ])("dispatches an edited %s endpoint using its supported API", async (provider, path) => {
+    const { targets, fetch } = recorder();
+    const baseUrl = "https://fixture.invalid/tenant/v1";
+    const resolved = resolveModel({ model: { provider, modelId: "m", baseUrl }, apiKey: "fixture", fetch });
+    expect(resolved.providerSearch).toBe(false);
+    await expect(generateText({ model: resolved.model, prompt: "hi", maxRetries: 0 })).rejects.toThrow();
+    expect(targets).toEqual([baseUrl + path]);
+  });
+
+  it("keeps Google's shipped endpoint on the native Gemini API", async () => {
+    const { targets, fetch } = recorder();
+    const baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai";
+    const resolved = resolveModel({
+      model: { provider: "google-ai-studio", modelId: "gemini-fixture", baseUrl },
+      apiKey: "fixture",
+      fetch,
+    });
+    expect(resolved.providerSearch).toBe(true);
+    await expect(generateText({ model: resolved.model, prompt: "hi", maxRetries: 0 })).rejects.toThrow();
+    expect(targets).toEqual([
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-fixture:generateContent",
+    ]);
+  });
+
   it("hands the discovered port to the transport, not the well-known one", async () => {
     process.env[ENV_KEY] = publish({ base_url: "http://127.0.0.1:41337" });
     const { targets, fetch } = recorder();

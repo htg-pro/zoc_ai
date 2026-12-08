@@ -36,10 +36,28 @@ import {
   LoadAPIKeyError,
   NoSuchModelError,
   NoSuchToolError,
+  NoOutputGeneratedError,
   TypeValidationError,
 } from "ai";
 
-import { ErrorCode, boundDetails } from "../http/errors.ts";
+import { ErrorCode, HttpError, boundDetails } from "../http/errors.ts";
+import { RuntimeBudgetExceeded } from "./runtime-controls.ts";
+
+/** A closed transport is insufficient evidence that the provider completed its answer. */
+export class ProviderResponseIncomplete extends Error {
+  readonly finishReason: string;
+
+  constructor(finishReason: string) {
+    super("The provider response did not complete.");
+    this.finishReason = finishReason;
+    this.name = "ProviderResponseIncomplete";
+  }
+}
+
+export function assertProviderCompletion(finishReason: string): void {
+  if (finishReason !== "stop" && finishReason !== "tool-calls")
+    throw new ProviderResponseIncomplete(finishReason);
+}
 
 /** The envelope, minus the HTTP status an `HttpError` would add. */
 export interface ZocFailure {
@@ -139,7 +157,7 @@ function nameOf(error: unknown): string {
 export function isAbortFailure(error: unknown): boolean {
   return causes(error).some((link) => {
     const name = nameOf(link);
-    return name === "AbortError" || name === "TimeoutError" || errnoOf(link) === "ABORT_ERR";
+    return name === "AbortError" || errnoOf(link) === "ABORT_ERR";
   });
 }
 
@@ -193,12 +211,109 @@ export function classifyRunError(error: unknown, subject: FailureSubject = {}): 
     };
   }
 
+  const budget = causes(error).find(
+    (link): link is RuntimeBudgetExceeded => link instanceof RuntimeBudgetExceeded,
+  );
+  if (budget !== undefined)
+    return {
+      code: ErrorCode.BUDGET_EXCEEDED,
+      message: budget.message,
+      details: null,
+      retryable: false,
+    };
+
+  const tokenizer = causes(error).find(
+    (link): link is HttpError =>
+      link instanceof HttpError && link.envelope.code === ErrorCode.TASK_TOKENIZER_UNAVAILABLE,
+  );
+  if (tokenizer !== undefined)
+    return {
+      code: tokenizer.envelope.code,
+      message: tokenizer.envelope.message,
+      details: null,
+      retryable: true,
+    };
+
+  const credentialChanged = causes(error).find(
+    (link): link is HttpError =>
+      link instanceof HttpError && link.envelope.code === ErrorCode.NO_KEY_CONFIGURED,
+  );
+  if (credentialChanged !== undefined)
+    return {
+      code: ErrorCode.NO_KEY_CONFIGURED,
+      message: credentialChanged.envelope.message,
+      details: null,
+      retryable: false,
+    };
+
+  const incomplete = causes(error).find(
+    (link): link is ProviderResponseIncomplete => link instanceof ProviderResponseIncomplete,
+  );
+  if (incomplete !== undefined) {
+    if (incomplete.finishReason === "content-filter")
+      return {
+        code: ErrorCode.PROVIDER_CONTENT_FILTERED,
+        message: `${label(subject)} declined to finish this request.`,
+        details: null,
+        retryable: false,
+      };
+    return {
+      code: ErrorCode.MODEL_UNAVAILABLE,
+      message:
+        incomplete.finishReason === "length"
+          ? "The model reached its output limit. Continue from the saved partial answer."
+          : "The model response ended before completion. Restore the model service and continue from the saved partial answer.",
+      details: null,
+      retryable: true,
+    };
+  }
+
+  const unqualified = causes(error).find(
+    (link): link is HttpError =>
+      link instanceof HttpError &&
+      [
+        "local_model_unavailable",
+        "task_model_unavailable",
+        "local_model_supervisor_unavailable",
+      ].includes(link.envelope.code),
+  );
+  if (unqualified !== undefined)
+    return {
+      code: unqualified.envelope.code,
+      message:
+        unqualified.envelope.code === "local_model_supervisor_unavailable"
+          ? unqualified.message
+          : "The selected local model is unavailable. Load it again before explicitly continuing this conversation.",
+      details: null,
+      retryable: true,
+    };
+
+  if (NoOutputGeneratedError.isInstance(error))
+    return {
+      code: ErrorCode.MODEL_UNAVAILABLE,
+      message:
+        "The model returned no completed response. Restore the model service before trying again.",
+      details: null,
+      retryable: true,
+    };
+
   if (errnoOf(error) === ErrorCode.OFFLINE) {
     return {
       code: ErrorCode.OFFLINE,
       message: "Offline mode blocked the provider request before it left this machine.",
       details: null,
       retryable: false,
+    };
+  }
+
+  // AbortSignal.timeout() rejects with TimeoutError. It is a provider deadline,
+  // not a user cancellation, and must retain the retry/fallback path.
+  if (causes(error).some((link) => nameOf(link) === "TimeoutError")) {
+    return {
+      code: ErrorCode.MODEL_UNAVAILABLE,
+      message: `${label(subject)} did not answer in time.`,
+      details: "TimeoutError",
+      retryable: true,
     };
   }
 

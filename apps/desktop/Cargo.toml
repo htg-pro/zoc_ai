@@ -15,17 +15,30 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "zoc-studio"
 path = "src/main.rs"
 
+[features]
+signed-update-qualification = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# `devtools` so the inspector exists in a release build too, which is what makes Settings → Developer's
+# toggle a real control rather than a debug-only one. It pulls in no new crate — only
+# `tauri-runtime/devtools`, already in the tree — and webkit2gtk/WebView2 ship the inspector regardless;
+# the feature is what exposes `open_devtools()` outside `debug_assertions`.
+tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+# Use the updater plugin's existing request and signature formats for the signed feed.
+base64 = "=0.22.1"
+minisign-verify = "=0.2.5"
+reqwest-updater = { package = "reqwest", version = "=0.13.4", default-features = false }
+rustls = { version = "=0.23.40", default-features = false, features = ["ring"] }
+semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
@@ -34,6 +47,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 once_cell = "1"
+# Process identity for the backend lease (P3 item 19): a pid alone is not an identity, and
+# `Process::start_time` is what separates "the child I spawned last run" from a recycled pid belonging
+# to something else. Same pinned version `hardware-probe` already uses, with only the `system` feature
+# — which is where 0.33's process table lives; there is no separate `process` feature.
+sysinfo = { version = "=0.33.1", default-features = false, features = ["system"] }
 parking_lot = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 # The features are the dependency. keyring 3 declares **no** `default` feature,
@@ -64,15 +82,29 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 # Content digests behind `base_digest`, so a stale hunk is refused rather
 # than force-applied (R10.8, R10.15).
 sha2 = "0.10"
+# Engine-registry unpacking (Settings → Runtime). Both were already in `Cargo.lock` as the updater
+# plugin's own archive readers, so this adds a direct dependency on crates the build already compiled
+# rather than a new one. The Windows `.zip` builds go through `tar.exe` instead — see
+# `engine_install::extract_zip` for why the `zip` crate is not here.
+tar = "0.4"
+flate2 = "1"
 notify = "6"
 notify-debouncer-mini = "0.4"
 dirs = "5"
 getrandom = "=0.2.17"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 similar = "2"
+tempfile = "3.10"
 zoc-studio-hotpath = { path = "../../crates/hotpath" }
 hardware-probe = { path = "../../crates/hardware-probe" }
 
+[target.'cfg(unix)'.dependencies]
+# Non-following, non-blocking preimage reads refuse symlink/FIFO replacement races.
+libc = "0.2"
+
 [dev-dependencies]
-tempfile = "3.10"
 proptest = "1"
+# Test-only: a listener with a one-deep accept queue, which is how `updater.rs`'s connect-timeout guard
+# builds a local black hole instead of depending on a public address that drops SYNs. Already in the
+# lockfile as a transitive dependency of tokio/reqwest, so this adds nothing to the build graph.
+socket2 = "0.6"

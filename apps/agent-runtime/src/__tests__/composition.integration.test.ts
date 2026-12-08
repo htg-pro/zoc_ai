@@ -40,6 +40,8 @@ import {
   type AuxTaskRequest,
 } from "../agent/aux-generate.ts";
 import type { RuntimeEnv } from "../main.ts";
+import { WorkspaceClient } from "../tools/workspace-client.ts";
+import type { TranscriptSnapshot } from "@zoc-studio/shared-types";
 
 const TOKEN = "composition-token-0123456789abc";
 
@@ -51,6 +53,58 @@ const env: RuntimeEnv = {
 
 let server: Server;
 let port = 0;
+
+/** The composed run still traverses its revision-aware persistence boundary. */
+function memoryWorkspace(): WorkspaceClient {
+  const workspace = new WorkspaceClient({ bridgeUrl: null, servicesUrl: null, token: TOKEN });
+  const snapshots = new Map<string, TranscriptSnapshot>();
+  const operations = new Map<string, string>();
+  const snapshot = (sessionId: string): TranscriptSnapshot =>
+    snapshots.get(sessionId) ?? {
+      schemaVersion: 1,
+      revision: 0,
+      messages: [],
+      runJournal: [],
+      checkpoints: [],
+      recovery: null,
+    };
+  workspace.transcriptSnapshot = async (sessionId) => ({
+    ok: true,
+    value: structuredClone(snapshot(sessionId)),
+  });
+  workspace.transcriptOperations = async (sessionId, request) => {
+    const key = JSON.stringify([sessionId, request.operationId]);
+    const digest = JSON.stringify(request.operations);
+    const current = snapshot(sessionId);
+    if (operations.has(key)) {
+      if (operations.get(key) !== digest) throw new Error("Conflicting test operation identity");
+      return { ok: true, value: structuredClone(current) };
+    }
+    if (request.expectedRevision !== current.revision)
+      return {
+        ok: false,
+        code: "transcript_revision_conflict",
+        message: "Revision conflict",
+        retryable: false,
+      };
+    const next = structuredClone(current);
+    for (const operation of request.operations) {
+      if (operation.type === "append-message") next.messages.push(operation.message);
+      else if (operation.type === "update-message") {
+        const message = next.messages.find((row) => row.id === operation.messageId);
+        if (!message) throw new Error("Missing test message");
+        Object.assign(message, operation.patch);
+      } else if (operation.type === "append-run-event") next.runJournal.push(operation.event);
+      else if (operation.type === "set-checkpoint") next.checkpoints.push(operation.checkpoint);
+      else next.draft = operation.draft;
+    }
+    next.revision++;
+    snapshots.set(sessionId, next);
+    operations.set(key, digest);
+    return { ok: true, value: structuredClone(next) };
+  };
+  return workspace;
+}
 
 function listen(route: ReturnType<typeof buildRuntimeRoutes>): Promise<void> {
   server = createServer(createRequestListener(createAdmission({ token: TOKEN }), route));
@@ -253,8 +307,20 @@ describe("Slot admission through the composed table", () => {
   it("queues the fourth Run at position 1", async () => {
     // A local provider needs no key, so these Runs get past `plan` and actually reach
     // admission — which is the only way to exercise the Slot manager through HTTP.
+    let releaseHistory!: () => void;
+    const history = new Promise<readonly unknown[]>((resolve) => {
+      releaseHistory = () => resolve([]);
+    });
     await listen(
-      buildRuntimeRoutes({ env, slots: new SlotManager({ capacity: 3, isLocal: () => false }) }),
+      buildRuntimeRoutes({
+        env,
+        workspace: memoryWorkspace(),
+        // Hold real admitted runs at history loading; a missing service must not
+        // fail them early and free the slots this assertion is intended to test.
+        loadTranscript: () => history,
+        slots: new SlotManager({ capacity: 3, isLocal: () => false }),
+        qualifyLocalModel: (model) => model,
+      }),
     );
 
     const submissions = await Promise.all(
@@ -277,6 +343,12 @@ describe("Slot admission through the composed table", () => {
     const positions = submissions.map((submission) => submission.body.queuePosition);
     expect(positions.filter((position) => position === null)).toHaveLength(3);
     expect(positions.filter((position) => position === 1)).toHaveLength(1);
+    await Promise.all(
+      submissions.map((submission) =>
+        call("POST", `/v1/runs/${String(submission.body.runId)}/cancel`),
+      ),
+    );
+    releaseHistory();
   });
 });
 
@@ -371,7 +443,9 @@ describe("[Guard] the automatic fold runs on the routed model (R34.1, UR10.3)", 
     await listen(
       buildRuntimeRoutes({
         env,
+        workspace: memoryWorkspace(),
         auxGenerate: aux,
+        qualifyLocalModel: (model) => model,
         loadTranscript: async () => transcript(20, 2_000),
         providerFetchImpl: async () =>
           new Response(JSON.stringify({ error: { message: "no model loaded" } }), {

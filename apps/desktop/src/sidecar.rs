@@ -37,6 +37,9 @@ struct Termination {
 struct SpawnedSidecar {
     port: u16,
     termination: oneshot::Receiver<Termination>,
+    /// Exact Python endpoint supplied to this runtime launch. A dependency restart invalidates it.
+    workspace_services_port: Option<u16>,
+    launched_workspace: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,9 +104,22 @@ pub struct AgentSupervisor {
     pub child: Mutex<Option<CommandChild>>,
     pub shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
     restart_notify: Notify,
+    // Dedicated research consent key, shared only with the two trusted
+    // sidecars. Never serialized with status or handed to the renderer.
+    research_grant_key: Mutex<Option<String>>,
 }
 
 impl AgentSupervisor {
+    fn research_grant_key(&self) -> Result<String> {
+        let mut held = self.research_grant_key.lock();
+        if let Some(key) = held.as_ref() {
+            return Ok(key.clone());
+        }
+        let key = mint_runtime_token()?;
+        *held = Some(key.clone());
+        Ok(key)
+    }
+
     pub fn current(&self) -> AgentStatus {
         self.status.lock().clone()
     }
@@ -134,7 +150,14 @@ impl AgentSupervisor {
             let _ = tx.send(true);
         }
         if let Some(child) = self.child.lock().take() {
+            // The pid is read before the kill: afterwards the handle is consumed and the record could
+            // only be dropped by role, which is not what a record is keyed by.
+            let pid = child.pid();
             let _ = child.kill();
+            // A clean exit leaves nothing to reap (P3 item 19). Not required for correctness — a dead
+            // pid classifies as `Vanished` — but a lease that only ever lists children that really are
+            // running is the difference between a log line an operator can trust and one they ignore.
+            crate::backend_lease::forget_pid(&crate::backend_lease::default_path(), pid);
         }
         let mut status = self.status.lock();
         status.running = false;
@@ -252,6 +275,13 @@ async fn spawn_once<R: Runtime>(
     let mut cmd = shell
         .sidecar("zoc-studio-agent")
         .context("sidecar binary not configured")?;
+    cmd = cmd.env("ZOC_RESEARCH_GRANT_KEY", sup.research_grant_key()?);
+    cmd = cmd.env(
+        "ZOC_STUDIO_CANONICAL_RUNTIME_PATH",
+        crate::canonical_runtime_descriptor::path()?
+            .to_string_lossy()
+            .to_string(),
+    );
     // Bundled hotpath sits next to the main executable (Tauri externalBin
     // layout). Pin the agent to that path so we never fall back to PATH or
     // a developer's repo target/ when running an installed build.
@@ -279,6 +309,15 @@ async fn spawn_once<R: Runtime>(
         );
     }
     let (mut events, child) = cmd.spawn().context("failed to spawn agent sidecar")?;
+    // Recorded before the handshake, not after it: a child that dies between spawn and its port line is
+    // exactly the one that can be left behind, and a record written only on success would miss it
+    // (P3 item 19).
+    crate::backend_lease::record_child(
+        &crate::backend_lease::default_path(),
+        crate::backend_lease::WORKSPACE_SERVICES,
+        child.pid(),
+        &crate::backend_lease::LiveTable,
+    );
     *sup.child.lock() = Some(child);
 
     let mut log = open_log(log_path).ok();
@@ -324,7 +363,12 @@ async fn spawn_once<R: Runtime>(
                                         });
                                     }
                                 });
-                                return Ok(SpawnedSidecar { port, termination });
+                                return Ok(SpawnedSidecar {
+                                    port,
+                                    termination,
+                                    workspace_services_port: None,
+                                    launched_workspace: None,
+                                });
                             }
                             Ok(_) => {
                                 tracing::warn!(
@@ -358,7 +402,7 @@ async fn spawn_once<R: Runtime>(
     anyhow::bail!("agent sidecar stream ended before announcing port")
 }
 
-fn record_sidecar_output(log: &mut Option<std::fs::File>, buf: &[u8]) -> Vec<String> {
+fn record_sidecar_output(log: &mut Option<SidecarLog>, buf: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(buf);
     let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
     for piece in &lines {
@@ -367,9 +411,9 @@ fn record_sidecar_output(log: &mut Option<std::fs::File>, buf: &[u8]) -> Vec<Str
     lines
 }
 
-fn record_sidecar_message(log: &mut Option<std::fs::File>, message: &str) {
+fn record_sidecar_message(log: &mut Option<SidecarLog>, message: &str) {
     if let Some(file) = log {
-        let _ = writeln!(file, "{} {}", chrono::Utc::now().to_rfc3339(), message);
+        file.write_line(message);
     }
     tracing::debug!(target: "agent_sidecar", "{}", message);
 }
@@ -629,11 +673,108 @@ pub fn agent_restart(state: tauri::State<'_, Arc<AgentSupervisor>>) {
     state.restart();
 }
 
-fn open_log(path: &std::path::Path) -> Result<std::fs::File> {
-    Ok(std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?)
+/// Size at which a sidecar log is rolled aside. Two files of this, so the on-disk cost is bounded at
+/// 16 MiB per sidecar.
+///
+/// It needed a number because there was none. `tail_lines` above claims "agent logs are rotated by size
+/// elsewhere"; nothing rotated them anywhere, and the result was measured rather than guessed: the
+/// Python service logs a uvicorn access line for every request, the status bar polls `/v1/hardware` at
+/// 1 Hz and `/health` every 5 s, and Desktop_Core tees all of it here — **16.8 MB in three minutes**,
+/// growing without limit, every line a synchronous append competing with whatever else the disk is
+/// doing. `record_sidecar_output` is also what `tail_lines` reads for a crash report, and reading a
+/// multi-gigabyte file to keep its last 200 lines is its own problem.
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Open a sidecar log for appending, rolling it aside first if it has grown past [`MAX_LOG_BYTES`].
+///
+/// One generation is kept (`agent.log.1`), which is what makes the cost bounded rather than merely
+/// slower to grow. Rotation failures are ignored on purpose: a log that cannot be rolled must still be
+/// writable, because the alternative is a sidecar that will not start over a housekeeping error.
+fn open_log(path: &std::path::Path) -> Result<SidecarLog> {
+    SidecarLog::open(path)
+}
+
+/// A sidecar log that rotates itself and refuses to write a pathological line.
+///
+/// The size is tracked rather than re-`stat`ed, because the write path runs per line at whatever rate
+/// the child emits and a syscall per line to ask how big the file is would be its own regression.
+struct SidecarLog {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    written: u64,
+}
+
+impl SidecarLog {
+    fn open(path: &std::path::Path) -> Result<Self> {
+        Self::rotate_if_full(path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        let written = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            written,
+        })
+    }
+
+    fn rotate_if_full(path: &std::path::Path) {
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= MAX_LOG_BYTES) {
+            let _ = std::fs::rename(path, path.with_extension("log.1"));
+        }
+    }
+
+    /// Append one line, truncating it to [`MAX_LOG_LINE_BYTES`] and rolling the file when it is full.
+    fn write_line(&mut self, message: &str) {
+        let clipped = clip_log_line(message);
+        let stamp = chrono::Utc::now().to_rfc3339();
+        if writeln!(self.file, "{stamp} {clipped}").is_ok() {
+            self.written += stamp.len() as u64 + clipped.len() as u64 + 2;
+        }
+        if self.written < MAX_LOG_BYTES {
+            return;
+        }
+        // Mid-session roll: the handle is held for the life of the child, so checking only at spawn
+        // would bound the steady state across restarts and not a single long session.
+        Self::rotate_if_full(&self.path);
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            self.file = file;
+            self.written = 0;
+        }
+    }
+}
+
+/// Longest single line a sidecar may write.
+///
+/// A child can emit one enormous line, and one did: `shutil.copytree` raises a single exception naming
+/// **every** file it failed to copy, which on an out-of-space copy of a large tree was a 16 MB log line.
+/// The producer is fixed at its source, but the log is the shared choke point and a line this long is
+/// pathological whatever emitted it — it defeats `tail_lines`, and it is written to the same disk whose
+/// exhaustion usually caused it.
+const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+
+/// `message`, or its first [`MAX_LOG_LINE_BYTES`] with a marker saying what was dropped.
+///
+/// Cut on a character boundary, because a sidecar's stderr is arbitrary bytes lossily decoded and
+/// slicing a multi-byte character in half panics.
+fn clip_log_line(message: &str) -> std::borrow::Cow<'_, str> {
+    if message.len() <= MAX_LOG_LINE_BYTES {
+        return std::borrow::Cow::Borrowed(message);
+    }
+    let mut end = MAX_LOG_LINE_BYTES;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!(
+        "{}… [{} more bytes on one line, dropped]",
+        &message[..end],
+        message.len() - end
+    ))
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -766,6 +907,7 @@ impl AgentRuntimeSupervisor {
     pub fn restart(&self) {
         {
             let mut status = self.status.lock();
+            crate::canonical_runtime_descriptor::invalidate();
             status.running = false;
             status.port = None;
             status.status = AgentPhase::Starting;
@@ -784,11 +926,15 @@ impl AgentRuntimeSupervisor {
             let _ = tx.send(true);
         }
         if let Some(child) = self.child.lock().take() {
+            let pid = child.pid();
             let _ = child.kill();
+            // See the Python supervisor's `shutdown` (P3 item 19).
+            crate::backend_lease::forget_pid(&crate::backend_lease::default_path(), pid);
         }
         // Drop the token on the way out so a post-shutdown reader gets nothing.
         *self.token.lock() = None;
         let mut status = self.status.lock();
+        crate::canonical_runtime_descriptor::invalidate();
         status.running = false;
         status.status = AgentPhase::Stopped;
     }
@@ -817,7 +963,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// reviewer of a security-relevant change can read all of it.
 fn base64url_nopad(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((bytes.len() * 4 + 2) / 3);
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -854,11 +1000,45 @@ fn runtime_log_file_path() -> std::path::PathBuf {
     base.join("agent-runtime.log")
 }
 
+fn workspace_services_port(python: &AgentSupervisor) -> Option<u16> {
+    let status = python.status.lock();
+    status
+        .port
+        .filter(|port| *port > 0 && status.running && status.status == AgentPhase::Running)
+}
+
+async fn workspace_services_ready(python: &AgentSupervisor) -> u16 {
+    loop {
+        if let Some(port) = workspace_services_port(python) {
+            return port;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The child receives its service URL through an immutable launch environment. Observe the
+/// authoritative Python supervisor while it runs and rebind on any endpoint transition.
+async fn workspace_services_changed(
+    python: &AgentSupervisor,
+    bound_port: Option<u16>,
+) -> SidecarLoss {
+    loop {
+        if workspace_services_port(python) != bound_port {
+            return SidecarLoss {
+                reason: "workspace services endpoint changed".into(),
+                exit_code: None,
+                intentional: true,
+            };
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Spawn the Agent_Runtime supervisor task.
 ///
-/// `workspace_services_port` is read from the Python supervisor's status on
-/// every spawn rather than captured once, because the Python sidecar restarts
-/// independently and a captured port goes stale the first time it does.
+/// A ready Python endpoint is awaited before every spawn because the Python sidecar restarts
+/// independently. Waiting keeps Runs from being admitted against port 0 and then interrupted
+/// by a startup rebind. A running runtime is restarted when its endpoint changes.
 pub fn supervise_runtime<R: Runtime>(
     app: AppHandle<R>,
     sup: Arc<AgentRuntimeSupervisor>,
@@ -867,6 +1047,7 @@ pub fn supervise_runtime<R: Runtime>(
     let (tx, mut rx) = watch::channel(false);
     *sup.shutdown_tx.lock() = Some(tx);
     let log_path = runtime_log_file_path();
+    crate::canonical_runtime_descriptor::invalidate();
 
     tauri::async_runtime::spawn(async move {
         let mut backoff = MIN_BACKOFF;
@@ -902,26 +1083,68 @@ pub fn supervise_runtime<R: Runtime>(
                 }
                 continue;
             }
-            match runtime_spawn_once(&app, &sup, &python, &log_path).await {
+            let services_port = match workspace_services_port(&python) {
+                Some(port) => port,
+                None => {
+                    tracing::info!("agent runtime start deferred: waiting for workspace services");
+                    {
+                        let mut status = sup.status.lock();
+                        status.port = None;
+                        status.running = false;
+                        status.last_error = None;
+                        status.status = AgentPhase::Starting;
+                        status.crash_report = None;
+                    }
+                    let _ = app.emit("runtime://status", sup.current());
+                    backoff = MIN_BACKOFF;
+                    tokio::select! {
+                        port = workspace_services_ready(&python) => port,
+                        _ = sup.restart_notify.notified() => { continue; }
+                        _ = rx.changed() => { break; }
+                    }
+                }
+            };
+            if *rx.borrow() {
+                break;
+            }
+            match runtime_spawn_once(&app, &sup, services_port, &log_path).await {
                 Ok(mut spawned) => {
                     {
+                        let workspace = app.state::<Arc<WorkspaceState>>();
+                        let selected = workspace.root.lock();
+                        let current_root = selected
+                            .as_ref()
+                            .map(|root| root.to_string_lossy().to_string());
+                        if current_root != spawned.launched_workspace {
+                            sup.restart();
+                            continue;
+                        }
                         let mut status = sup.status.lock();
                         status.port = Some(spawned.port);
                         status.running = true;
                         status.last_error = None;
                         status.status = AgentPhase::Running;
+                        if let Some(token) = sup.token.lock().as_deref() {
+                            if let Err(error) = crate::canonical_runtime_descriptor::publish(
+                                spawned.launched_workspace.as_deref().unwrap_or_default(),
+                                Some((spawned.port, token)),
+                            ) {
+                                tracing::error!(%error, "Python canonical compatibility discovery failed");
+                            }
+                        }
                     }
                     let _ = app.emit("runtime://status", sup.current());
                     backoff = MIN_BACKOFF;
 
-                    let loss = health_poll_until_dead_inner(
-                        spawned.port,
-                        &mut rx,
-                        &sup.restart_notify,
-                        &mut spawned.termination,
-                        "agent runtime",
-                    )
-                    .await;
+                    let loss = tokio::select! {
+                        biased;
+                        loss = health_poll_until_dead_inner(
+                            spawned.port, &mut rx, &sup.restart_notify,
+                            &mut spawned.termination, "agent runtime",
+                        ) => loss,
+                        loss = workspace_services_changed(&python, spawned.workspace_services_port) => loss,
+                    };
+                    crate::canonical_runtime_descriptor::invalidate();
                     if *rx.borrow() {
                         break;
                     }
@@ -949,6 +1172,7 @@ pub fn supervise_runtime<R: Runtime>(
                     let _ = app.emit("runtime://status", sup.current());
                 }
                 Err(err) => {
+                    crate::canonical_runtime_descriptor::invalidate();
                     let exit_code = err.downcast_ref::<EarlyExit>().and_then(|e| e.code);
                     let msg = format!("{err:#}");
                     tracing::error!(error = %msg, exit_code = ?exit_code, "agent runtime spawn failed");
@@ -978,6 +1202,7 @@ pub fn supervise_runtime<R: Runtime>(
             }
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
+        crate::canonical_runtime_descriptor::invalidate();
         tracing::info!("agent runtime supervisor exiting");
     });
 }
@@ -985,7 +1210,7 @@ pub fn supervise_runtime<R: Runtime>(
 async fn runtime_spawn_once<R: Runtime>(
     app: &AppHandle<R>,
     sup: &Arc<AgentRuntimeSupervisor>,
-    python: &Arc<AgentSupervisor>,
+    services_port: u16,
     log_path: &std::path::Path,
 ) -> Result<SpawnedSidecar> {
     // Mint the token before the spawn so the child's environment can carry it
@@ -998,32 +1223,15 @@ async fn runtime_spawn_once<R: Runtime>(
         .context("agent runtime sidecar binary not configured")?;
 
     cmd = cmd.env("ZOC_RUNTIME_TOKEN", token.clone());
+    let python = app.state::<Arc<AgentSupervisor>>();
+    cmd = cmd.env("ZOC_RESEARCH_GRANT_KEY", python.research_grant_key()?);
 
-    // ui-rebuild UR10.1: the llama.cpp port is allocated by the OS per resident
-    // model, so the runtime can no longer assume 8080. The path, not the URL —
-    // this process outlives every load and unload, and the file is rewritten on
-    // each one.
+    // The supervisor waits for readiness before each launch, so the immutable URL always names
+    // a real listener. If Python changes during spawn, the endpoint monitor requests a rebind.
     cmd = cmd.env(
-        "ZOC_STUDIO_LLAMACPP_STATE_PATH",
-        crate::llama_server::runtime_state_path()
-            .to_string_lossy()
-            .to_string(),
+        "ZOC_WORKSPACE_SERVICES_URL",
+        format!("http://127.0.0.1:{services_port}"),
     );
-
-    // Workspace_Services is the retained Python surface. Reading its port here
-    // rather than at supervisor start is deliberate: it restarts on its own
-    // schedule and a captured port is stale after the first restart.
-    let services_port = python.status.lock().port;
-    let services_url = match services_port {
-        Some(port) => format!("http://127.0.0.1:{port}"),
-        // Not an error: the runtime tolerates a workspace service that is not
-        // up yet, and every workspace tool call is already written to convert a
-        // transport failure into a retryable tool result rather than a crash
-        // (R6.6). Failing the spawn here would take the whole chat surface down
-        // for a condition that resolves itself in a few hundred milliseconds.
-        None => "http://127.0.0.1:0".to_string(),
-    };
-    cmd = cmd.env("ZOC_WORKSPACE_SERVICES_URL", services_url);
 
     let workspace = app.state::<Arc<WorkspaceState>>();
     // Always `Some` in practice: the supervisor above defers the spawn entirely
@@ -1032,7 +1240,7 @@ async fn runtime_spawn_once<R: Runtime>(
         .get()
         .map(|root| root.to_string_lossy().to_string())
         .unwrap_or_default();
-    cmd = cmd.env("ZOC_STUDIO_WORKSPACE", root);
+    cmd = cmd.env("ZOC_STUDIO_WORKSPACE", root.clone());
 
     // ui-rebuild UR8: propagate only process-level enforcement here. The live
     // user setting is read from Desktop_Core between Runs; copying it into the
@@ -1062,6 +1270,14 @@ async fn runtime_spawn_once<R: Runtime>(
     }
 
     let (mut events, child) = cmd.spawn().context("failed to spawn agent runtime")?;
+    // See the note in `spawn_once`: recorded at spawn, so a child that never announces a port is still
+    // reapable next launch (P3 item 19).
+    crate::backend_lease::record_child(
+        &crate::backend_lease::default_path(),
+        crate::backend_lease::AGENT_RUNTIME,
+        child.pid(),
+        &crate::backend_lease::LiveTable,
+    );
     *sup.child.lock() = Some(child);
 
     let mut log = open_log(log_path).ok();
@@ -1108,7 +1324,12 @@ async fn runtime_spawn_once<R: Runtime>(
                                     });
                                 }
                             });
-                            return Ok(SpawnedSidecar { port, termination });
+                            return Ok(SpawnedSidecar {
+                                port,
+                                termination,
+                                workspace_services_port: Some(services_port),
+                                launched_workspace: Some(root.clone()),
+                            });
                         }
                         ReadyLine::Unusable(why) => tracing::warn!(
                             target: "agent_runtime",
@@ -1155,6 +1376,74 @@ pub fn runtime_restart(state: tauri::State<'_, Arc<AgentRuntimeSupervisor>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pathological_line_is_clipped_not_written_whole() {
+        // The 16 MB `shutil.Error` that started this: one line naming every file a copy could not
+        // write. Fixed at its producer too, but the log is the shared choke point.
+        let huge = "x".repeat(MAX_LOG_LINE_BYTES * 4);
+        let clipped = clip_log_line(&huge);
+        assert!(
+            clipped.len() < MAX_LOG_LINE_BYTES + 100,
+            "{}",
+            clipped.len()
+        );
+        assert!(clipped.contains("more bytes on one line, dropped"));
+        // An ordinary line is passed through untouched, and borrowed rather than copied.
+        assert!(matches!(
+            clip_log_line("srv: model loaded"),
+            std::borrow::Cow::Borrowed("srv: model loaded")
+        ));
+    }
+
+    #[test]
+    fn clipping_cuts_on_a_character_boundary() {
+        // A sidecar's stderr is arbitrary bytes lossily decoded, so the cut point lands mid-character
+        // sooner or later — and slicing a `str` there panics.
+        let multibyte = "é".repeat(MAX_LOG_LINE_BYTES);
+        let clipped = clip_log_line(&multibyte);
+        assert!(clipped.contains("dropped"));
+    }
+
+    #[test]
+    fn the_log_rotates_instead_of_growing_without_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.log");
+        // A file already over the cap is rolled aside when it is opened, not appended to.
+        std::fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).expect("seed");
+        let mut log = SidecarLog::open(&path).expect("open");
+        log.write_line("after rotation");
+        assert!(
+            path.with_extension("log.1").exists(),
+            "no rolled generation"
+        );
+        let fresh = std::fs::read_to_string(&path).expect("read");
+        assert!(fresh.contains("after rotation"));
+        assert!(
+            fresh.len() < 1024,
+            "the new log kept the old bytes: {}",
+            fresh.len()
+        );
+    }
+
+    #[test]
+    fn a_long_session_rotates_without_reopening() {
+        // Rotating only in `open` would bound the steady state across restarts and not one long
+        // session, which is the case that produced 16.8 MB in three minutes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runtime.log");
+        let mut log = SidecarLog::open(&path).expect("open");
+        let line = "y".repeat(4096);
+        for _ in 0..(MAX_LOG_BYTES / 4096 + 8) {
+            log.write_line(&line);
+        }
+        assert!(
+            path.with_extension("log.1").exists(),
+            "never rolled mid-session"
+        );
+        let live = std::fs::metadata(&path).expect("stat").len();
+        assert!(live < MAX_LOG_BYTES, "live log past the cap: {live}");
+    }
 
     fn temp_log(lines: usize) -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().expect("temp log");
@@ -1313,6 +1602,21 @@ mod tests {
         let a = mint_runtime_token().expect("CSPRNG");
         let b = mint_runtime_token().expect("CSPRNG");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn research_consent_key_is_private_and_stable_across_sidecar_restarts() {
+        let supervisor = AgentSupervisor::default();
+        let first = supervisor.research_grant_key().unwrap();
+        assert_eq!(first, supervisor.research_grant_key().unwrap());
+        assert_ne!(
+            first,
+            AgentSupervisor::default().research_grant_key().unwrap()
+        );
+        assert_eq!(first.len(), 43);
+        let status = serde_json::to_string(&supervisor.current()).unwrap();
+        assert!(!status.contains(&first));
+        assert!(!status.contains("research_grant_key"));
     }
 
     #[test]
@@ -1518,6 +1822,109 @@ mod tests {
         assert!(!loss.intentional);
         assert_eq!(loss.exit_code, Some(1));
         assert_eq!(loss.reason, "agent runtime exited with code 1");
+    }
+
+    #[tokio::test]
+    async fn runtime_rebinds_when_python_becomes_ready_restarts_or_changes_port() {
+        for (bound, next) in [
+            (None, Some(45123)),
+            (Some(45123), None),
+            (Some(45123), Some(45124)),
+        ] {
+            let python = AgentSupervisor::default();
+            {
+                let mut status = python.status.lock();
+                status.port = bound;
+                status.running = bound.is_some();
+                status.status = if bound.is_some() {
+                    AgentPhase::Running
+                } else {
+                    AgentPhase::Starting
+                };
+            }
+            let (loss, ()) = tokio::join!(workspace_services_changed(&python, bound), async {
+                sleep(Duration::from_millis(10)).await;
+                let mut status = python.status.lock();
+                status.port = next;
+                status.running = next.is_some();
+                status.status = if next.is_some() {
+                    AgentPhase::Running
+                } else {
+                    AgentPhase::Starting
+                };
+            },);
+            assert!(loss.intentional);
+            assert_eq!(loss.exit_code, None);
+            assert_eq!(loss.reason, "workspace services endpoint changed");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_python_endpoint_does_not_restart_the_runtime() {
+        let python = AgentSupervisor::default();
+        {
+            let mut status = python.status.lock();
+            status.port = Some(45123);
+            status.running = true;
+            status.status = AgentPhase::Running;
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(250), async {
+            tokio::join!(workspace_services_changed(&python, Some(45123)), async {
+                for restarts in 1..=5 {
+                    {
+                        let mut status = python.status.lock();
+                        status.restarts = restarts;
+                        status.last_error = Some("transient status metadata".into());
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+        })
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn runtime_waits_for_a_running_nonzero_services_endpoint() {
+        let python = AgentSupervisor::default();
+        for (port, running, phase) in [
+            (None, false, AgentPhase::Starting),
+            (Some(0), true, AgentPhase::Running),
+            (Some(45123), false, AgentPhase::Running),
+            (Some(45123), true, AgentPhase::Starting),
+        ] {
+            {
+                let mut status = python.status.lock();
+                status.port = port;
+                status.running = running;
+                status.status = phase;
+            }
+            assert_eq!(workspace_services_port(&python), None);
+        }
+        let (port, ()) = tokio::join!(workspace_services_ready(&python), async {
+            sleep(Duration::from_millis(10)).await;
+            python.status.lock().status = AgentPhase::Running;
+        });
+        assert_eq!(port, 45123);
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_the_dependency_readiness_wait() {
+        let python = AgentSupervisor::default();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (stopped, ()) = tokio::join!(
+            async {
+                tokio::select! {
+                    _ = workspace_services_ready(&python) => false,
+                    _ = shutdown_rx.changed() => true,
+                }
+            },
+            async {
+                sleep(Duration::from_millis(10)).await;
+                shutdown_tx.send(true).unwrap();
+            }
+        );
+        assert!(stopped);
     }
 
     #[tokio::test]

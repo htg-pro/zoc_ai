@@ -87,9 +87,28 @@ def test_snapshot_returns_the_documented_shape() -> None:
         "ram_total_gb",
         "gpu_vram_used_mb",
         "gpu_vram_total_mb",
+        "gpu_temp_c",
         "llm_tokens_per_second",
         "llm_inference_active",
     }
+
+
+def test_gpu_temperature_is_a_plausible_reading_or_absent() -> None:
+    """The die temperature, read from each DRM card's ``device/hwmon`` directory.
+
+    Three surfaces were built against this and starved while the probe did not
+    report it: the status bar's GPU cell, ``ResourcePanel``'s "GPU temp" row and
+    Settings → Hardware's thermal row.
+
+    Asserted as a range rather than a value, because it is a real reading off
+    whatever machine runs the suite. ``None`` is allowed and is the honest answer
+    off Linux or on a driver with no hwmon node — what is *not* allowed is ``0.0``,
+    which would draw a GPU at freezing point instead of an em dash.
+    """
+    temp = snapshot().gpu_temp_c
+    if temp is None:
+        return
+    assert 0.0 < temp < 130.0, f"implausible GPU temperature: {temp}"
 
 
 def test_snapshot_carries_caller_supplied_llm_metrics() -> None:

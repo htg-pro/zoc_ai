@@ -62,11 +62,19 @@ describe("parseRuff", () => {
     const out = [
       "src/a.py:3:1: F401 [*] `os` imported but unused",
       "src/b.py:10:5: E999 SyntaxError: invalid syntax",
+      "src/c.py:1:5: invalid-syntax: Expected an expression",
     ].join("\n");
     const d = parseRuff(out);
-    expect(d).toHaveLength(2);
+    expect(d).toHaveLength(3);
     expect(d[0]).toMatchObject({ source: "ruff", code: "F401", severity: "warning", line: 3 });
     expect(d[1].severity).toBe("error");
+    expect(d[2]).toMatchObject({
+      file: "src/c.py",
+      line: 1,
+      column: 5,
+      severity: "error",
+      message: "Expected an expression",
+    });
   });
 });
 

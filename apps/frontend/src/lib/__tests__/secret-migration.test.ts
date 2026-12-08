@@ -74,6 +74,22 @@ afterEach(() => {
   pretendTauri(false);
 });
 
+it("removes a legacy shadow but reports a failed native clear", async () => {
+  const key = "provider.fixture.api_key";
+  localStorage.setItem(PREFIX + key, "legacy fixture");
+  invoke.mockRejectedValueOnce(new Error("vault unavailable"));
+  const { secureStore, subscribeSecrets } = await loadModule();
+  const listener = vi.fn();
+  const unsubscribe = subscribeSecrets(listener);
+  try {
+    await expect(secureStore.clear(key)).rejects.toThrow("vault unavailable");
+    expect(localStorage.getItem(PREFIX + key)).toBeNull();
+    expect(listener).toHaveBeenCalledWith(key);
+  } finally {
+    unsubscribe();
+  }
+});
+
 describe("migrateSecretShadow (R14.3)", () => {
   it("moves every shadowed key into the vault and removes it", async () => {
     localStorage.setItem(`${PREFIX}provider.openai`, "sk-openai");

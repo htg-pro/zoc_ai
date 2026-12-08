@@ -71,7 +71,20 @@ async function call(
 describe("the catalogue routes", () => {
   beforeEach(async () => {
     await listen((router) =>
-      registerCatalogueRoutes(router, { toolDescriptors: () => descriptors }),
+      registerCatalogueRoutes(router, {
+        toolDescriptors: () => descriptors,
+        skills: async () => ({
+          skills: [
+            {
+              name: "commit-style",
+              description: "How this repository words its commit messages.",
+              path: ".zoc/skills/commit-style/SKILL.md",
+              source: "workspace",
+            },
+          ],
+          problems: [{ path: ".zoc/skills/broken/SKILL.md", reason: "no description" }],
+        }),
+      }),
     );
   });
 
@@ -229,5 +242,47 @@ describe("tidyTitle", () => {
 
   it("leaves an ordinary title exactly as it is", () => {
     expect(tidyTitle("Run driver cancellation")).toBe("Run driver cancellation");
+  });
+});
+
+describe("GET /v1/skills (P4 item 22)", () => {
+  beforeEach(async () => {
+    await listen((router) =>
+      registerCatalogueRoutes(router, {
+        toolDescriptors: () => descriptors,
+        skills: async () => ({
+          skills: [
+            {
+              name: "commit-style",
+              description: "How this repository words its commit messages.",
+              path: ".zoc/skills/commit-style/SKILL.md",
+              source: "workspace",
+            },
+          ],
+          problems: [{ path: ".zoc/skills/broken/SKILL.md", reason: "no description" }],
+        }),
+      }),
+    );
+  });
+
+  it("lists what exists and what could not be loaded, with no bodies", async () => {
+    const { status, body } = await call("/v1/skills");
+    expect(status).toBe(200);
+    const skills = body.skills as ReadonlyArray<Record<string, unknown>>;
+    expect(skills).toHaveLength(1);
+    expect(skills[0]).toEqual({
+      name: "commit-style",
+      description: "How this repository words its commit messages.",
+      path: ".zoc/skills/commit-style/SKILL.md",
+      // Which directory it came from, so the page can say why a user skill was shadowed.
+      source: "workspace",
+    });
+    // A skill that failed to load is reported rather than omitted: a page that silently drops it is a
+    // page that cannot explain why a skill the user wrote does nothing.
+    expect(body.problems).toEqual([
+      { path: ".zoc/skills/broken/SKILL.md", reason: "no description" },
+    ]);
+    // No body key anywhere: the response describes the catalogue, it does not ship the instructions.
+    expect(JSON.stringify(body)).not.toContain("imperative");
   });
 });

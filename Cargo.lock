@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "hardware-probe"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -7050,26 +7050,36 @@ checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[package]]
 name = "zoc-studio-desktop"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "argon2",
+ "base64 0.22.1",
  "chacha20poly1305",
  "chrono",
  "dirs 5.0.1",
+ "flate2",
  "getrandom 0.2.17",
  "hardware-probe",
  "keyring",
+ "libc",
+ "minisign-verify",
  "notify",
  "notify-debouncer-mini",
  "once_cell",
  "parking_lot",
  "proptest",
  "reqwest 0.12.28",
+ "reqwest 0.13.4",
+ "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
  "similar",
+ "socket2",
+ "sysinfo",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -7089,11 +7099,12 @@ dependencies = [
 
 [[package]]
 name = "zoc-studio-hotpath"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "clap",
  "ignore",
+ "libc",
  "notify",
  "portable-pty",
  "rayon",
@@ -7107,6 +7118,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

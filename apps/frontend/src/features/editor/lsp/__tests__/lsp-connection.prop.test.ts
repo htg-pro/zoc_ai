@@ -1,27 +1,15 @@
-// Feature: monaco-lsp-integration, Property 1: Connection URL
+// Feature: monaco-lsp-integration, Property 1: Workspace-bound connection
 // Feature: monaco-lsp-integration, Property 2: Reconnect backoff schedule
 // Feature: monaco-lsp-integration, Property 3: Disposal is authoritative
 // Feature: monaco-lsp-integration, Property 4: Close-code policy
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
-
-const resolveWorkspaceServicesEndpoint = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/workspace-services-endpoint", () => ({ resolveWorkspaceServicesEndpoint }));
-
-/**
- * The resolver returns `{port, baseUrl}` rather than a bare number. Property 4
- * generates the port and asserts it reaches the socket URL, so the two fields
- * are kept consistent here — a fixed `baseUrl` would let a regression that read
- * the wrong field still pass.
- */
-const endpoint = (port: number) => ({ port, baseUrl: `http://127.0.0.1:${String(port)}` });
 
 import {
   ABNORMAL_SERVER_TERMINATION_CLOSE_CODE,
   INITIAL_RECONNECT_MS,
   MAX_RECONNECT_MS,
   SERVER_NOT_INSTALLED_CLOSE_CODE,
-  lspConnectionUrl,
   openLspConnection,
   type LanguageServerState,
   type LspSocket,
@@ -31,13 +19,13 @@ import {
 const TRANSIENT_CLOSE_CODE = 1006;
 const SERVERS = ["typescript-language-server", "pyright", "rust-analyzer"] as const;
 
-class FakeSocket implements LspSocket {
-  onopen: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: ((event: { code: number }) => void) | null = null;
-  onerror: (() => void) | null = null;
+class FakeSocket extends EventTarget implements LspSocket {
   send = vi.fn();
   close = vi.fn();
+
+  disconnect(code: number) {
+    this.dispatchEvent(new CloseEvent("close", { code }));
+  }
 }
 
 function makeHarness() {
@@ -51,35 +39,25 @@ function makeHarness() {
   return { sockets, states, factory };
 }
 
-beforeEach(() => {
-  resolveWorkspaceServicesEndpoint.mockReset();
-  resolveWorkspaceServicesEndpoint.mockResolvedValue(endpoint(9999));
-});
-
 afterEach(() => {
   vi.useRealTimers();
 });
 
 describe("lsp-connection", () => {
-  it("Property 1: Connection URL — opens ws://127.0.0.1:{port}/v1/lsp/{server}/ws", async () => {
+  it("Property 1: opens the selected server and exact workspace", async () => {
     await fc.assert(
       fc.asyncProperty(
-        fc.integer({ min: 1, max: 65535 }),
+        fc.string({ maxLength: 40 }).map((directory) => `/work/${encodeURIComponent(directory)}`),
         fc.constantFrom(...SERVERS),
-        async (port, server) => {
-          resolveWorkspaceServicesEndpoint.mockResolvedValue(endpoint(port));
-          const opened: string[] = [];
+        async (workspaceRoot, server) => {
+          const factory = vi.fn(() => new FakeSocket());
           const conn = await openLspConnection(server, {
             onOpen: () => {},
-            onClose: () => {},
             onState: () => {},
-            socketFactory: (url) => {
-              opened.push(url);
-              return new FakeSocket();
-            },
+            workspaceRoot,
+            socketFactory: factory,
           });
-          expect(opened).toEqual([`ws://127.0.0.1:${port}/v1/lsp/${server}/ws`]);
-          expect(opened[0]).toBe(lspConnectionUrl(port, server));
+          expect(factory.mock.calls).toEqual([[server, workspaceRoot]]);
           conn.dispose();
         },
       ),
@@ -92,10 +70,8 @@ describe("lsp-connection", () => {
       fc.asyncProperty(fc.integer({ min: 1, max: 8 }), async (numCloses) => {
         vi.useFakeTimers();
         const { sockets, factory } = makeHarness();
-        resolveWorkspaceServicesEndpoint.mockResolvedValue(endpoint(9999));
         const conn = await openLspConnection("pyright", {
           onOpen: () => {},
-          onClose: () => {},
           onState: () => {},
           socketFactory: factory,
         });
@@ -103,7 +79,7 @@ describe("lsp-connection", () => {
         let expectedDelay = INITIAL_RECONNECT_MS;
         for (let i = 0; i < numCloses; i++) {
           const before = sockets.length;
-          sockets[sockets.length - 1].onclose?.({ code: TRANSIENT_CLOSE_CODE });
+          sockets[sockets.length - 1].disconnect(TRANSIENT_CLOSE_CODE);
           // Not yet reconnected 1ms before the scheduled delay…
           await vi.advanceTimersByTimeAsync(expectedDelay - 1);
           expect(sockets.length).toBe(before);
@@ -123,19 +99,19 @@ describe("lsp-connection", () => {
     const { sockets, factory } = makeHarness();
     const conn = await openLspConnection("pyright", {
       onOpen: () => {},
-      onClose: () => {},
       onState: () => {},
       socketFactory: factory,
     });
     // Grow the delay via two closes (500 → 1000 → next would be 2000).
-    sockets[sockets.length - 1].onclose?.({ code: TRANSIENT_CLOSE_CODE });
+    sockets[sockets.length - 1].disconnect(TRANSIENT_CLOSE_CODE);
     await vi.advanceTimersByTimeAsync(INITIAL_RECONNECT_MS);
-    sockets[sockets.length - 1].onclose?.({ code: TRANSIENT_CLOSE_CODE });
+    sockets[sockets.length - 1].disconnect(TRANSIENT_CLOSE_CODE);
     await vi.advanceTimersByTimeAsync(INITIAL_RECONNECT_MS * 2);
     // Open the current socket → resets delay back to 500.
-    sockets[sockets.length - 1].onopen?.();
+    sockets[sockets.length - 1].dispatchEvent(new Event("open"));
+    await Promise.resolve();
     const before = sockets.length;
-    sockets[sockets.length - 1].onclose?.({ code: TRANSIENT_CLOSE_CODE });
+    sockets[sockets.length - 1].disconnect(TRANSIENT_CLOSE_CODE);
     await vi.advanceTimersByTimeAsync(INITIAL_RECONNECT_MS - 1);
     expect(sockets.length).toBe(before);
     await vi.advanceTimersByTimeAsync(1);
@@ -153,14 +129,13 @@ describe("lsp-connection", () => {
           const { sockets, factory } = makeHarness();
           const conn = await openLspConnection("rust-analyzer", {
             onOpen: () => {},
-            onClose: () => {},
             onState: () => {},
             socketFactory: factory,
           });
           const first = sockets[0];
           if (closeBeforeDispose) {
             // Schedules a reconnect timer and nulls the current socket.
-            first.onclose?.({ code: TRANSIENT_CLOSE_CODE });
+            first.disconnect(TRANSIENT_CLOSE_CODE);
           }
           conn.dispose();
           if (!closeBeforeDispose) {
@@ -169,8 +144,7 @@ describe("lsp-connection", () => {
           }
           const countAfterDispose = sockets.length;
           for (const e of events) {
-            if (e === "close")
-              sockets[sockets.length - 1]?.onclose?.({ code: TRANSIENT_CLOSE_CODE });
+            if (e === "close") sockets[sockets.length - 1]?.disconnect(TRANSIENT_CLOSE_CODE);
             else await vi.advanceTimersByTimeAsync(MAX_RECONNECT_MS);
           }
           // No further socket was ever opened after disposal.
@@ -188,19 +162,18 @@ describe("lsp-connection", () => {
         const { sockets, states, factory } = makeHarness();
         const conn = await openLspConnection("pyright", {
           onOpen: () => {},
-          onClose: () => {},
           onState: (s) => states.push(s),
           socketFactory: factory,
         });
-        sockets[0].onopen?.(); // establish the connection first
+        sockets[0].dispatchEvent(new Event("open")); // establish the connection first
         const before = sockets.length;
         if (kind === "abnormal") {
-          sockets[0].onclose?.({ code: ABNORMAL_SERVER_TERMINATION_CLOSE_CODE });
+          sockets[0].disconnect(ABNORMAL_SERVER_TERMINATION_CLOSE_CODE);
           expect(states[states.length - 1]).toBe("starting");
           await vi.advanceTimersByTimeAsync(INITIAL_RECONNECT_MS);
           expect(sockets.length).toBe(before + 1); // reconnected with backoff
         } else if (kind === "notinstalled") {
-          sockets[0].onclose?.({ code: SERVER_NOT_INSTALLED_CLOSE_CODE });
+          sockets[0].disconnect(SERVER_NOT_INSTALLED_CLOSE_CODE);
           expect(states[states.length - 1]).toBe("error");
           await vi.advanceTimersByTimeAsync(MAX_RECONNECT_MS);
           expect(sockets.length).toBe(before); // no reconnect

@@ -99,22 +99,22 @@ export function parseEslint(output: string): Diagnostic[] {
   return out;
 }
 
-/** ruff default text output: `path:line:col: CODE message`
+/** Ruff concise output: `path:line:col: CODE message`
  *  e.g. `src/a.py:3:1: F401 [*] 'os' imported but unused` */
 export function parseRuff(output: string): Diagnostic[] {
-  const re = /^(.+?):(\d+):(\d+):\s+([A-Z]+\d+)\s+(?:\[\*\]\s+)?(.*)$/;
+  const re = /^(.+?):(\d+):(\d+):\s+([A-Z]+\d+|invalid-syntax):?\s+(?:\[\*\]\s+)?(.*)$/;
   const out: Diagnostic[] = [];
   for (const raw of output.split("\n")) {
     const m = re.exec(raw.trim());
     if (!m) continue;
-    // E9xx are syntax errors; everything else is a lint warning.
+    // Current and older Ruff releases have different syntax error identifiers.
     const code = m[4];
     out.push({
       source: "ruff",
       file: m[1],
       line: Number(m[2]),
       column: Number(m[3]),
-      severity: code.startsWith("E9") ? "error" : "warning",
+      severity: code === "invalid-syntax" || code.startsWith("E9") ? "error" : "warning",
       code,
       message: m[5].trim(),
     });
@@ -155,6 +155,17 @@ export function parseByKind(kind: CheckKind, output: string): Diagnostic[] {
     case "cargo":
       return parseCargo(output);
   }
+}
+
+/** A failed checker can print a configuration or toolchain error without a file location. */
+export function checkFailure(
+  kind: CheckKind,
+  result: { code: number; stdout: string; stderr: string },
+  findings: readonly Diagnostic[],
+): string | null {
+  if (result.code === 0 || (result.code > 0 && findings.length > 0)) return null;
+  const detail = (result.stderr.trim() || result.stdout.trim()).slice(0, 1500);
+  return `${kind} exited with code ${String(result.code)}.${detail ? ` ${detail}` : ""}`;
 }
 
 /** Count errors/warnings across a flat diagnostic list. */

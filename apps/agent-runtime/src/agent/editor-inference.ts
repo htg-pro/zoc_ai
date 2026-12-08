@@ -96,6 +96,9 @@ export interface CompletionCacheKey {
   readonly prefix: string;
   readonly suffix: string;
   readonly modelId: string;
+  readonly provider?: string | null;
+  readonly baseUrl?: string | null;
+  readonly language?: string;
 }
 
 /**
@@ -114,15 +117,22 @@ export class CompletionCache {
   }
 
   get(key: CompletionCacheKey, nowMs: number): string | null {
-    const entry = this.entries.get(serialiseKey(key));
+    const id = serialiseKey(key);
+    const entry = this.entries.get(id);
     if (entry === undefined) return null;
-    if (nowMs - entry.storedAtMs >= CACHE_TTL_MS) return null;
+    if (nowMs - entry.storedAtMs >= CACHE_TTL_MS) {
+      this.entries.delete(id);
+      return null;
+    }
     return entry.text;
   }
 
   put(key: CompletionCacheKey, text: string, nowMs: number): void {
     if (text.length === 0) return;
-    this.entries.set(serialiseKey(key), { text, storedAtMs: nowMs });
+    const id = serialiseKey(key);
+    this.entries.delete(id);
+    this.entries.set(id, { text, storedAtMs: nowMs });
+    while (this.entries.size > 256) this.entries.delete(this.entries.keys().next().value as string);
   }
 }
 
@@ -130,7 +140,14 @@ function serialiseKey(key: CompletionCacheKey): string {
   // JSON rather than a joined string: a prefix ending in the separator would
   // otherwise collide with a suffix beginning with it, and code contains every
   // separator worth choosing.
-  return JSON.stringify([key.prefix, key.suffix, key.modelId]);
+  return JSON.stringify([
+    key.prefix,
+    key.suffix,
+    key.modelId,
+    key.provider ?? null,
+    key.baseUrl ?? null,
+    key.language ?? "",
+  ]);
 }
 
 export interface InlineEditInput {

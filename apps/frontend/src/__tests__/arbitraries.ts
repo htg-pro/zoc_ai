@@ -97,6 +97,7 @@ export const arbSession: fc.Arbitrary<Session> = fc.record({
   id: arbId,
   title: fc.string({ maxLength: 30 }),
   status: arbSessionStatus,
+  pinned: fc.boolean(),
   workspace_root: fc.string({ maxLength: 20 }),
   provider: fc.option(fc.string({ maxLength: 10 }), { nil: null }),
   model: fc.option(fc.string({ maxLength: 16 }), { nil: null }),

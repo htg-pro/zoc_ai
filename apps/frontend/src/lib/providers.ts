@@ -31,6 +31,12 @@
  * falls through to its default-window chain.
  */
 
+import {
+  builtinProviderEndpoint,
+  endpointProviderKeyName,
+  legacyProviderKeyName,
+  normalizeProviderEndpoint,
+} from "@zoc-studio/shared-types/provider-endpoints";
 import { secureStore, subscribeSecrets } from "./secure-store";
 
 export interface ProviderModel {
@@ -44,7 +50,7 @@ export interface ProviderModel {
 }
 
 export interface ProviderConfig {
-  /** Stable id, also the secureStore key namespace (`provider.{id}.api_key`). */
+  /** Stable id, also the secureStore key namespace. */
   id: string;
   name: string;
   /** OpenAI-compatible base URL (no trailing `/chat/completions`). */
@@ -65,7 +71,7 @@ export const BUILTIN_PROVIDERS: ProviderConfig[] = [
   {
     id: "openai",
     name: "OpenAI",
-    baseUrl: "https://api.openai.com/v1",
+    baseUrl: builtinProviderEndpoint("openai")!,
     requiresKey: true,
     builtin: true,
     models: [
@@ -78,7 +84,7 @@ export const BUILTIN_PROVIDERS: ProviderConfig[] = [
     id: "google-ai-studio",
     name: "Google AI Studio",
     // Google's OpenAI-compatible endpoint for Gemini models.
-    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    baseUrl: builtinProviderEndpoint("google-ai-studio")!,
     requiresKey: true,
     builtin: true,
     models: [
@@ -108,7 +114,7 @@ export const BUILTIN_PROVIDERS: ProviderConfig[] = [
   {
     id: "groq",
     name: "Groq",
-    baseUrl: "https://api.groq.com/openai/v1",
+    baseUrl: builtinProviderEndpoint("groq")!,
     requiresKey: true,
     builtin: true,
     models: [
@@ -130,7 +136,7 @@ export const BUILTIN_PROVIDERS: ProviderConfig[] = [
   {
     id: "xai",
     name: "xAI (Grok)",
-    baseUrl: "https://api.x.ai/v1",
+    baseUrl: builtinProviderEndpoint("xai")!,
     requiresKey: true,
     builtin: true,
     models: [
@@ -148,7 +154,7 @@ export const BUILTIN_PROVIDERS: ProviderConfig[] = [
   {
     id: "anthropic",
     name: "Anthropic",
-    baseUrl: "https://api.anthropic.com/v1",
+    baseUrl: builtinProviderEndpoint("anthropic")!,
     requiresKey: true,
     builtin: true,
     models: [
@@ -203,29 +209,43 @@ function mergeWithBuiltins(stored: ProviderConfig[]): ProviderConfig[] {
       const base = byId.get(p.id)!;
       byId.set(p.id, {
         ...base,
+        name: p.name || base.name,
         baseUrl: p.baseUrl || base.baseUrl,
-        models: p.models?.length ? p.models : base.models,
+        models: p.models ?? base.models,
         modelsFetchedAt: p.modelsFetchedAt ?? base.modelsFetchedAt,
       });
-    } else {
-      byId.set(p.id, { ...p, builtin: false });
-    }
+    } else byId.set(p.id, { ...p, models: p.models ?? [], builtin: false });
   }
   return Array.from(byId.values());
 }
 
+function storedProviders(store: Storage): ProviderConfig[] {
+  const raw = store.getItem(STORE_KEY);
+  if (raw === null) return [];
+  const rows: unknown = JSON.parse(raw);
+  if (
+    !Array.isArray(rows) ||
+    rows.some(
+      (row: unknown) =>
+        typeof row !== "object" ||
+        row === null ||
+        !("id" in row) ||
+        typeof row.id !== "string" ||
+        row.id.length === 0 ||
+        ("models" in row && !Array.isArray(row.models)),
+    )
+  ) {
+    throw new Error("Saved provider settings are unreadable.");
+  }
+  return rows as ProviderConfig[];
+}
+
 function read(): ProviderConfig[] {
-  const store = storage();
-  if (!store) return BUILTIN_PROVIDERS.map((p) => ({ ...p, models: [...p.models] }));
   try {
-    const raw = store.getItem(STORE_KEY);
-    if (!raw) return BUILTIN_PROVIDERS.map((p) => ({ ...p, models: [...p.models] }));
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed))
-      return BUILTIN_PROVIDERS.map((p) => ({ ...p, models: [...p.models] }));
-    return mergeWithBuiltins(parsed as ProviderConfig[]);
+    const store = storage();
+    return mergeWithBuiltins(store ? storedProviders(store) : []);
   } catch {
-    return BUILTIN_PROVIDERS.map((p) => ({ ...p, models: [...p.models] }));
+    return mergeWithBuiltins([]);
   }
 }
 
@@ -238,17 +258,26 @@ export function getProvidersSnapshot(): ProviderConfig[] {
   return loadProviders();
 }
 
-export function saveProviders(providers: ProviderConfig[]): void {
-  cached = providers;
+export function hasSavedProvider(id: string): boolean {
   const store = storage();
-  if (store) {
+  if (!store) throw new Error("Provider settings storage is unavailable.");
+  return storedProviders(store).some((provider) => provider.id === id);
+}
+
+export function saveProviders(providers: ProviderConfig[]): void {
+  const store = storage();
+  if (!store) throw new Error("Provider settings storage is unavailable.");
+  // Preserve an unreadable catalogue for recovery.
+  storedProviders(store);
+  store.setItem(STORE_KEY, JSON.stringify(providers));
+  cached = providers;
+  for (const cb of listeners) {
     try {
-      store.setItem(STORE_KEY, JSON.stringify(providers));
+      cb();
     } catch {
-      /* quota — ignore */
+      // One subscriber cannot undo an already committed write.
     }
   }
-  for (const cb of listeners) cb();
 }
 
 export function subscribeProviders(cb: () => void): () => void {
@@ -311,7 +340,7 @@ export function makeProviderId(name: string): string {
     .trim()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  return `custom-${slug || "provider"}-${Date.now().toString(36)}`;
+  return `custom-${(slug || "provider").slice(0, 48)}-${crypto.randomUUID()}`;
 }
 
 /** Parse a comma/newline separated model list into ProviderModel[]. */
@@ -334,9 +363,7 @@ export function parseModelList(raw: string): ProviderModel[] {
  * readers of one convention, and the convention is what makes a key saved by the
  * renderer resolvable by the runtime.
  */
-export function providerKeyName(providerId: string): string {
-  return `provider.${providerId}.api_key`;
-}
+export { legacyProviderKeyName as providerKeyName };
 
 /** True when a provider-key change fired, rather than some unrelated secret. */
 function isProviderKey(key: string): boolean {
@@ -352,8 +379,12 @@ function isProviderKey(key: string): boolean {
  * without a provider call, and every guess is a way to block a Run that would
  * have worked.
  */
-export async function providerHasKey(providerId: string): Promise<boolean> {
-  return secureStore.has(providerKeyName(providerId));
+export async function providerHasKey(
+  providerId: string,
+  baseUrl = getProvider(providerId)?.baseUrl,
+): Promise<boolean> {
+  const endpoint = normalizeProviderEndpoint(baseUrl ?? "");
+  return endpoint !== null && secureStore.has(await endpointProviderKeyName(providerId, endpoint));
 }
 
 /**
@@ -368,7 +399,7 @@ export async function providerKeyStates(
   providers: readonly ProviderConfig[] = loadProviders(),
 ): Promise<Map<string, boolean>> {
   const answers = await Promise.all(
-    providers.map(async (provider) => [provider.id, await providerHasKey(provider.id)] as const),
+    providers.map(async ({ id, baseUrl }) => [id, await providerHasKey(id, baseUrl)] as const),
   );
   return new Map(answers);
 }
@@ -384,6 +415,6 @@ export async function providerKeyStates(
 export function subscribeProviderKeys(cb: (providerId: string) => void): () => void {
   return subscribeSecrets((key) => {
     if (!isProviderKey(key)) return;
-    cb(key.slice("provider.".length, key.length - ".api_key".length));
+    cb(key.slice("provider.".length, -".api_key".length).replace(/\.endpoint-[a-f0-9]{64}$/u, ""));
   });
 }

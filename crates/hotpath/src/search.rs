@@ -76,9 +76,28 @@ const ALWAYS_EXCLUDE: &[&str] = &[
     "!**/.venv/**",
     "!**/__pycache__/**",
     "!**/.next/**",
+    "!**/.*.zoc_tmp_*",
 ];
 
-#[derive(Deserialize, Debug, Clone)]
+fn open_search_file(path: &Path, limit: u64) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(std::io::Error::other(
+            "search file exceeds regular-file limits",
+        ));
+    }
+    Ok(file)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SearchOptions {
     pub query: String,
     #[serde(default)]
@@ -108,6 +127,7 @@ fn default_max_results() -> usize {
 pub struct LineMatch {
     pub line: usize,
     pub column: usize,
+    pub end_column: usize,
     pub start: usize,
     pub end: usize,
     pub text: String,
@@ -126,7 +146,7 @@ pub struct SearchResults {
     pub truncated: bool,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ReplaceOptions {
     #[serde(flatten)]
     pub search: SearchOptions,
@@ -165,6 +185,10 @@ pub struct ReplaceSummary {
 }
 
 fn build_regex(opts: &SearchOptions) -> Result<Regex> {
+    anyhow::ensure!(
+        opts.query.len() <= 4096,
+        "Search queries are limited to 4096 bytes"
+    );
     let mut pat = if opts.is_regex {
         opts.query.clone()
     } else {
@@ -179,6 +203,15 @@ fn build_regex(opts: &SearchOptions) -> Result<Regex> {
 }
 
 fn build_walk(root: &Path, opts: &SearchOptions) -> Result<ignore::Walk> {
+    anyhow::ensure!(
+        opts.includes.len() + opts.excludes.len() <= 64
+            && opts
+                .includes
+                .iter()
+                .chain(&opts.excludes)
+                .all(|glob| glob.len() <= 1024),
+        "Use at most 64 path constraints, each limited to 1024 bytes"
+    );
     let mut ob = OverrideBuilder::new(root);
     for inc in opts.includes.iter().filter(|g| !g.trim().is_empty()) {
         ob.add(inc)?;
@@ -213,6 +246,7 @@ fn clip(line: &str) -> String {
 /// limits results to that subset (used so replace previews/applies operate on
 /// the same files the user selected).
 pub fn grep(root: &Path, opts: &SearchOptions, paths: Option<&[String]>) -> Result<SearchResults> {
+    use std::io::Read;
     let re = build_regex(opts)?;
     let mut files: Vec<FileMatches> = Vec::new();
     let mut total = 0usize;
@@ -229,28 +263,32 @@ pub fn grep(root: &Path, opts: &SearchOptions, paths: Option<&[String]>) -> Resu
                 continue;
             }
         }
-        if let Ok(meta) = entry.metadata() {
-            if meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-        }
-        let Ok(text) = fs::read_to_string(path) else {
+        let Ok(file) = open_search_file(path, MAX_FILE_BYTES) else {
             continue;
         };
+        let mut text = String::new();
+        if file
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_string(&mut text)
+            .is_err()
+            || text.len() as u64 > MAX_FILE_BYTES
+        {
+            continue;
+        }
         let mut file_matches: Vec<LineMatch> = Vec::new();
         for (idx, line) in text.lines().enumerate() {
             for m in re.find_iter(line) {
-                let column = line[..m.start()].chars().count();
-                let end = line[..m.end()].chars().count();
+                let column = line[..m.start()].encode_utf16().count();
                 file_matches.push(LineMatch {
                     line: idx + 1,
                     column: column + 1,
-                    start: column,
-                    end,
+                    end_column: line[..m.end()].encode_utf16().count() + 1,
+                    start: m.start(),
+                    end: m.end(),
                     text: clip(line),
                 });
                 total += 1;
-                if total >= opts.max_results {
+                if total >= opts.max_results.clamp(1, 5000) {
                     truncated = true;
                     if !file_matches.is_empty() {
                         files.push(FileMatches {
@@ -322,6 +360,7 @@ pub fn replace_preview(root: &Path, opts: &ReplaceOptions) -> Result<Vec<FileRep
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn replace_apply(root: &Path, opts: &ReplaceOptions) -> Result<ReplaceSummary> {
     let re = build_regex(&opts.search)?;
     let found = grep(root, &opts.search, opts.paths.as_deref())?;
@@ -475,5 +514,384 @@ mod tests {
         };
         replace_apply(td.path(), &ropts).unwrap();
         assert_eq!(fs::read_to_string(&f).unwrap(), "colour: red;\n");
+    }
+}
+
+/// Path lookup uses the same ignore-aware walker and never reads file contents.
+pub fn search_paths(root: &Path, opts: &SearchOptions) -> Result<(Vec<String>, bool)> {
+    anyhow::ensure!(
+        opts.query.len() <= 4096,
+        "Search queries are limited to 4096 bytes"
+    );
+    let needle = opts.query.to_lowercase();
+    let mut paths = Vec::new();
+    let limit = opts.max_results.clamp(1, 5000);
+    let mut truncated = false;
+    for entry in build_walk(root, opts)?.flatten() {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(root)?.to_string_lossy();
+        if !relative.to_lowercase().contains(&needle) {
+            continue;
+        }
+        if paths.len() == limit {
+            truncated = true;
+            break;
+        }
+        paths.push(entry.path().to_string_lossy().into_owned());
+    }
+    paths.sort();
+    Ok((paths, truncated))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplacementMatch {
+    pub id: String,
+    pub line: usize,
+    pub column: usize,
+    pub start: usize,
+    pub end: usize,
+    pub before: String,
+    pub after: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplacementFile {
+    pub file: String,
+    pub base_hash: String,
+    pub matches: Vec<ReplacementMatch>,
+    #[serde(skip)]
+    original: String,
+}
+#[derive(Debug, Serialize)]
+pub struct WorkspaceReplacePreview {
+    pub workspace_root: String,
+    pub proposal_id: String,
+    pub files: Vec<ReplacementFile>,
+    pub total: usize,
+}
+
+pub fn content_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+/// Refuse symlinked ancestors, large files and changes during read. Writes use these same snapshots.
+pub fn replacement_snapshot(root: &Path, file: &Path) -> Result<String> {
+    use anyhow::ensure;
+    use std::io::Read;
+    let relative = file.strip_prefix(root)?;
+    ensure!(
+        !relative.as_os_str().is_empty(),
+        "Expected a workspace file"
+    );
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        ensure!(
+            matches!(component, std::path::Component::Normal(_)),
+            "Unsafe search path"
+        );
+        path.push(component);
+        ensure!(
+            !fs::symlink_metadata(&path)?.file_type().is_symlink(),
+            "Symlink replacement is unavailable"
+        );
+    }
+    let before = fs::symlink_metadata(&path)?;
+    ensure!(
+        before.is_file() && before.len() <= MAX_FILE_BYTES,
+        "Replacement supports regular UTF-8 files up to 4 MB"
+    );
+    #[cfg(target_os = "linux")]
+    let opened = crate::transaction::open_for_snapshot(&path)?;
+    #[cfg(not(target_os = "linux"))]
+    let opened = open_search_file(&path, MAX_FILE_BYTES)?;
+    let metadata = opened.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_FILE_BYTES,
+        "Replacement supports regular UTF-8 files up to 4 MB"
+    );
+    let mut bytes = Vec::new();
+    (&opened).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    let after = opened.metadata()?;
+    let current = fs::symlink_metadata(&path)?;
+    fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+        let stable = a.len() == b.len() && a.modified().ok() == b.modified().ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            stable
+                && a.dev() == b.dev()
+                && a.ino() == b.ino()
+                && a.ctime() == b.ctime()
+                && a.ctime_nsec() == b.ctime_nsec()
+                && a.mode() == b.mode()
+        }
+        #[cfg(not(unix))]
+        {
+            stable
+        }
+    }
+    ensure!(
+        bytes.len() as u64 <= MAX_FILE_BYTES
+            && same(&before, &metadata)
+            && same(&metadata, &after)
+            && same(&after, &current)
+            && !current.file_type().is_symlink(),
+        "A replacement file changed while reading. Preview again."
+    );
+    ensure!(
+        fs::canonicalize(&path)? == path,
+        "A replacement path changed. Preview again."
+    );
+    Ok(String::from_utf8(bytes)?)
+}
+
+/// Identity includes the complete constrained result set, options, base bytes and exact replacements.
+/// Apply recomputes it and refuses any change, including an additional matching source file.
+pub fn workspace_replace_preview(
+    root: &Path,
+    opts: &ReplaceOptions,
+) -> Result<WorkspaceReplacePreview> {
+    use anyhow::ensure;
+    ensure!(
+        !opts.search.query.trim().is_empty(),
+        "Enter a replacement query"
+    );
+    ensure!(
+        opts.replacement.len() <= 65536,
+        "Replacement text exceeds 64 KB"
+    );
+    let re = build_regex(&opts.search)?;
+    let mut search = opts.search.clone();
+    search.max_results = search.max_results.clamp(1, 5000);
+    let found = grep(root, &search, opts.paths.as_deref())?;
+    ensure!(
+        !found.truncated,
+        "Narrow the search before replacing; results are truncated"
+    );
+    let mut files = Vec::new();
+    let mut total = 0;
+    let mut preview_bytes = 0;
+    for item in found.files {
+        let original = replacement_snapshot(root, Path::new(&item.file))?;
+        let base_hash = content_hash(original.as_bytes());
+        let mut offset = 0;
+        let mut matches = Vec::new();
+        for (index, part) in original.split_inclusive('\n').enumerate() {
+            let line = part.strip_suffix('\n').unwrap_or(part);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            for captures in re.captures_iter(line) {
+                let matched = captures.get(0).expect("Regex always has group zero");
+                let before = matched.as_str().to_string();
+                let mut after = String::new();
+                if opts.search.is_regex {
+                    captures.expand(&opts.replacement, &mut after);
+                } else {
+                    after.push_str(&opts.replacement);
+                }
+                if before == after {
+                    continue;
+                }
+                preview_bytes += before.len() + after.len();
+                ensure!(
+                    preview_bytes <= 8 * 1024 * 1024,
+                    "Replacement preview exceeds 8 MB. Narrow the query."
+                );
+                let start = offset + matched.start();
+                let end = offset + matched.end();
+                let id = content_hash(&serde_json::to_vec(&(
+                    &item.file, &base_hash, start, end, &before, &after,
+                ))?);
+                matches.push(ReplacementMatch {
+                    id,
+                    line: index + 1,
+                    column: line[..matched.start()].chars().count() + 1,
+                    start,
+                    end,
+                    before,
+                    after,
+                });
+                total += 1;
+                ensure!(total <= search.max_results, "The file changed during search or the replacement result is too large. Preview again.");
+            }
+            offset += part.len();
+        }
+        if !matches.is_empty() {
+            files.push(ReplacementFile {
+                file: item.file,
+                base_hash,
+                matches,
+                original,
+            });
+        }
+    }
+    files.sort_by(|left, right| left.file.cmp(&right.file));
+    let workspace_root = root.to_string_lossy().into_owned();
+    let proposal_id = content_hash(&serde_json::to_vec(&(&workspace_root, opts, &files))?);
+    Ok(WorkspaceReplacePreview {
+        workspace_root,
+        proposal_id,
+        files,
+        total,
+    })
+}
+
+/// Produce only the selected edits from this immutable preview. No re-search occurs after validation.
+pub fn selected_replacements(
+    preview: &WorkspaceReplacePreview,
+    ids: &[String],
+) -> Result<Vec<(String, String, usize)>> {
+    use anyhow::ensure;
+    use std::collections::BTreeSet;
+    let selected: BTreeSet<_> = ids.iter().collect();
+    ensure!(
+        !selected.is_empty() && selected.len() == ids.len(),
+        "Select unique matches from the preview"
+    );
+    ensure!(
+        selected.iter().all(|id| preview
+            .files
+            .iter()
+            .any(|file| file.matches.iter().any(|matched| &matched.id == *id))),
+        "A selected match does not belong to this proposal"
+    );
+    let mut outputs = Vec::new();
+    for file in &preview.files {
+        let accepted: Vec<_> = file
+            .matches
+            .iter()
+            .filter(|matched| selected.contains(&matched.id))
+            .collect();
+        if accepted.is_empty() {
+            continue;
+        }
+        let mut output = file.original.clone();
+        for matched in accepted.iter().rev() {
+            output.replace_range(matched.start..matched.end, &matched.after);
+        }
+        ensure!(
+            output.len() as u64 <= MAX_FILE_BYTES,
+            "Replacement output exceeds the 4 MB editor limit"
+        );
+        outputs.push((file.file.clone(), output, accepted.len()));
+    }
+    Ok(outputs)
+}
+
+#[cfg(test)]
+mod guarded_tests {
+    use super::*;
+    fn options(query: &str, replacement: &str) -> ReplaceOptions {
+        serde_json::from_value(
+            serde_json::json!({"query":query,"replacement":replacement,"use_gitignore":false}),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn filename_search_finds_unrelated_and_binary_content_and_honors_constraints() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("needle.ts"), "unrelated").unwrap();
+        fs::write(folder.path().join("needle.png"), [0, 255]).unwrap();
+        fs::write(folder.path().join("other.ts"), "needle").unwrap();
+        let mut options = options("needle", "").search;
+        let (paths, _) = search_paths(folder.path(), &options).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|path| path.contains("needle.")));
+        options.includes = vec!["*.ts".into()];
+        assert_eq!(search_paths(folder.path(), &options).unwrap().0.len(), 1);
+    }
+    #[test]
+    fn selected_unicode_matches_preserve_original_line_endings_and_literal_dollars() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a.ts"), "😀 old old\r\nold\n").unwrap();
+        let preview = workspace_replace_preview(folder.path(), &options("old", "$1")).unwrap();
+        let matched = &preview.files[0].matches[1];
+        let outputs = selected_replacements(&preview, std::slice::from_ref(&matched.id)).unwrap();
+        assert_eq!(outputs[0].1, "😀 old $1\r\nold\n");
+        assert_eq!(matched.column, 7);
+        assert!(selected_replacements(&preview, &["invented".into()]).is_err());
+        assert!(
+            selected_replacements(&preview, &[matched.id.clone(), matched.id.clone()]).is_err()
+        );
+    }
+    #[test]
+    fn regex_capture_expansion_and_zero_width_edits_are_exact() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a.txt"), "old12\r\n").unwrap();
+        let mut options = options("old([0-9]+)", "new$1");
+        options.search.is_regex = true;
+        let preview = workspace_replace_preview(folder.path(), &options).unwrap();
+        let id = preview.files[0].matches[0].id.clone();
+        assert_eq!(
+            selected_replacements(&preview, &[id]).unwrap()[0].1,
+            "new12\r\n"
+        );
+        options.search.query = "^".into();
+        options.replacement = "prefix:".into();
+        let preview = workspace_replace_preview(folder.path(), &options).unwrap();
+        let id = preview.files[0].matches[0].id.clone();
+        assert_eq!(
+            selected_replacements(&preview, &[id]).unwrap()[0].1,
+            "prefix:old12\r\n"
+        );
+    }
+    #[test]
+    fn proposal_identity_changes_with_content_constraints_or_new_matching_files() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a.ts"), "old").unwrap();
+        let options = options("old", "new");
+        let first = workspace_replace_preview(folder.path(), &options)
+            .unwrap()
+            .proposal_id;
+        fs::write(folder.path().join("b.ts"), "old").unwrap();
+        let second = workspace_replace_preview(folder.path(), &options)
+            .unwrap()
+            .proposal_id;
+        assert_ne!(first, second);
+        fs::remove_file(folder.path().join("b.ts")).unwrap();
+        assert_eq!(
+            first,
+            workspace_replace_preview(folder.path(), &options)
+                .unwrap()
+                .proposal_id
+        );
+        fs::write(folder.path().join("a.ts"), "old!").unwrap();
+        assert_ne!(
+            first,
+            workspace_replace_preview(folder.path(), &options)
+                .unwrap()
+                .proposal_id
+        );
+    }
+    #[test]
+    fn truncated_results_cannot_be_applied_and_navigation_keeps_full_utf16_columns() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a.txt"), "old old").unwrap();
+        let mut options = options("old", "new");
+        options.search.max_results = 1;
+        assert!(workspace_replace_preview(folder.path(), &options)
+            .unwrap_err()
+            .to_string()
+            .contains("truncated"));
+        fs::write(
+            folder.path().join("a.txt"),
+            format!("{}old", "😀".repeat(1100)),
+        )
+        .unwrap();
+        let matched = &grep(folder.path(), &options.search, None).unwrap().files[0].matches[0];
+        assert_eq!(matched.column, 2201);
+        assert_eq!(matched.end_column, 2204);
+        assert_eq!(matched.start, 4400);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_escape_snapshots_are_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), "old").unwrap();
+        std::os::unix::fs::symlink(outside.path(), folder.path().join("linked")).unwrap();
+        assert!(replacement_snapshot(folder.path(), &folder.path().join("linked/secret")).is_err());
+        assert!(replacement_snapshot(folder.path(), &outside.path().join("secret")).is_err());
     }
 }

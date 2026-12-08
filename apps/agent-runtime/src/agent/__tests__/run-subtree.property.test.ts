@@ -4,15 +4,9 @@
  *
  * Feature: zoc-agent-chat-rebuild, Property 60 (R25.3, R25.6), task 29.3.
  *
- * ## What is under test, and what is not
- *
- * Nothing in the runtime *spawns* a sub-agent Run yet — `parentRunId` is threaded
- * from `RunSubmission` through to `RunRecord` and has no producer, and
- * `RunWriter.forSubAgent` is a different mechanism entirely (sub-agent parts on the
- * **parent's** stream, tagged with `agentName`, no second Slot). So the subject here
- * is the seam a spawner will submit through, exercised by submitting the parent
- * links directly. That is the honest scope of 29.1: the subtree is correct before
- * anything makes one.
+ * The subject is the managed-run cascade, exercised by submitting generated
+ * parent links directly. Visible cancellation and physical provider drain are
+ * separate: active descendants keep capacity until their streams actually end.
  *
  * ## Why the expectation is recomputed rather than read off the store
  *
@@ -66,12 +60,15 @@ interface Harness {
   readonly manager: RunManager;
   readonly slots: SlotManager;
   readonly drivers: readonly RunDriver[];
+  readonly close: (index: number) => void;
+  readonly cleanup: () => Promise<void>;
 }
 
 function submitForest(parents: readonly (number | null)[], capacity: number): Harness {
   const store = new RunStore();
   const slots = new SlotManager({ capacity, isLocal: () => false });
   const manager = new RunManager({ store, slots, graceMs: GRACE_MS });
+  const controllers = new Map<number, ReadableStreamDefaultController<ZocUIChunk>>();
 
   const drivers = parents.map((parentIndex, index) => {
     const admitted = manager.submit({
@@ -83,12 +80,28 @@ function submitForest(parents: readonly (number | null)[], capacity: number): Ha
       conversationMode: "agent",
       permissionMode: "ask",
       parentRunId: parentIndex === null ? null : id(parentIndex),
-      open: openStream,
+      open: () =>
+        new ReadableStream<ZocUIChunk>({
+          start(controller) {
+            controllers.set(index, controller);
+          },
+        }),
     });
     return admitted.driver;
   });
 
-  return { manager, slots, drivers };
+  const close = (index: number) => {
+    const controller = controllers.get(index);
+    if (controller === undefined) return;
+    controllers.delete(index);
+    controller.close();
+  };
+  const cleanup = async () => {
+    drivers.forEach((driver) => manager.cancel(driver.record.runId));
+    for (const index of [...controllers.keys()]) close(index);
+    await Promise.all(drivers.map((driver) => driver.inferenceDrained));
+  };
+  return { manager, slots, drivers, close, cleanup };
 }
 
 const id = (index: number): string => `run_${String(index)}`;
@@ -121,7 +134,7 @@ function held(slots: SlotManager): readonly string[] {
 }
 
 describe("Property 60: cancelling a parent releases the whole subtree (R25.3, R25.6)", () => {
-  it("settles every descendant and leaves every Slot it held released", async () => {
+  it("settles descendants, retaining active Slots until their providers drain", async () => {
     await fc.assert(
       fc.asyncProperty(
         forest,
@@ -129,24 +142,31 @@ describe("Property 60: cancelling a parent releases the whole subtree (R25.3, R2
         fc.nat({ max: 11 }),
         async (parents, capacity, rootSeed) => {
           const root = rootSeed % parents.length;
-          const { manager, slots, drivers } = submitForest(parents, capacity);
-          await settle();
+          const { manager, slots, drivers, close, cleanup } = submitForest(parents, capacity);
+          try {
+            await settle();
+            const activeBeforeCancel = new Set(slots.activeRunIds);
+            manager.cancel(id(root));
+            await settle();
 
-          manager.cancel(id(root));
-          await settle();
+            const cancelled = [...expectedSubtree(parents, root), root];
+            for (const index of cancelled) {
+              const driver = drivers[index] as RunDriver;
+              expect(driver.isSettled).toBe(true);
+              expect(driver.record.phase).toBe("cancelled");
+              expect(slots.queuedRunIds).not.toContain(id(index));
+              // A grace-expired cancellation still holds every active provider.
+              expect(slots.activeRunIds.includes(id(index))).toBe(
+                activeBeforeCancel.has(id(index)),
+              );
+            }
 
-          const subtree = expectedSubtree(parents, root);
-          for (const index of subtree) {
-            const driver = drivers[index] as RunDriver;
-            expect(driver.isSettled).toBe(true);
-            expect(driver.record.phase).toBe("cancelled");
-          }
-
-          // R25.6's second clause. A held Slot is the resource the cascade exists to
-          // free, so a subtree that is "cancelled" while still counted would leave
-          // the budget permanently short by its size.
-          for (const index of [...subtree, root]) {
-            expect(held(slots)).not.toContain(id(index));
+            cancelled.forEach(close);
+            await Promise.all(cancelled.map((index) => drivers[index]!.inferenceDrained));
+            await Promise.resolve();
+            for (const index of cancelled) expect(held(slots)).not.toContain(id(index));
+          } finally {
+            await cleanup();
           }
         },
       ),
@@ -162,20 +182,21 @@ describe("Property 60: cancelling a parent releases the whole subtree (R25.3, R2
         fc.nat({ max: 11 }),
         async (parents, capacity, rootSeed) => {
           const root = rootSeed % parents.length;
-          const { manager, drivers } = submitForest(parents, capacity);
-          await settle();
+          const { manager, drivers, cleanup } = submitForest(parents, capacity);
+          try {
+            await settle();
+            manager.cancel(id(root));
+            await settle();
 
-          manager.cancel(id(root));
-          await settle();
-
-          const subtree = expectedSubtree(parents, root);
-          // The other half of R25.6: a cascade that over-reaches is as wrong as one
-          // that stops short, and "cancel the parent" is the only gesture the user made.
-          parents.forEach((_parent, index) => {
-            if (index === root || subtree.has(index)) return;
-            expect(drivers[index]?.isSettled).toBe(false);
-            expect(drivers[index]?.record.phase).not.toBe("cancelled");
-          });
+            const subtree = expectedSubtree(parents, root);
+            parents.forEach((_parent, index) => {
+              if (index === root || subtree.has(index)) return;
+              expect(drivers[index]?.isSettled).toBe(false);
+              expect(drivers[index]?.record.phase).not.toBe("cancelled");
+            });
+          } finally {
+            await cleanup();
+          }
         },
       ),
       RUNS,
@@ -184,15 +205,14 @@ describe("Property 60: cancelling a parent releases the whole subtree (R25.3, R2
 
   it("empties the queue of the subtree synchronously, before any grace elapses", async () => {
     // Asserted with **no await** between the cancel and the read, and the queue is the
-    // only half that can be. An *active* descendant keeps its Slot until it settles,
-    // which is R16.1's 1500 ms grace doing its job — releasing instantly would let a
-    // new Run start while the cancelled one's tools were still writing files. A
+    // only half that can be. An *active* descendant keeps its Slot until provider
+    // execution drains, even after the cancellation grace. Releasing earlier would
+    // overlap canceled provider execution with a new call. A
     // *queued* one has no tools and no stream, so nothing justifies holding its place.
     //
     // The distinction is what makes the no-doomed-promotion reasoning in
     // `RunManager.cancel` hold: a plausible implementation hangs the cascade off the
-    // parent's `settled` callback — tidier-looking, since that is already where the
-    // Slot is released — and then a queued sub-agent sits in the queue for the whole
+    // parent's `settled` callback — and then a queued sub-agent sits in the queue for the whole
     // grace and is promoted into the Slot its own parent's death just freed.
     await fc.assert(
       fc.asyncProperty(
@@ -201,14 +221,17 @@ describe("Property 60: cancelling a parent releases the whole subtree (R25.3, R2
         fc.nat({ max: 11 }),
         async (parents, capacity, rootSeed) => {
           const root = rootSeed % parents.length;
-          const { manager, slots } = submitForest(parents, capacity);
-          await settle();
+          const { manager, slots, cleanup } = submitForest(parents, capacity);
+          try {
+            await settle();
+            manager.cancel(id(root));
 
-          manager.cancel(id(root));
-
-          const stillQueued = slots.queuedRunIds;
-          for (const index of expectedSubtree(parents, root)) {
-            expect(stillQueued).not.toContain(id(index));
+            const stillQueued = slots.queuedRunIds;
+            for (const index of [...expectedSubtree(parents, root), root]) {
+              expect(stillQueued).not.toContain(id(index));
+            }
+          } finally {
+            await cleanup();
           }
         },
       ),

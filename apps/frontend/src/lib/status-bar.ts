@@ -114,6 +114,13 @@ export interface HardwareSnapshot {
   ram_total_gb: number | null;
   gpu_vram_used_mb: number | null;
   gpu_vram_total_mb: number | null;
+  /**
+   * GPU die temperature in °C — the hottest card when there are several.
+   *
+   * `null` on a platform with no hwmon node, which is the reading's own convention and not a zero: a
+   * `0` here would draw a GPU at freezing point.
+   */
+  gpu_temp_c: number | null;
   llm_tokens_per_second: number | null;
   llm_inference_active: boolean;
 }

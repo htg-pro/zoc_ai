@@ -1,7 +1,8 @@
 //! Fuzzy unified-diff patch applier.
 //!
 //! Applies patches with tolerance for line drift (±fuzz lines).
-//! Uses Levenshtein distance for context matching when exact match fails.
+//! Context must match exactly; fuzz only tolerates line-position drift.
+//! Unified-diff line endings, EOF markers and declared ranges remain authoritative.
 
 use serde::{Deserialize, Serialize};
 use std::cmp::min;
@@ -55,23 +56,44 @@ pub fn apply_unified_fuzzy(original: &str, diff: &str, fuzz: u32) -> PatchResult
     let src_lines: Vec<&str> = if original.is_empty() {
         Vec::new()
     } else {
-        original.lines().collect()
+        original.split_terminator('\n').collect()
     };
 
-    let mut result_lines: Vec<String> = Vec::new();
+    let original_terminated = original.ends_with('\n');
+    let mut result_lines: Vec<RenderedLine> = Vec::new();
     let mut src_idx = 0;
     let mut applied_count = 0;
     let mut failed_hunks = Vec::new();
 
     for (hunk_idx, hunk) in hunks.iter().enumerate() {
-        let target_line = hunk.old_start.saturating_sub(1);
+        let target_line = if hunk.old_count == 0 {
+            hunk.old_start
+        } else {
+            hunk.old_start.saturating_sub(1)
+        };
 
         // Try to apply hunk with fuzzy matching around its target position
-        match apply_hunk_fuzzy(&src_lines, target_line, hunk, fuzz, hunk_idx) {
+        match apply_hunk_fuzzy(
+            &src_lines,
+            original_terminated,
+            target_line,
+            hunk,
+            fuzz,
+            hunk_idx,
+        ) {
             Ok((new_lines, actual_start, consumed)) => {
+                if actual_start < src_idx {
+                    failed_hunks.push(FailedHunk {
+                        hunk_index: hunk_idx,
+                        reason: "Hunks overlap or are out of order".into(),
+                        expected_context: String::new(),
+                        actual_context: String::new(),
+                    });
+                    continue;
+                }
                 // Copy unchanged lines up to where the hunk actually starts
                 while src_idx < actual_start && src_idx < src_lines.len() {
-                    result_lines.push(src_lines[src_idx].to_string());
+                    result_lines.push(source_line(&src_lines, src_idx, original_terminated));
                     src_idx += 1;
                 }
 
@@ -90,18 +112,35 @@ pub fn apply_unified_fuzzy(original: &str, diff: &str, fuzz: u32) -> PatchResult
 
     // Copy remaining lines
     while src_idx < src_lines.len() {
-        result_lines.push(src_lines[src_idx].to_string());
+        result_lines.push(source_line(&src_lines, src_idx, original_terminated));
         src_idx += 1;
     }
 
+    if result_lines
+        .iter()
+        .take(result_lines.len().saturating_sub(1))
+        .any(|line| !line.terminated)
+    {
+        failed_hunks.push(FailedHunk {
+            hunk_index: hunks.len().saturating_sub(1),
+            reason: "A missing-newline marker appears before the end of the output".into(),
+            expected_context: String::new(),
+            actual_context: String::new(),
+        });
+    }
     if failed_hunks.is_empty() {
+        let mut content = String::new();
+        for line in result_lines {
+            content.push_str(&line.content);
+            if line.terminated {
+                content.push('\n');
+            }
+        }
         PatchResult {
             success: true,
             applied_hunks: applied_count,
             failed_hunks: Vec::new(),
-            new_content: Some(
-                result_lines.join("\n") + if original.ends_with('\n') { "\n" } else { "" },
-            ),
+            new_content: Some(content),
         }
     } else {
         PatchResult {
@@ -113,36 +152,50 @@ pub fn apply_unified_fuzzy(original: &str, diff: &str, fuzz: u32) -> PatchResult
     }
 }
 
+struct RenderedLine {
+    content: String,
+    terminated: bool,
+}
+
+fn source_line(lines: &[&str], index: usize, final_newline: bool) -> RenderedLine {
+    RenderedLine {
+        content: lines[index].to_string(),
+        terminated: index + 1 < lines.len() || final_newline,
+    }
+}
+
 /// Apply a single hunk with fuzzy matching.
 /// Returns (result_lines, actual_start_idx, consumed_lines) on success.
 fn apply_hunk_fuzzy(
     src_lines: &[&str],
+    final_newline: bool,
     start_idx: usize,
     hunk: &Hunk,
     fuzz: u32,
     hunk_idx: usize,
-) -> Result<(Vec<String>, usize, usize), FailedHunk> {
+) -> Result<(Vec<RenderedLine>, usize, usize), FailedHunk> {
     // First try strict match at expected position
-    if let Some(result) = try_apply_hunk_at(src_lines, start_idx, hunk) {
+    if let Some(result) = try_apply_hunk_at(src_lines, final_newline, start_idx, hunk) {
         return Ok((result.0, start_idx, result.1));
     }
 
     // If fuzz > 0, search within ±fuzz lines
-    if fuzz > 0 {
-        let search_range = fuzz as i32;
-        let mut best_match: Option<(Vec<String>, usize, usize, u32)> = None;
+    // A pure insertion has no old text to anchor a fuzzy match. Its declared gap must be exact.
+    if fuzz > 0 && hunk.old_count > 0 {
+        let search_range = fuzz.min(128) as i32;
+        let mut best_match: Option<(Vec<RenderedLine>, usize, usize, u32)> = None;
         let mut best_distance = u32::MAX;
 
         for offset in -search_range..=search_range {
             if offset == 0 {
                 continue; // Already tried exact position
             }
-            let candidate_idx = (start_idx as i32 + offset).max(0) as usize;
+            let candidate_idx = start_idx.saturating_add_signed(offset as isize);
             if candidate_idx >= src_lines.len() {
                 continue;
             }
 
-            if let Some(result) = try_apply_hunk_at(src_lines, candidate_idx, hunk) {
+            if let Some(result) = try_apply_hunk_at(src_lines, final_newline, candidate_idx, hunk) {
                 // Calculate distance (prefer closer matches)
                 let distance = offset.unsigned_abs();
                 if distance < best_distance {
@@ -186,9 +239,13 @@ fn apply_hunk_fuzzy(
 /// Try to apply a hunk at a specific position.
 fn try_apply_hunk_at(
     src_lines: &[&str],
+    final_newline: bool,
     start_idx: usize,
     hunk: &Hunk,
-) -> Option<(Vec<String>, usize)> {
+) -> Option<(Vec<RenderedLine>, usize)> {
+    if start_idx > src_lines.len() {
+        return None;
+    }
     let mut result_lines = Vec::new();
     let mut src_idx = start_idx;
 
@@ -201,7 +258,11 @@ fn try_apply_hunk_at(
                 if src_lines[src_idx] != line.content {
                     return None;
                 }
-                result_lines.push(src_lines[src_idx].to_string());
+                let rendered = source_line(src_lines, src_idx, final_newline);
+                if line.no_newline && rendered.terminated {
+                    return None;
+                }
+                result_lines.push(rendered);
                 src_idx += 1;
             }
             LineOp::Delete => {
@@ -211,10 +272,16 @@ fn try_apply_hunk_at(
                 if src_lines[src_idx] != line.content {
                     return None;
                 }
+                if line.no_newline && (src_idx + 1 < src_lines.len() || final_newline) {
+                    return None;
+                }
                 src_idx += 1;
             }
             LineOp::Add => {
-                result_lines.push(line.content.clone());
+                result_lines.push(RenderedLine {
+                    content: line.content.clone(),
+                    terminated: !line.no_newline,
+                });
             }
         }
     }
@@ -266,7 +333,7 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
 #[derive(Debug, Clone)]
 struct Hunk {
     old_start: usize,
-    _old_count: usize,
+    old_count: usize,
     _new_start: usize,
     _new_count: usize,
     lines: Vec<HunkLine>,
@@ -276,6 +343,7 @@ struct Hunk {
 struct HunkLine {
     op: LineOp,
     content: String,
+    no_newline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,13 +361,14 @@ struct DiffParser<'a> {
 impl<'a> DiffParser<'a> {
     fn new(diff: &'a str) -> Self {
         Self {
-            lines: diff.lines().collect(),
+            lines: diff.split_terminator('\n').collect(),
             pos: 0,
         }
     }
 
     fn parse(&mut self) -> Result<Vec<Hunk>, String> {
         let mut hunks = Vec::new();
+        let mut new_end = 0usize;
 
         // Skip file headers
         while self.pos < self.lines.len() {
@@ -310,6 +379,18 @@ impl<'a> DiffParser<'a> {
                 || line.starts_with("index ")
             {
                 self.pos += 1;
+            } else if let Some(mode) = line.strip_prefix("new file mode ") {
+                if mode != "100644" {
+                    return Err(
+                        "File creation with an explicit non-default mode is unsupported".into(),
+                    );
+                }
+                self.pos += 1;
+            } else if let Some(mode) = line.strip_prefix("deleted file mode ") {
+                if !matches!(mode, "100644" | "100755") {
+                    return Err("Deletion of non-regular Git file modes is unsupported".into());
+                }
+                self.pos += 1;
             } else {
                 break;
             }
@@ -319,13 +400,27 @@ impl<'a> DiffParser<'a> {
         while self.pos < self.lines.len() {
             let line = self.lines[self.pos];
             if !line.starts_with("@@") {
-                break;
+                return Err("Unexpected text outside a hunk".into());
             }
 
             let hunk = self.parse_hunk()?;
+            let new_start = if hunk._new_count == 0 {
+                hunk._new_start
+            } else {
+                hunk._new_start.saturating_sub(1)
+            };
+            if new_start < new_end {
+                return Err("New-side hunk ranges overlap or are out of order".into());
+            }
+            new_end = new_start
+                .checked_add(hunk._new_count)
+                .ok_or("Hunk range overflows")?;
             hunks.push(hunk);
         }
 
+        if hunks.is_empty() {
+            return Err("The diff contains no hunks".into());
+        }
         Ok(hunks)
     }
 
@@ -335,7 +430,7 @@ impl<'a> DiffParser<'a> {
 
         let (old_start, old_count, new_start, new_count) = self.parse_hunk_header(header)?;
 
-        let mut lines = Vec::new();
+        let mut lines: Vec<HunkLine> = Vec::new();
         while self.pos < self.lines.len() {
             let line = self.lines[self.pos];
 
@@ -343,7 +438,14 @@ impl<'a> DiffParser<'a> {
                 break;
             }
 
-            if line.starts_with("\\ No newline") {
+            if line == "\\ No newline at end of file" {
+                let previous = lines
+                    .last_mut()
+                    .ok_or("Missing line before newline marker")?;
+                if previous.no_newline {
+                    return Err("Duplicate newline marker".into());
+                }
+                previous.no_newline = true;
                 self.pos += 1;
                 continue;
             }
@@ -355,20 +457,29 @@ impl<'a> DiffParser<'a> {
             } else if let Some(rest) = line.strip_prefix(' ') {
                 (LineOp::Context, rest)
             } else {
-                // Treat as context line without prefix
-                (LineOp::Context, line)
+                return Err("Hunk lines must carry a context, addition or deletion prefix".into());
             };
 
             lines.push(HunkLine {
                 op,
                 content: content.to_string(),
+                no_newline: false,
             });
             self.pos += 1;
         }
 
+        if lines.iter().filter(|line| line.op != LineOp::Add).count() != old_count
+            || lines
+                .iter()
+                .filter(|line| line.op != LineOp::Delete)
+                .count()
+                != new_count
+        {
+            return Err("Hunk line counts do not match the declared ranges".into());
+        }
         Ok(Hunk {
             old_start,
-            _old_count: old_count,
+            old_count,
             _new_start: new_start,
             _new_count: new_count,
             lines,
@@ -380,7 +491,7 @@ impl<'a> DiffParser<'a> {
         let rest = line.strip_prefix("@@").ok_or("Invalid hunk header")?.trim();
 
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() < 2 {
+        if parts.len() < 3 || parts[2] != "@@" {
             return Err("Invalid hunk header: missing ranges".to_string());
         }
 
@@ -395,13 +506,19 @@ impl<'a> DiffParser<'a> {
 
     fn parse_range(&self, range: &str) -> Result<(usize, usize), String> {
         let parts: Vec<&str> = range.split(',').collect();
+        if parts.len() > 2 {
+            return Err("Invalid hunk range".into());
+        }
         let start = parts[0].parse::<usize>().map_err(|e| e.to_string())?;
         let count = if parts.len() > 1 {
             parts[1].parse::<usize>().map_err(|e| e.to_string())?
         } else {
             1
         };
-        Ok((start.max(1), count))
+        if start == 0 && count > 0 {
+            return Err("Non-empty ranges start at line one".into());
+        }
+        Ok((start, count))
     }
 }
 
@@ -480,5 +597,125 @@ mod tests {
         assert_eq!(levenshtein_distance("", "abc"), 3);
         assert_eq!(levenshtein_distance("abc", ""), 3);
         assert_eq!(levenshtein_distance("abc", "abc"), 0);
+    }
+
+    #[test]
+    fn creation_and_explicit_eof_markers_produce_exact_bytes() {
+        let added = "@@ -0,0 +1 @@\n+created\n";
+        assert_eq!(
+            apply_unified_fuzzy("", added, 0).new_content.unwrap(),
+            "created\n"
+        );
+        let unterminated = format!("{added}\\ No newline at end of file\n");
+        assert_eq!(
+            apply_unified_fuzzy("", &unterminated, 0)
+                .new_content
+                .unwrap(),
+            "created"
+        );
+        let remove_newline = "@@ -1 +1 @@\n-before\n+after\n\\ No newline at end of file\n";
+        assert_eq!(
+            apply_unified_fuzzy("before\n", remove_newline, 0)
+                .new_content
+                .unwrap(),
+            "after"
+        );
+        let add_newline = "@@ -1 +1 @@\n-before\n\\ No newline at end of file\n+after\n";
+        assert_eq!(
+            apply_unified_fuzzy("before", add_newline, 0)
+                .new_content
+                .unwrap(),
+            "after\n"
+        );
+    }
+
+    #[test]
+    fn crlf_and_unmodified_unterminated_tail_are_preserved() {
+        let diff = "@@ -1,2 +1,2 @@\n first\r\n-old\r\n+new\r\n";
+        assert_eq!(
+            apply_unified_fuzzy("first\r\nold\r\ntail", diff, 0)
+                .new_content
+                .unwrap(),
+            "first\r\nnew\r\ntail"
+        );
+    }
+
+    #[test]
+    fn zero_count_insertions_use_the_declared_gap() {
+        let append = "@@ -2,0 +3 @@\n+third\n";
+        assert_eq!(
+            apply_unified_fuzzy("first\nsecond\n", append, 0)
+                .new_content
+                .unwrap(),
+            "first\nsecond\nthird\n"
+        );
+        let between = "@@ -1,0 +2 @@\n+middle\n";
+        assert_eq!(
+            apply_unified_fuzzy("first\nsecond\n", between, 0)
+                .new_content
+                .unwrap(),
+            "first\nmiddle\nsecond\n"
+        );
+    }
+
+    #[test]
+    fn deleting_the_unterminated_last_line_keeps_the_prior_line_terminator() {
+        let diff = "@@ -2 +1,0 @@\n-last\n\\ No newline at end of file\n";
+        assert_eq!(
+            apply_unified_fuzzy("first\nlast", diff, 0)
+                .new_content
+                .unwrap(),
+            "first\n"
+        );
+        let delete_all = "@@ -1 +0,0 @@\n-only\n";
+        assert_eq!(
+            apply_unified_fuzzy("only\n", delete_all, 0)
+                .new_content
+                .unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn malformed_or_overlapping_hunks_never_return_publishable_content() {
+        for diff in [
+            "@@ -1,2 +1 @@\n-first\n+new\n",
+            "@@ -1 +1 @@\n-first\n+new\n@@ -1 +1 @@\n-first\n+other\n",
+            "@@ -0,0 +1,2 @@\n+first\n\\ No newline at end of file\n+second\n",
+            "@@ -1 +1 @@\n\\ No newline at end of file\n-first\n+new\n",
+            "not a diff",
+            "@@ -1 +1 missing\n-first\n+new\n",
+            "@@ -0,0 +1 @@\n+first\n@@ -0,0 +1 @@\n+second\n",
+        ] {
+            let result = apply_unified_fuzzy("first\n", diff, 0);
+            assert!(!result.success, "{diff}");
+            assert!(result.new_content.is_none());
+        }
+    }
+
+    #[test]
+    fn an_unanchored_insertion_cannot_fuzz_to_an_arbitrary_gap() {
+        let diff = "@@ -3,0 +4 @@\n+append\n";
+        let result = apply_unified_fuzzy("first\nsecond\n", diff, 3);
+        assert!(!result.success);
+        assert!(result.new_content.is_none());
+    }
+
+    #[test]
+    fn regular_git_create_and_delete_headers_are_accepted_without_hiding_mode_changes() {
+        let create = "diff --git a/new b/new\nnew file mode 100644\nindex 0000000..abc\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+created\n";
+        assert_eq!(
+            apply_unified_fuzzy("", create, 0).new_content.unwrap(),
+            "created\n"
+        );
+        let delete = "diff --git a/old b/old\ndeleted file mode 100755\nindex abc..0000000\n--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-deleted\n";
+        assert_eq!(
+            apply_unified_fuzzy("deleted\n", delete, 0)
+                .new_content
+                .unwrap(),
+            ""
+        );
+        assert!(!apply_unified_fuzzy("", &create.replace("100644", "120000"), 0).success);
+        assert!(!apply_unified_fuzzy("", &create.replace("100644", "100755"), 0).success);
     }
 }
